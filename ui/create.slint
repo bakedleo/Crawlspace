@@ -84,6 +84,27 @@ component Line inherits HorizontalLayout {
     Mid { @children }
 }
 
+// What is wrong, and the buttons: always in view, however long the page is.
+component Footer inherits VerticalLayout {
+    vertical-stretch: 0;
+    in property <string> message;
+    Rectangle { height: 1px; background: Look.card-border; }
+    VerticalLayout {
+        vertical-stretch: 0;
+        padding: 16px;
+        padding-left: 28px;
+        padding-right: 28px;
+        spacing: 10px;
+        if root.message != "": Text { text: root.message; color: Look.bad; wrap: word-wrap; }
+        HorizontalLayout {
+            vertical-stretch: 0;
+            spacing: 8px;
+            alignment: end;
+            @children
+        }
+    }
+}
+
 export component NewWindow inherits Window {
     changed width => { Look.window-width = self.width + 210px; }
     init => { Look.window-width = self.width + 210px; }
@@ -156,23 +177,23 @@ export component NewWindow inherits Window {
         title: "New Virtual Machine";
         Hint { text: root.waiting; font-size: 14px; }
     }
-    if root.waiting == "" && root.steps.length > 0: Page {
-        title: root.made-title;
-        Hint { text: root.made-text; }
-        if root.ubuntu && root.ip != "" && !root.finished && (!root.unifi || root.by-hand != ""): VerticalLayout {
-            spacing: 3px;
-            Hint { text: (root.by-hand == "" ? "" : "Crawlspace could not add this machine to UniFi. " + root.by-hand + " ") + "Reserve the IP address for this MAC address in your router and give it the DNS name. The machine starts once DNS knows the name."; }
-            CopyLine { icon: Ic.plug; title: "MAC Address"; description: root.mac; copied: root.copied == 1; copy => { root.copy-line(1); } }
-            CopyLine { icon: Ic.globe; title: "IP Address"; description: root.ip; copied: root.copied == 2; copy => { root.copy-line(2); } }
-            CopyLine { icon: Ic.link; title: "DNS Name"; description: root.dns; copied: root.copied == 3; copy => { root.copy-line(3); } }
+    if root.waiting == "" && root.steps.length > 0: VerticalLayout {
+        Page {
+            vertical-stretch: 1;
+            title: root.made-title;
+            Hint { text: root.made-text; }
+            if root.ubuntu && root.ip != "" && !root.finished && (!root.unifi || root.by-hand != ""): VerticalLayout {
+                spacing: 3px;
+                Hint { text: (root.by-hand == "" ? "" : "Crawlspace could not add this machine to UniFi. " + root.by-hand + " ") + "Reserve the IP address for this MAC address in your router and give it the DNS name. The machine starts once DNS knows the name."; }
+                CopyLine { icon: Ic.plug; title: "MAC Address"; description: root.mac; copied: root.copied == 1; copy => { root.copy-line(1); } }
+                CopyLine { icon: Ic.globe; title: "IP Address"; description: root.ip; copied: root.copied == 2; copy => { root.copy-line(2); } }
+                CopyLine { icon: Ic.link; title: "DNS Name"; description: root.dns; copied: root.copied == 3; copy => { root.copy-line(3); } }
+            }
+            Gap { }
+            for s in root.steps: RowCard { icon: s.state == 0 ? Ic.check : ""; title: s.title; sub: s.hint; state: s.state; state-text: s.state-text; }
         }
-        Gap { }
-        for s in root.steps: RowCard { icon: s.state == 0 ? Ic.check : ""; title: s.title; sub: s.hint; state: s.state; state-text: s.state-text; }
-        if root.failed != "": Text { text: root.failed; color: Look.bad; wrap: word-wrap; }
-        HorizontalLayout {
-            padding-top: 8px;
-            spacing: 8px;
-            alignment: end;
+        Footer {
+            message: root.failed;
             if root.failed != "": Button { text: "Start Over"; clicked => { root.start-over(); } }
             Button { text: "Close"; clicked => { root.cancel(); } }
             if root.failed != "": Button { text: "Try Again"; primary: true; clicked => { root.again(); } }
@@ -212,20 +233,10 @@ export component NewWindow inherits Window {
             CopyLine { icon: Ic.plug; title: "MAC Address"; description: root.mac; copied: root.copied == 1; copy => { root.copy-line(1); } }
             if root.ubuntu && root.ip != "": Hint { text: root.unifi ? "After Create, Crawlspace reserves this address in UniFi and adds the DNS name." : "Reserve the IP address for this MAC address in your router and give it the DNS name, now or after pressing Create. The machine starts once DNS knows the name."; }
         }
-        // always in view, however long the form is
-        Rectangle { height: 1px; background: Look.card-border; }
-        VerticalLayout {
-            padding: 16px;
-            padding-left: 28px;
-            padding-right: 28px;
-            spacing: 10px;
-            if root.message != "": Text { text: root.message; color: Look.bad; wrap: word-wrap; }
-            HorizontalLayout {
-                spacing: 8px;
-                alignment: end;
-                Button { text: "Cancel"; clicked => { root.cancel(); } }
-                Button { text: "Create"; primary: true; clicked => { root.create(); } }
-            }
+        Footer {
+            message: root.message;
+            Button { text: "Cancel"; clicked => { root.cancel(); } }
+            Button { text: "Create"; primary: true; clicked => { root.create(); } }
         }
     }
 }
