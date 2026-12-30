@@ -73,6 +73,8 @@ try {
   Shot "3-shutting-down"
   Start-Sleep 4
   Shot "4-stopped"
+  Press "media-server"          # on again: does not ask
+  Start-Sleep 4
   Press "SSH Keys"
   Shot "5-ssh-keys"
   Press "Copy Private Key"      # only text, not for the clipboard history, and gone after a while
