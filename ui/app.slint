@@ -31,16 +31,23 @@ component ConnectionsPage inherits Page {
         RowCard {
             icon: Ic.server;
             title: r.name;
-            sub: r.problem != "" ? r.problem : r.details;
+            sub: r.details;
             state: r.state;
             state-text: r.state-text;
             state-width: 116px;
-            if root.removing != r.id && r.new-certificate: Mid { Button { text: "Trust New Certificate"; clicked => { root.trust(r.id); } } }
             if root.removing != r.id: Mid { Button { text: "Edit"; accessible-label: "Edit " + r.name; clicked => { root.edit(r.id); } } }
             if root.removing != r.id: Mid { Button { text: "Remove"; accessible-label: "Remove " + r.name; clicked => { root.removing = r.id; } } }
             if root.removing == r.id: Text { text: "Take it off this list?"; color: Look.text; vertical-alignment: center; }
             if root.removing == r.id: Mid { Button { text: "Remove"; primary: true; clicked => { root.removing = ""; root.remove(r.id); } } }
             if root.removing == r.id: Mid { Button { text: "Cancel"; clicked => { root.removing = ""; } } }
+        }
+        if r.problem != "": HorizontalLayout {
+            padding-left: 18px;
+            padding-right: 18px;
+            padding-bottom: 6px;
+            spacing: 14px;
+            Text { text: r.problem; horizontal-stretch: 1; vertical-alignment: center; font-size: 12px; color: Look.bad; wrap: word-wrap; }
+            if r.new-certificate: Mid { Button { text: "Trust New Certificate"; clicked => { root.trust(r.id); } } }
         }
     }
     if root.rows.length > 0: Gap { }

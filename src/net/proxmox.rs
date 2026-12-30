@@ -420,4 +420,45 @@ mod tests {
         let c = Client::with_base("http://127.0.0.1:1/api2/json".into(), "x", "y", Arc::default());
         assert_eq!(c.read().await, Err(Error::NoAnswer));
     }
+
+    /// Answers every request over TLS with a certificate of its own making; returns its port.
+    async fn tls_server() -> u16 {
+        let made = rcgen::generate_simple_self_signed(["127.0.0.1".to_string()]).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(made.key_pair.serialize_der());
+        let config = rustls::ServerConfig::builder_with_provider(crate::net::tls::provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![made.cert.der().clone()], key.into())
+            .unwrap();
+        let tls = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = l.accept().await {
+                let Ok(mut s) = tls.accept(s).await else { continue };
+                let _ = s.read(&mut [0u8; 4096]).await;
+                let body = r#"{"data":{"version":"9.3.1"}}"#;
+                let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                let _ = s.shutdown().await;
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn another_certificate_is_refused_until_it_is_trusted() {
+        let pins: Arc<Mutex<PinState>> = Arc::default();
+        let ask = |port| {
+            let c = Client::new(&format!("127.0.0.1:{port}"), "crawlspace@pve!app", "secret", pins.clone());
+            async move { c.get::<Version>("/version").await.map(|v| v.version) }
+        };
+        let first = tls_server().await;
+        assert_eq!(ask(first).await, Ok("9.3.1".into()));
+        assert_eq!(ask(first).await, Ok("9.3.1".into()));
+        let other = tls_server().await;
+        assert_eq!(ask(other).await, Err(Error::CertificateChanged));
+        pins.lock().unwrap().pinned.clear();
+        assert_eq!(ask(other).await, Ok("9.3.1".into()));
+    }
 }
