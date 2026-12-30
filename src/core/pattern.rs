@@ -1,5 +1,5 @@
 //! How the machines are named: the name in Proxmox and the name in DNS, as the user writes them
-//! down once. In a pattern * is the application and # the number, such as `vm-*-#` with `*-#.lan`.
+//! down once. In a pattern * is the application and # the number, such as `pve-*-#` with `*-#.pve`.
 
 use crate::core::ssh::valid_host;
 
@@ -11,9 +11,8 @@ pub struct Pattern {
 }
 
 impl Default for Pattern {
-    /// Both names are the same.
     fn default() -> Pattern {
-        Pattern { proxmox: "*".into(), dns: "*".into() }
+        Pattern { proxmox: "pve-*-#".into(), dns: "*-#.pve".into() }
     }
 }
 
@@ -34,6 +33,11 @@ fn fill(p: &str, app: &str, number: Option<u32>) -> String {
 }
 
 impl Pattern {
+    /// Both names are the same: the default of earlier versions.
+    pub fn same() -> Pattern {
+        Pattern { proxmox: "*".into(), dns: "*".into() }
+    }
+
     /// What is wrong with it, for the user.
     pub fn problem(&self) -> Option<&'static str> {
         let (Some(p), Some(d)) = (split(&self.proxmox), split(&self.dns)) else {
@@ -69,10 +73,32 @@ impl Pattern {
         Some(fill(&self.dns, &app, number)).filter(|n| valid_host(n))
     }
 
+    /// The names in DNS that a machine may have, the likely ones first. One whose name does not
+    /// fit the pattern has its whole name there, with the domain of the pattern or without it.
+    pub fn dns_names(&self, proxmox: &str) -> Vec<String> {
+        if let Some(n) = self.dns_name(proxmox) {
+            return vec![n];
+        }
+        let name = proxmox.to_lowercase();
+        let (Some((before, _, _)), Some((_, _, domain))) = (split(&self.proxmox), split(&self.dns)) else { return vec![] };
+        let short = name.strip_prefix(before).filter(|s| !s.is_empty() && !before.is_empty());
+        let mut all = vec![];
+        for n in [short.map(|s| format!("{s}{domain}")), Some(format!("{name}{domain}")), Some(name.clone())].into_iter().flatten() {
+            if valid_host(&n) && !all.contains(&n) {
+                all.push(n);
+            }
+        }
+        all
+    }
+
     /// The name in Proxmox for a new machine: what the user typed with the first number that no
-    /// other machine has. A number that was typed too stays.
+    /// other machine has. A number that was typed too stays, and so does the whole name.
     pub fn new_name(&self, typed: &str, names: &[String]) -> String {
         let typed = typed.trim();
+        if self.read(typed).is_some_and(|(_, n)| n.is_some()) && split(&self.proxmox).is_some_and(|p| !p.0.is_empty()) {
+            return typed.into();
+        }
+        let typed = split(&self.proxmox).and_then(|p| typed.strip_prefix(p.0)).unwrap_or(typed);
         let between = split(&self.proxmox).and_then(|p| p.1);
         let Some(between) = between.filter(|_| !typed.is_empty()) else { return if typed.is_empty() { String::new() } else { fill(&self.proxmox, typed, None) } };
         if let Some((app, n)) = apart(typed, between) {
@@ -105,8 +131,8 @@ mod tests {
         for no in ["photos-1", "vm-photos", "vm--1", "vm-photos-01", "vm-a b-1", ""] {
             assert_eq!(p().dns_name(no), None, "{no}");
         }
-        assert_eq!(Pattern::default().dns_name("files").as_deref(), Some("files"));
-        assert_eq!(Pattern { dns: "*.lan".into(), ..Default::default() }.dns_name("files").as_deref(), Some("files.lan"));
+        assert_eq!(Pattern::same().dns_name("files").as_deref(), Some("files"));
+        assert_eq!(Pattern { dns: "*.lan".into(), ..Pattern::same() }.dns_name("files").as_deref(), Some("files.lan"));
     }
 
     #[test]
@@ -116,12 +142,33 @@ mod tests {
         assert_eq!(p().new_name("music", &names), "vm-music-1");
         assert_eq!(p().new_name("photos-7", &names), "vm-photos-7");
         assert_eq!(p().new_name("", &names), "");
-        assert_eq!(Pattern::default().new_name("files", &names), "files");
+        assert_eq!(p().new_name("vm-photos-1", &names), "vm-photos-1");
+        assert_eq!(p().new_name("vm-photos", &names), "vm-photos-2");
+        assert_eq!(p().new_name("vm-", &names), "");
+        assert_eq!(Pattern::same().new_name("files", &names), "files");
+        assert_eq!(Pattern::same().new_name("vm-files-1", &names), "vm-files-1");
+    }
+
+    #[test]
+    fn names_that_do_not_fit() {
+        assert_eq!(p().dns_names("vm-photos-1"), ["photos-1.lan"]);
+        assert_eq!(p().dns_names("Home-Assistant"), ["home-assistant.lan", "home-assistant"]);
+        assert_eq!(p().dns_names("web-2"), ["web-2.lan", "web-2"]);
+        assert_eq!(p().dns_names("vm-nas"), ["nas.lan", "vm-nas.lan", "vm-nas"]);
+        assert_eq!(p().dns_names("a b"), [""; 0]);
+        assert_eq!(Pattern::same().dns_names("files"), ["files"]);
+    }
+
+    #[test]
+    fn the_default() {
+        let p = Pattern::default();
+        assert_eq!(p.dns_name("pve-test-1").as_deref(), Some("test-1.pve"));
+        assert_eq!(p.new_name("test", &[]), "pve-test-1");
     }
 
     #[test]
     fn wrong_patterns() {
-        assert_eq!((p().problem(), Pattern::default().problem()), (None, None));
+        assert_eq!((p().problem(), Pattern::default().problem(), Pattern::same().problem()), (None, None, None));
         for (a, b) in [("", "*"), ("*", "x"), ("**", "*"), ("*-#", "*"), ("*#", "*#"), ("A *", "*"), ("#-*", "#-*"), ("*", "* x")] {
             assert!(Pattern { proxmox: a.into(), dns: b.into() }.problem().is_some(), "{a} {b}");
         }

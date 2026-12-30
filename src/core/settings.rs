@@ -68,8 +68,11 @@ pub struct Settings {
     pub no_snapshots: bool,
     /// How machines are named.
     pub names: Pattern,
-    /// Where the addresses for new machines start, by Place::key.
-    pub first_ips: std::collections::BTreeMap<String, std::net::Ipv4Addr>,
+    /// The user wrote them down. Else they follow the default.
+    pub names_typed: bool,
+    /// Where the addresses for new machines start, by Place::key, if the user typed it. None: no
+    /// address is suggested. Else they start right after the one of the host.
+    pub first_ips: std::collections::BTreeMap<String, Option<std::net::Ipv4Addr>>,
     /// Optional, for the reservations and DNS names of new machines.
     pub unifi: Option<Unifi>,
     /// What every new Ubuntu server gets.
@@ -82,7 +85,7 @@ impl Settings {
     pub fn load(path: &Path) -> Settings {
         let Ok(text) = std::fs::read_to_string(path) else { return Settings::default() };
         match serde_json::from_str::<Settings>(&text) {
-            Ok(s) => s.without_ips(),
+            Ok(s) => s.without_ips().with_names(),
             Err(e) => {
                 log::error!("settings file: {e}");
                 let _ = std::fs::rename(path, path.with_file_name("settings.bad.json"));
@@ -96,6 +99,14 @@ impl Settings {
         self.addresses.retain(|_, a| !is_ip(a));
         self.servers.retain(|s| !is_ip(&s.address));
         self.connections.iter_mut().for_each(|c| c.peers.retain(|p| !is_ip(&p.address)));
+        self
+    }
+
+    /// The default of earlier versions, never touched, becomes the one of now.
+    fn with_names(mut self) -> Settings {
+        if !self.names_typed && self.names == Pattern::same() {
+            self.names = Pattern::default();
+        }
         self
     }
 
@@ -222,6 +233,16 @@ mod tests {
         for bad in ["", "a b", "x:0", "x:99999", "me@host", "-x", "192.168.1.10", "192.168.1.10:8006"] {
             assert!(clean_address(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn typed_names_stay() {
+        let read = |t: &str| serde_json::from_str::<Settings>(t).unwrap().with_names();
+        assert_eq!(read("{}").names, Pattern::default());
+        assert_eq!(read(r#"{"names":{"proxmox":"*","dns":"*"}}"#).names, Pattern::default());
+        assert_eq!(read(r#"{"names":{"proxmox":"*","dns":"*"},"namesTyped":true}"#).names, Pattern::same());
+        assert_eq!(read(r#"{"names":{"proxmox":"*","dns":"*.lan"}}"#).names.dns, "*.lan");
+        assert_eq!(read(r#"{"firstIps":{"a/b":"10.0.0.1","a/c":null}}"#).first_ips.into_values().collect::<Vec<_>>(), [Some([10, 0, 0, 1].into()), None]);
     }
 
     #[test]

@@ -167,7 +167,7 @@ fn main() {
                 SshRow { host: "basement".into(), vmid: 102, name: "web".into(), details: "alex@web.home.arpa".into(), state: 3, state_text: "No key yet".into(), can_put: true, can_free: false },
             ])));
             w.set_page(page);
-            view::first_ips(&w, hosts, &[("attic/pve".to_string(), [192, 168, 1, 20].into())].into());
+            view::first_ips(&w, hosts, &[("attic/pve".to_string(), [192, 168, 1, 11].into()), ("basement/pve".to_string(), [192, 168, 1, 100].into())].into(), |_| false);
             w.set_opened(opened.into());
             w.set_ask(ask);
             w.show().unwrap();

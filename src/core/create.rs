@@ -61,6 +61,8 @@ pub struct Place {
     pub storages: Vec<Storage>,
     /// The one most machines use first.
     pub networks: Vec<Network>,
+    /// The address of the node itself in the first of these.
+    pub own: Option<std::net::Ipv4Addr>,
     /// Where a downloaded system image can go, the first choice first; none until the user allows
     /// it on a storage.
     pub image_storages: Vec<String>,
@@ -377,6 +379,7 @@ pub fn demo_places() -> Vec<Place> {
         memory_free: (memory - used) * GB,
         storages: vec![Storage { name: "local-zfs".into(), free: free * GB, files: false }],
         networks: vec![Network { bridge: "vmbr0".into(), vlan: None }],
+        own: None,
         image_storages: vec!["local".into()],
         isos: vec!["local:iso/debian-13-netinst.iso".into()],
     };

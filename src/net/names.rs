@@ -38,14 +38,14 @@ pub struct Found {
     pub unnamed: Option<(String, Unnamed)>,
 }
 
-/// `ip` is what the guest agent says, `should` the name that follows from the one in Proxmox.
-pub fn find(dns: &dyn Dns, ip: Option<&str>, should: Option<&str>) -> Found {
+/// `ip` is what the guest agent says, `should` the names that follow from the one in Proxmox.
+pub fn find(dns: &dyn Dns, ip: Option<&str>, should: &[String]) -> Found {
     let ip = ip.and_then(|i| i.parse::<IpAddr>().ok());
     let mut found = Found::default();
-    if let Some(s) = should {
+    for s in should {
         let all = dns.addresses(s);
-        found.unnamed = match ip {
-            Some(ip) if all.contains(&ip) => return Found { name: Some(s.into()), ..found },
+        let unnamed = match ip {
+            Some(ip) if all.contains(&ip) => return Found { name: Some(s.into()), ..Default::default() },
             _ if all.is_empty() => Some((s.to_string(), Unnamed::Unknown)),
             Some(_) => Some((s.to_string(), Unnamed::Elsewhere)),
             // (a public address would be some web page with the same name)
@@ -54,6 +54,8 @@ pub fn find(dns: &dyn Dns, ip: Option<&str>, should: Option<&str>) -> Found {
                 None => Some((s.to_string(), Unnamed::Elsewhere)),
             },
         };
+        // (the first is the one it should have)
+        found.unnamed = found.unnamed.or(unnamed);
     }
     // the name that DNS has for its address, if it leads back there
     let other = ip.and_then(|ip| {
@@ -69,20 +71,20 @@ pub fn find(dns: &dyn Dns, ip: Option<&str>, should: Option<&str>) -> Found {
 /// Remembers the answers for a while.
 #[derive(Default)]
 pub struct Names {
-    known: Mutex<HashMap<(u32, Option<String>, Option<String>), (Found, Instant)>>,
+    known: Mutex<HashMap<(u32, Option<String>, Vec<String>), (Found, Instant)>>,
 }
 
 impl Names {
     /// Puts the names into the machines that are on. Asks DNS, so not on the UI thread.
     pub fn fill(&self, dns: &dyn Dns, pattern: &Pattern, r: &mut Reading) {
         for m in r.machines.iter_mut().filter(|m| m.running) {
-            let should = pattern.dns_name(&m.name);
+            let should = pattern.dns_names(&m.name);
             let key = (m.vmid, m.guest.address.clone(), should.clone());
             let before = self.known.lock().unwrap().get(&key).cloned();
             let found = match before {
                 Some((f, at)) if at.elapsed() < Duration::from_secs(if f.name.is_some() { 600 } else { 60 }) => f,
                 _ => {
-                    let f = find(dns, m.guest.address.as_deref(), should.as_deref());
+                    let f = find(dns, m.guest.address.as_deref(), &should);
                     self.known.lock().unwrap().insert(key, (f.clone(), Instant::now()));
                     f
                 }
@@ -117,6 +119,11 @@ pub fn taken(dns: &dyn Dns, ip: Ipv4Addr) -> Option<Taken> {
         return Some(Taken::Named(n.trim_end_matches('.').to_lowercase()));
     }
     (dns.ping(ip) || dns.ssh_at(ip.into())).then_some(Taken::Answers)
+}
+
+/// Where the addresses for the machines on a host start: right after its own.
+pub fn after(host: Ipv4Addr) -> Option<Ipv4Addr> {
+    (host.octets()[3] < 254 && host.is_private()).then(|| Ipv4Addr::from(u32::from(host) + 1))
 }
 
 /// The first address from `first` up that nothing seems to have. It ends before the next of
@@ -172,7 +179,7 @@ mod tests {
 
     #[test]
     fn only_names_that_lead_to_the_machine() {
-        let f = |ip: Option<&str>, s: &str| find(&Made::default(), ip, Some(s));
+        let f = |ip: Option<&str>, s: &str| find(&Made::default(), ip, &[s.to_string()]);
         let named = |n: &str, ssh| Found { name: Some(n.into()), ssh, unnamed: None };
         let not = |n: &str, u| Found { unnamed: Some((n.into(), u)), ..Default::default() };
         assert_eq!(f(Some("10.0.0.5"), "files.lan"), named("files.lan", false));
@@ -186,7 +193,11 @@ mod tests {
         assert_eq!(f(None, "files.lan"), named("files.lan", true));
         assert_eq!(f(None, "printer.lan"), named("printer.lan", false));
         assert_eq!(f(None, "example.lan"), not("example.lan", Unnamed::Elsewhere));
-        assert_eq!(find(&Made::default(), None, None), Found::default());
+        assert_eq!(find(&Made::default(), None, &[]), Found::default());
+        // one of several
+        let several = |ip| find(&Made::default(), ip, &["new.lan".into(), "files.lan".into()]);
+        assert_eq!(several(Some("10.0.0.5")), named("files.lan", false));
+        assert_eq!(several(Some("10.0.0.4")), not("new.lan", Unnamed::Unknown));
     }
 
     #[test]
@@ -194,8 +205,8 @@ mod tests {
         let (names, dns) = (Names::default(), Made::default());
         let m = Machine { vmid: 1, running: true, guest: crate::core::machines::Guest { address: Some("10.0.0.1".into()), ..Default::default() }, ..Default::default() };
         let mut r = Reading { machines: vec![m.clone(), Machine { running: false, vmid: 2, ..m }], ..Default::default() };
-        names.fill(&dns, &Pattern::default(), &mut r);
-        names.fill(&dns, &Pattern::default(), &mut r);
+        names.fill(&dns, &Pattern::same(), &mut r);
+        names.fill(&dns, &Pattern::same(), &mut r);
         assert_eq!((r.machines[0].dns.as_deref(), &r.machines[1].dns), (Some("web.home.arpa"), &None));
         assert_eq!(dns.asked.load(Ordering::Relaxed), 1);
     }

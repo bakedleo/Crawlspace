@@ -103,6 +103,7 @@ try {
   Shot "6-connection-add"
   Press "Cancel"
   Press "General"
+  [void](Find "pve-photos-1 is photos-1.pve")   # by default
   Fill "Name in Proxmox" "vm-*-#"
   Fill "Name in DNS" "*-#.home.arpa"
   [void](Find "vm-photos-1 is photos-1.home.arpa")

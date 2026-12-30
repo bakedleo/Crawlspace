@@ -175,8 +175,9 @@ pub fn pattern_hint(p: &Pattern) -> String {
 }
 
 /// The hosts on the General page, filled anew only when there are others than before, so that
-/// nobody loses the place where they type.
-pub fn first_ips(w: &MainWindow, hosts: &[Host], first: &std::collections::BTreeMap<String, std::net::Ipv4Addr>) {
+/// nobody loses the place where they type. An address that was read meanwhile goes into its row,
+/// unless the user typed one (`typed`).
+pub fn first_ips(w: &MainWindow, hosts: &[Host], first: &std::collections::BTreeMap<String, std::net::Ipv4Addr>, typed: impl Fn(&str) -> bool) {
     let rows: Vec<FirstIp> = shown(hosts)
         .flat_map(|h| h.reading.nodes.iter().map(move |n| (h, n)))
         .map(|(h, n)| {
@@ -186,6 +187,13 @@ pub fn first_ips(w: &MainWindow, hosts: &[Host], first: &std::collections::BTree
         .collect();
     if w.get_page() != 3 || w.get_first_ips().iter().map(|r| r.key).ne(rows.iter().map(|r| r.key.clone())) {
         w.set_first_ips(ModelRc::new(VecModel::from(rows)));
+        return;
+    }
+    let shown = w.get_first_ips();
+    for (i, r) in rows.into_iter().enumerate() {
+        if !typed(&r.key) && shown.row_data(i).is_some_and(|s| s.start != r.start) {
+            shown.set_row_data(i, r);
+        }
     }
 }
 

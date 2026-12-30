@@ -8,6 +8,7 @@ use crate::net::tls::{pinned_config, PinState};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -95,6 +96,14 @@ struct Volume {
 #[derive(Deserialize)]
 struct Bridge {
     iface: String,
+    #[serde(default)]
+    address: Option<String>,
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default, rename = "vlan-id")]
+    vlan: serde_json::Value,
+    #[serde(default, rename = "vlan-raw-device")]
+    on: Option<String>,
 }
 
 /// One entry of /cluster/status: the cluster itself, or a node. A server on its own has one node.
@@ -580,6 +589,7 @@ impl Client {
                 isos.extend(self.volumes(node, &s.storage, "iso").await.unwrap_or_default());
             }
             isos.retain(|v| v.to_lowercase().ends_with(".iso"));
+            let networks = self.networks(node).await?;
             out.push(Place {
                 host: host.into(),
                 label: if nodes.len() == 1 { name.into() } else { node.clone() },
@@ -588,13 +598,45 @@ impl Client {
                 memory: n.maxmem,
                 memory_free: n.maxmem.saturating_sub(n.mem),
                 storages,
-                networks: self.networks(node).await?,
+                own: self.own(node, &networks).await,
+                networks,
                 image_storages,
                 isos,
             });
         }
         out.sort_by_cached_key(|p| p.label.to_lowercase());
         Ok(out)
+    }
+
+    /// The address of each node that is on, in the network that its new machines use.
+    pub async fn own_addresses(&self) -> Result<Vec<(String, Ipv4Addr)>, Error> {
+        let all: Vec<Resource> = self.get("/cluster/resources").await?;
+        let mut out = vec![];
+        for n in all.iter().filter(|x| x.r#type == "node" && x.status == "online") {
+            let networks = self.networks(&n.node).await?;
+            out.extend(self.own(&n.node, &networks).await.map(|a| (n.node.clone(), a)));
+        }
+        Ok(out)
+    }
+
+    async fn own(&self, node: &str, networks: &[Network]) -> Option<Ipv4Addr> {
+        let first = networks.first()?;
+        let kind = if first.vlan.is_some() { "vlan" } else { "any_bridge" };
+        let all: Vec<Bridge> = self.get(&format!("/nodes/{node}/network?type={kind}")).await.ok()?;
+        let at = |b: &Bridge| match first.vlan {
+            None => b.iface == first.bridge,
+            Some(v) => b.iface == format!("{}.{v}", first.bridge) || b.on.as_ref() == Some(&first.bridge) && [v.to_string(), format!("\"{v}\"")].contains(&b.vlan.to_string()),
+        };
+        let b = all.iter().find(|b| at(b))?;
+        if let Some(a) = b.address.as_ref().and_then(|a| a.split('/').next()?.parse().ok()) {
+            return Some(a);
+        }
+        // (by DHCP the file has none; then it is the one that the host has for its own name)
+        if b.method.as_deref() != Some("dhcp") || first.vlan.is_some() {
+            return None;
+        }
+        let members: Vec<Member> = self.get("/cluster/status").await.ok()?;
+        members.iter().find(|m| m.r#type == "node" && m.name == node)?.ip.as_ref()?.parse().ok()
     }
 
     /// The bridges of the node, and the VLANs that its machines use on them; what most machines
@@ -753,7 +795,8 @@ pub(crate) mod tests {
                     {"storage":"gone","content":"images","active":0,"enabled":1,"avail":700}]"#
                 }
                 "GET /nodes/a/storage/local/content?content=iso" => r#"[{"volid":"local:iso/debian.iso"},{"volid":"local:iso/tool.img"}]"#,
-                "GET /nodes/a/network?type=any_bridge" => r#"[{"iface":"vmbr0"},{"iface":"vmbr1"}]"#,
+                "GET /nodes/a/network?type=any_bridge" => r#"[{"iface":"vmbr0","address":"10.0.0.1"},{"iface":"vmbr1"}]"#,
+                "GET /nodes/a/network?type=vlan" => r#"[{"iface":"vmbr0.3","address":"10.0.3.1"},{"iface":"servers","vlan-id":"2","vlan-raw-device":"vmbr0","address":"10.0.2.1"}]"#,
                 "GET /nodes/a/qemu" => r#"[{"vmid":1,"status":"stopped"},{"vmid":2,"status":"stopped"},{"vmid":3,"status":"stopped"}]"#,
                 "GET /nodes/a/qemu/3/config" => r#"{"net0":"virtio=X,bridge=vmbr1","cores":2}"#,
                 l if l.ends_with("/config") => r#"{"net0":"virtio=X,bridge=vmbr0,tag=2"}"#,
@@ -771,6 +814,10 @@ pub(crate) mod tests {
         assert_eq!(p.storages.iter().map(|s| s.files).collect::<Vec<_>>(), [true, false]);
         assert_eq!(p.networks.iter().map(|n| n.label()).collect::<Vec<_>>(), ["vmbr0, VLAN 2", "vmbr1", "vmbr0"]);
         assert_eq!((p.image_storages.join(" "), p.isos.len()), ("local big".into(), 1));
+        assert_eq!(p.own, Some([10, 0, 2, 1].into()));
+        assert_eq!(c.own_addresses().await.unwrap(), [("a".to_string(), Ipv4Addr::from([10, 0, 2, 1]))]);
+        let own = |bridge: &str| Network { bridge: bridge.into(), vlan: None };
+        assert_eq!((c.own("a", &[own("vmbr0")]).await, c.own("a", &[own("vmbr1")]).await), (Some([10, 0, 0, 1].into()), None));
     }
 
     #[tokio::test]

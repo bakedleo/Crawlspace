@@ -46,6 +46,8 @@ pub enum Cmd {
     /// For a new machine on this host: the suggested address, and whether UniFi was asked too.
     Suggested(String, Option<std::net::Ipv4Addr>, bool),
     /// What an address that was typed for it belongs to.
+    /// The addresses of hosts, by Place::key.
+    Own(Vec<(String, std::net::Ipv4Addr)>),
     IpChecked(String, Option<names::Taken>),
     /// The private key has been in the clipboard long enough.
     TakeBack(u32),
@@ -175,6 +177,9 @@ struct App {
     unifi_state: Option<Result<(), String>>,
     /// How machines are named, for the readers of the Proxmox servers.
     pattern: Arc<Mutex<Pattern>>,
+    /// The addresses of the hosts, by Place::key, and the hosts that were on when they were read.
+    own: HashMap<String, std::net::Ipv4Addr>,
+    own_asked: HashMap<String, Vec<String>>,
     /// By connection: whether the server lets the app set processor affinity.
     affinity: HashMap<String, bool>,
     /// The connections whose token the server refuses.
@@ -211,8 +216,6 @@ impl App {
             for h in machines::demo() {
                 settings.connections.push(Connection { id: h.id, name: h.name, address: h.address, token_id: "crawlspace@pve!app-1a2b".into(), token_secret_enc: "made up".into(), ..Default::default() });
             }
-            settings.names.dns = "*.home.arpa".into();
-            settings.first_ips.insert("attic/pve".into(), [192, 168, 1, 23].into());
         }
         theme::set_appearance(&settings.appearance);
         let pattern = Arc::new(Mutex::new(settings.names.clone()));
@@ -230,6 +233,8 @@ impl App {
             unifi: None,
             unifi_state: None,
             pattern,
+            own: if demo { [("attic/pve".into(), [192, 168, 1, 10].into()), ("basement/pve".into(), [192, 168, 1, 99].into())].into() } else { HashMap::new() },
+            own_asked: HashMap::new(),
             affinity: HashMap::new(),
             bad_token: vec![],
             care: HashMap::new(),
@@ -276,6 +281,7 @@ impl App {
     /// Starts reading a server, in place of an older task for it.
     fn connect(&mut self, c: &Connection) {
         self.new_certificate.retain(|x| x != &c.id);
+        self.own_asked.remove(&c.id);
         let secret = match sys::unprotect(&c.token_secret_enc) {
             Ok(s) if !s.is_empty() => s,
             other => {
@@ -346,6 +352,7 @@ impl App {
                 if !self.affinity.contains_key(&id) {
                     self.check_affinity(&id);
                 }
+                self.read_own(&id, &reading);
                 if let Some(h) = self.host(&id) {
                     if h.link != Link::Connected {
                         log::info!("{id}: connected, Proxmox {}, {} machines", reading.version, reading.machines.len());
@@ -480,7 +487,7 @@ impl App {
             }
             w.set_connections(rows);
             view::unifi(w, self.settings.unifi.as_ref().map(|u| u.address.as_str()), self.unifi_state.as_ref());
-            view::first_ips(w, &self.hosts, &self.settings.first_ips);
+            view::first_ips(w, &self.hosts, &self.first_ips(), |k| self.settings.first_ips.contains_key(k));
         }
         self.show_keys();
         self.show_servers();
@@ -647,6 +654,7 @@ impl App {
         let Some(w) = &self.new else { return };
         match r {
             Ok(places) => {
+                self.own.extend(places.iter().filter_map(|p| Some((p.key(), p.own?))));
                 self.places = places;
                 w.set_places(view::strings(self.places.iter().map(|p| p.label.clone())));
                 w.set_place(0);
@@ -668,15 +676,15 @@ impl App {
         w.set_ip(SharedString::new());
         w.set_ip_bad(false);
         w.set_ip_note(SharedString::new());
-        let Some(first) = self.settings.first_ips.get(&p.key()).copied() else { return };
+        let Some(first) = self.first_ip(&p.key()) else { return };
         if self.demo {
             return push(Cmd::Suggested(p.key(), Some(first), false));
         }
         w.set_ip_note("Looking for a free address…".into());
-        let starts: Vec<_> = self.settings.first_ips.values().copied().collect();
+        let starts: Vec<_> = self.first_ips().into_values().collect();
         let all = || self.hosts.iter().flat_map(|h| h.reading.machines.iter());
-        let names: Vec<String> = all().flat_map(|m| [self.settings.names.dns_name(&m.name), m.typed.as_ref().map(|(t, _)| t.clone())]).flatten().collect();
-        let mut known: Vec<std::net::Ipv4Addr> = all().filter_map(|m| m.guest.address.as_ref()?.parse().ok()).chain(self.hosts.iter().flat_map(|h| h.reading.nodes.iter()).filter_map(|n| n.address.as_ref()?.parse().ok())).collect();
+        let names: Vec<String> = all().flat_map(|m| self.settings.names.dns_names(&m.name).into_iter().chain(m.typed.as_ref().map(|(t, _)| t.clone()))).collect();
+        let mut known: Vec<std::net::Ipv4Addr> = all().filter_map(|m| m.guest.address.as_ref()?.parse().ok()).chain(self.hosts.iter().flat_map(|h| h.reading.nodes.iter()).filter_map(|n| n.address.as_ref()?.parse().ok())).chain(self.own.values().copied()).collect();
         let place = p.key();
         let unifi = self.unifi.as_ref().map(|(_, u)| u.clone());
         self.rt.spawn(async move {
@@ -866,6 +874,32 @@ impl App {
     }
 
     /// Finds out whether the server lets the app set processor affinity.
+    /// Reads the addresses of the hosts, once and when another one is on.
+    fn read_own(&mut self, id: &str, reading: &Reading) {
+        let on: Vec<String> = reading.nodes.iter().filter(|n| n.online).map(|n| n.name.clone()).collect();
+        let Some(run) = self.runs.get(id).filter(|_| self.own_asked.get(id) != Some(&on)) else { return };
+        let (client, id) = (run.client.clone(), id.to_string());
+        self.own_asked.insert(id.clone(), on);
+        self.rt.spawn(async move {
+            match client.own_addresses().await {
+                Ok(all) => push(Cmd::Own(all.into_iter().map(|(n, a)| (format!("{id}/{n}"), a)).collect())),
+                Err(e) => log::warn!("{id}: addresses of the hosts: {e}"),
+            }
+        });
+    }
+
+    /// Where the addresses for new machines start: what the user typed, or right after the host.
+    fn first_ip(&self, key: &str) -> Option<std::net::Ipv4Addr> {
+        match self.settings.first_ips.get(key) {
+            Some(typed) => *typed,
+            None => self.own.get(key).and_then(|o| names::after(*o)),
+        }
+    }
+
+    fn first_ips(&self) -> std::collections::BTreeMap<String, std::net::Ipv4Addr> {
+        machines::shown(&self.hosts).flat_map(|h| h.reading.nodes.iter().map(move |n| format!("{}/{}", h.id, n.name))).filter_map(|k| Some((k.clone(), self.first_ip(&k)?))).collect()
+    }
+
     fn check_affinity(&self, id: &str) {
         let Some(run) = self.runs.get(id).filter(|_| !self.demo) else { return };
         let (id, address) = (id.to_string(), run.client.address());
@@ -1158,6 +1192,10 @@ impl App {
                 self.affinity.insert(id, ready);
                 self.show_state();
             }
+            Cmd::Own(all) => {
+                self.own.extend(all);
+                self.show_state();
+            }
             Cmd::Care(target, news) => self.on_care(target, news),
             Cmd::Unifi(address, r) => {
                 let Some(u) = self.settings.unifi.as_mut().filter(|u| u.address == address) else { return };
@@ -1337,6 +1375,7 @@ impl App {
                 w.set_pattern_hint(view::pattern_hint(&p).into());
                 if problem.is_none() {
                     self.settings.names = p.clone();
+                    self.settings.names_typed = true;
                     *self.pattern.lock().unwrap() = p;
                     self.save();
                 }
@@ -1346,8 +1385,8 @@ impl App {
                 let ip = typed.trim().parse::<std::net::Ipv4Addr>().ok().filter(|i| i.is_private());
                 w.set_ip_message(if ip.is_none() && !typed.trim().is_empty() { "Type an address of your network, such as 192.168.1.20, or leave it empty." } else { "" }.into());
                 match ip {
-                    Some(ip) => self.settings.first_ips.insert(host, ip),
-                    None if typed.trim().is_empty() => self.settings.first_ips.remove(&host),
+                    Some(ip) => self.settings.first_ips.insert(host, Some(ip)),
+                    None if typed.trim().is_empty() => self.settings.first_ips.insert(host, None),
                     None => return,
                 };
                 self.save();
