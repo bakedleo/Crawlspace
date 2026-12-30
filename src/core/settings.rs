@@ -116,10 +116,24 @@ pub fn split_token(pasted: &str) -> Result<(String, String), &'static str> {
     }
 }
 
-/// What the token may do: see machines and change their state, and make new ones.
-const RIGHTS: &str = "VM.Audit,VM.PowerMgmt,VM.GuestAgent.Audit,Sys.Audit,Datastore.Audit,\
-VM.Allocate,VM.Config.Disk,VM.Config.CPU,VM.Config.Memory,VM.Config.Network,VM.Config.HWType,VM.Config.Options,VM.Config.Cloudinit,\
-Datastore.AllocateSpace,Datastore.AllocateTemplate,Sys.AccessNetwork,SDN.Use";
+/// What the token may do, by what the app does with it. All of it is asked for at once, also for
+/// what comes later. Not in it: users, rights, the settings of hosts and storages, and running
+/// anything inside a machine.
+const RIGHTS: [(&str, &str); 4] = [
+    ("see your machines", "VM.Audit VM.GuestAgent.Audit Sys.Audit Datastore.Audit"),
+    ("start and stop machines", "VM.PowerMgmt"),
+    (
+        "create machines",
+        "VM.Allocate VM.Config.Disk VM.Config.CDROM VM.Config.CPU VM.Config.Memory VM.Config.Network VM.Config.HWType VM.Config.Options \
+         VM.Config.Cloudinit Datastore.AllocateSpace Datastore.AllocateTemplate Sys.AccessNetwork SDN.Use",
+    ),
+    ("take snapshots", "VM.Snapshot VM.Snapshot.Rollback"),
+];
+
+/// What the app can't do with a token that has only these rights.
+pub fn lacking(rights: &[String]) -> Vec<&'static str> {
+    RIGHTS.iter().filter(|(_, all)| all.split_whitespace().any(|r| !rights.iter().any(|x| x == r))).map(|(what, _)| *what).collect()
+}
 
 /// The one thing that Proxmox lets only root do. The app's key for the Proxmox server starts this
 /// script, whatever it asks for, and the script takes nothing but this one request.
@@ -140,12 +154,13 @@ exec pvesh set "/nodes/${node%%/*}/qemu/$id/config" "$@""#;
 /// line of a public key) set processor affinity, makes a new token with `suffix` in its name, and
 /// shows the token as one line to copy.
 pub fn proxmox_command(suffix: &str, key: &str) -> String {
+    let rights = RIGHTS.iter().flat_map(|(_, r)| r.split_whitespace()).collect::<Vec<_>>().join(",");
     let script = AFFINITY_SCRIPT.lines().map(|l| format!("'{l}'")).collect::<Vec<_>>().join(" ");
     let key = key.trim().replace('\'', "");
     // the part that is the key itself, without its kind and comment
     let bare = key.split_whitespace().nth(1).unwrap_or(&key).to_string();
     format!(
-        "pveum role add Crawlspace --privs \"{RIGHTS}\" 2>/dev/null || pveum role modify Crawlspace --privs \"{RIGHTS}\"; \
+        "pveum role add Crawlspace --privs \"{rights}\" 2>/dev/null || pveum role modify Crawlspace --privs \"{rights}\"; \
          pveum user add crawlspace@pve 2>/dev/null; \
          printf '%s\\n' {script} > /etc/pve/priv/crawlspace-affinity; \
          mkdir -p -m 700 /root/.ssh; grep -qsF '{bare}' /root/.ssh/authorized_keys || \
@@ -182,6 +197,8 @@ mod tests {
     fn command_shows_the_token_as_one_line() {
         let c = proxmox_command("1a2b", "ssh-ed25519 AAAAkey crawlspace\n");
         assert!(c.contains("app-1a2b --privsep 0"));
+        assert!(c.contains("--privs \"VM.Audit,VM.GuestAgent.Audit,") && c.contains(",SDN.Use,VM.Snapshot,VM.Snapshot.Rollback\""), "{c}");
+        assert_eq!(lacking(&["VM.Audit", "VM.GuestAgent.Audit", "Sys.Audit", "Datastore.Audit", "VM.PowerMgmt", "VM.Snapshot"].map(String::from)), ["create machines", "take snapshots"]);
         assert!(c.ends_with(r"print qq(\n), $t->{q(full-tokenid)}, q(=), $t->{value}, qq(\n\n)'"), "{c}");
         assert!(!c.contains('\n'));
     }

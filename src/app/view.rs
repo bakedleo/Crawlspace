@@ -121,6 +121,12 @@ pub fn connections(hosts: &[Host], new_certificate: impl Fn(&str) -> bool) -> Mo
         } else if h.link == Link::Connected && !r.instead.is_empty() {
             details += &format!(". It does not answer, so Crawlspace uses {}", r.instead);
         }
+        let problem = match r.lacking.as_slice() {
+            what if h.link == Link::Connected && !what.is_empty() => {
+                format!("Crawlspace may not yet {}. Press Copy Command below and run it in the Shell of this server, once for a whole cluster. Keep the token you have.", what.join(", "))
+            }
+            _ => problem.to_string(),
+        };
         ConnectionRow {
             id: h.id.as_str().into(),
             name: h.name.as_str().into(),

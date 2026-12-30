@@ -1,0 +1,493 @@
+//! What Crawlspace asks and does on an Ubuntu server: updates, the standard setup, and the shares
+//! in /etc/fstab. Here are the scripts and what their answers mean; net/ubuntu.rs runs them.
+
+use crate::core::create::Setup;
+use crate::core::ssh::valid_host;
+use base64::Engine;
+
+const MARK: &str = "# Crawlspace:";
+
+/// How a share does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountState {
+    Mounted,
+    NotMounted,
+    NoAnswer,
+}
+
+/// A share in /etc/fstab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mount {
+    pub source: String,
+    pub target: String,
+    pub kind: String,
+    pub read_only: bool,
+    /// Under a comment of Crawlspace. Nothing else in the file is ever changed.
+    pub ours: bool,
+    pub state: MountState,
+}
+
+/// Something in which a server differs from the standard setup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Difference {
+    GuestAgent,
+    NfsSupport,
+    SecurityUpdates,
+    /// The one it has now.
+    TimeZone(String),
+    Packages(Vec<String>),
+    /// Space in the volume group that no volume uses, in bytes.
+    DiskSpace(u64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Report {
+    pub system: String,
+    pub ubuntu: bool,
+    /// None if apt could not tell.
+    pub updates: Option<u32>,
+    pub security: u32,
+    /// The package lists could not be fetched, so there may be more.
+    pub stale: bool,
+    pub restart: bool,
+    pub zone: String,
+    pub agent: bool,
+    /// It is a virtual machine, so the guest agent makes sense.
+    pub virtual_machine: bool,
+    pub nfs: bool,
+    pub auto: bool,
+    pub missing: Vec<String>,
+    pub unused: u64,
+    pub fstab: String,
+    pub mounts: Vec<Mount>,
+}
+
+/// Text for the shell in single quotes.
+fn quoted(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+fn packed(s: &str) -> String {
+    base64::engine::general_purpose::STANDARD.encode(s)
+}
+
+/// Asks a server for all of the report. `packages` are the extra ones of the standard setup.
+pub fn check_script(packages: &str) -> String {
+    let packages: Vec<String> = packages.split_whitespace().map(quoted).collect();
+    r#"{
+export LC_ALL=C DEBIAN_FRONTEND=noninteractive
+. /etc/os-release
+echo "system=$PRETTY_NAME"; echo "id=$ID"
+has() { [ "$(dpkg-query -W -f '${db:Status-Status}' "$1" 2>/dev/null)" = installed ]; }
+if command -v apt-get >/dev/null; then
+  # (without that mode apt is content when nothing could be fetched)
+  timeout 300 apt-get -q -o DPkg::Lock::Timeout=120 -o APT::Update::Error-Mode=any update >/dev/null 2>&1 || echo stale=1
+  if list=$(apt-get -s --with-new-pkgs upgrade 2>/dev/null); then
+    echo "updates=$(printf '%s\n' "$list" | grep -c '^Inst ')"
+    echo "security=$(printf '%s\n' "$list" | grep '^Inst ' | grep -c -e -security)"
+  fi
+  [ "$(apt-config dump --format '%v' APT::Periodic::Unattended-Upgrade 2>/dev/null)" = 1 ] && has unattended-upgrades && echo auto=1
+  has nfs-common && echo nfs=1
+  has qemu-guest-agent && echo agent=1
+  for p in @PACKAGES@; do has "$p" || echo "missing=$p"; done
+fi
+systemd-detect-virt -q --vm && echo vm=1
+[ -e /var/run/reboot-required ] && echo restart=1
+echo "zone=$(timedatectl show -p Timezone --value 2>/dev/null)"
+root=$(findmnt -no SOURCE /)
+if command -v lvs >/dev/null && group=$(lvs --noheadings -o vg_name "$root" 2>/dev/null); then
+  echo "unused=$(vgs --noheadings --nosuffix --units b -o vg_free $group 2>/dev/null | tr -d ' ')"
+fi
+echo "fstab=$(base64 -w0 /etc/fstab)"
+findmnt --fstab -rn -t nfs,nfs4,cifs -o TARGET | while read -r t; do
+  d=$(printf '%b' "$t")
+  # (this also makes systemd mount what is only mounted when used)
+  timeout -k 1 8 stat -t "$d/." >/dev/null 2>&1; r=$?
+  if [ $r -ge 124 ]; then s=dead
+  elif findmnt -rn -t nfs,nfs4,cifs --mountpoint "$d" >/dev/null; then if [ $r = 0 ]; then s=on; else s=dead; fi
+  else s=off; fi
+  echo "mount=$s $t"
+done
+echo end=1
+} </dev/null
+"#
+    .replace("@PACKAGES@", &packages.join(" "))
+}
+
+/// None if the answer is not whole.
+pub fn read_report(text: &str) -> Option<Report> {
+    let mut r = Report::default();
+    let (mut states, mut whole) = (vec![], false);
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let v = v.trim();
+        match k {
+            "system" => r.system = v.chars().take(60).collect(),
+            "id" => r.ubuntu = v == "ubuntu",
+            "updates" => r.updates = v.parse().ok(),
+            "security" => r.security = v.parse().unwrap_or(0),
+            "stale" => r.stale = true,
+            "restart" => r.restart = true,
+            "zone" => r.zone = v.into(),
+            "agent" => r.agent = true,
+            "vm" => r.virtual_machine = true,
+            "nfs" => r.nfs = true,
+            "auto" => r.auto = true,
+            "missing" => r.missing.push(v.into()),
+            "unused" => r.unused = v.parse().unwrap_or(0),
+            "fstab" => r.fstab = String::from_utf8_lossy(&base64::engine::general_purpose::STANDARD.decode(v).ok()?).into_owned(),
+            "mount" => states.extend(v.split_once(' ').map(|(s, t)| (t.to_string(), s.to_string()))),
+            "end" => whole = true,
+            _ => {}
+        }
+    }
+    r.mounts = mounts(&r.fstab);
+    for m in &mut r.mounts {
+        m.state = match states.iter().find(|(t, _)| *t == m.target || unescaped(t) == unescaped(&m.target)).map(|(_, s)| s.as_str()) {
+            Some("on") => MountState::Mounted,
+            Some("dead") => MountState::NoAnswer,
+            _ => MountState::NotMounted,
+        };
+    }
+    whole.then_some(r)
+}
+
+impl Report {
+    pub fn differences(&self, s: &Setup) -> Vec<Difference> {
+        let mut d = vec![];
+        if !self.ubuntu {
+            return d;
+        }
+        if self.virtual_machine && !self.agent {
+            d.push(Difference::GuestAgent);
+        }
+        if !self.nfs {
+            d.push(Difference::NfsSupport);
+        }
+        if s.security_updates && !self.auto {
+            d.push(Difference::SecurityUpdates);
+        }
+        if !s.time_zone.is_empty() && s.time_zone != self.zone {
+            d.push(Difference::TimeZone(self.zone.clone()));
+        }
+        if !self.missing.is_empty() {
+            d.push(Difference::Packages(self.missing.clone()));
+        }
+        // (a little is always left)
+        if self.unused >= 1 << 30 {
+            d.push(Difference::DiskSpace(self.unused));
+        }
+        d
+    }
+
+    /// The line under the server's name.
+    pub fn about(&self) -> String {
+        let mut parts = vec![match (self.updates, self.security) {
+            (None, _) => "The updates could not be listed. Open SSH and run sudo apt upgrade to see why".to_string(),
+            (Some(0), _) => "Up to date".into(),
+            (Some(1), 0) => "1 update".into(),
+            (Some(1), _) => "1 update, for security".into(),
+            (Some(n), 0) => format!("{n} updates"),
+            (Some(n), s) => format!("{n} updates, {s} of them for security"),
+        }];
+        if self.stale {
+            parts.push("The package lists could not be fetched, so there may be more".into());
+        }
+        if self.restart {
+            parts.push("A restart finishes the last update".into());
+        }
+        match self.mounts.iter().filter(|m| m.state != MountState::Mounted).count() {
+            0 => {}
+            1 => parts.push("1 share is not mounted".into()),
+            n => parts.push(format!("{n} shares are not mounted")),
+        }
+        parts.join(". ")
+    }
+}
+
+impl Difference {
+    pub fn title(&self) -> &'static str {
+        match self {
+            Difference::GuestAgent => "Guest Agent",
+            Difference::NfsSupport => "NFS Support",
+            Difference::SecurityUpdates => "Security Updates",
+            Difference::TimeZone(_) => "Time Zone",
+            Difference::Packages(_) => "Extra Packages",
+            Difference::DiskSpace(_) => "Unused Disk Space",
+        }
+    }
+
+    /// What Apply does.
+    pub fn change(&self, s: &Setup) -> String {
+        match self {
+            Difference::GuestAgent => "Installs qemu-guest-agent, which tells Proxmox the address".into(),
+            Difference::NfsSupport => "Installs nfs-common, which shares from TrueNAS need".into(),
+            Difference::SecurityUpdates => "Ubuntu installs them by itself every day, without a restart".into(),
+            Difference::TimeZone(now) => format!("Changes it from {} to {}", if now.is_empty() { "unknown" } else { now }, s.time_zone),
+            Difference::Packages(p) => format!("Installs {}", p.join(", ")),
+            Difference::DiskSpace(n) => format!("Makes the system's volume {} larger. This can't be undone", crate::core::machines::size(*n)),
+        }
+    }
+
+    /// Runs as root on the server.
+    pub fn script(&self, s: &Setup) -> String {
+        let install = |p: &str| format!("export DEBIAN_FRONTEND=noninteractive; apt='apt-get -q -y -o DPkg::Lock::Timeout=900'; $apt update >&2; $apt install {p} >&2 || exit 1");
+        let what = match self {
+            // (the agent's service starts by itself where Proxmox offers its device)
+            Difference::GuestAgent => install("qemu-guest-agent") + "; systemctl start qemu-guest-agent 2>/dev/null || true",
+            Difference::NfsSupport => install("nfs-common"),
+            Difference::SecurityUpdates => install("unattended-upgrades") + r#"; printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' > /etc/apt/apt.conf.d/20auto-upgrades"#,
+            Difference::TimeZone(_) => format!("timedatectl set-timezone {}", quoted(&s.time_zone)),
+            Difference::Packages(p) => install(&p.iter().map(|p| quoted(p)).collect::<Vec<_>>().join(" ")),
+            Difference::DiskSpace(_) => r#"lvextend -r -l +100%FREE "$(findmnt -no SOURCE /)" >&2"#.into(),
+        };
+        format!("{{ {what}\n}} </dev/null\n")
+    }
+}
+
+pub const UPDATE_RUNS: i32 = 40;
+
+/// Installs all updates. systemd runs them, so that they also end well when the connection or
+/// the PC goes away in between.
+pub fn update_script() -> String {
+    r#"{
+systemctl is-active -q crawlspace-update && exit 40
+systemd-run -q --unit=crawlspace-update --collect --wait --setenv=DEBIAN_FRONTEND=noninteractive /bin/sh -c '
+  apt="apt-get -q -y -o DPkg::Lock::Timeout=900 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
+  $apt update && $apt --with-new-pkgs upgrade'
+r=$?
+[ $r = 0 ] || journalctl -q -u crawlspace-update -n 25 -o cat --no-pager >&2
+exit $r
+} </dev/null
+"#
+    .into()
+}
+
+// ---------------------------------------------------------------- fstab
+
+/// fstab writes a space as \040.
+fn unescaped(s: &str) -> String {
+    s.replace(r"\040", " ").replace(r"\x20", " ").replace(r"\011", "\t").replace(r"\134", "\\")
+}
+
+fn fields(line: &str) -> Option<(&str, &str, &str, &str)> {
+    let mut f = line.split_whitespace();
+    let first = f.next().filter(|s| !s.starts_with('#'))?;
+    Some((first, f.next()?, f.next()?, f.next().unwrap_or("defaults")))
+}
+
+pub fn mounts(fstab: &str) -> Vec<Mount> {
+    let lines: Vec<&str> = fstab.lines().collect();
+    let mut out = vec![];
+    for (i, line) in lines.iter().enumerate() {
+        let Some((source, target, kind, options)) = fields(line) else { continue };
+        if matches!(kind, "nfs" | "nfs4" | "cifs") {
+            let ours = i > 0 && lines[i - 1].starts_with(MARK);
+            out.push(Mount { source: source.into(), target: target.into(), kind: kind.into(), read_only: options.split(',').any(|o| o == "ro"), ours, state: MountState::NotMounted });
+        }
+    }
+    out
+}
+
+/// The share that the user describes: the NAS, the folder there, and the name under /mnt.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Share {
+    pub server: String,
+    pub path: String,
+    pub name: String,
+    pub read_only: bool,
+}
+
+impl Share {
+    pub fn target(&self) -> String {
+        format!("/mnt/{}", self.name)
+    }
+
+    pub fn problem(&self) -> Option<&'static str> {
+        let plain = |s: &str| s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+        if !valid_host(&self.server) || self.server.contains(':') {
+            Some("Type the name or address of the NAS, such as truenas.home.arpa.")
+        } else if !self.path.starts_with('/') || self.path.len() < 2 || !self.path.split('/').all(|p| p != ".." && p.split(' ').all(plain)) {
+            Some("Type the whole path of the share on the NAS, such as /mnt/tank/videos.")
+        } else if self.name.is_empty() || self.name.starts_with(['.', '-']) || !plain(&self.name) {
+            Some("Type a name for it on the server, such as videos. It appears as /mnt/videos.")
+        } else {
+            None
+        }
+    }
+}
+
+/// Adds the share at the end of the file.
+pub fn add(fstab: &str, s: &Share) -> Result<String, String> {
+    if let Some(p) = s.problem() {
+        return Err(p.into());
+    }
+    let target = s.target();
+    if fstab.lines().filter_map(fields).any(|f| f.1.trim_end_matches('/') == target) {
+        return Err(format!("There is a line for {target} already. Pick another name."));
+    }
+    let mut out = fstab.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    let ro = if s.read_only { "ro," } else { "" };
+    let path = s.path.trim_end_matches('/').replace(' ', r"\040");
+    Ok(out + &format!("{MARK} {}\n{}:{path}  {target}  nfs  defaults,{ro}_netdev,nofail,x-systemd.automount  0  0\n", s.name, s.server))
+}
+
+/// Takes out a share that Crawlspace added, or None.
+pub fn remove(fstab: &str, target: &str) -> Option<String> {
+    let lines: Vec<&str> = fstab.split_inclusive('\n').collect();
+    let i = line_of(&lines, target).filter(|i| *i > 0 && lines[i - 1].starts_with(MARK))?;
+    Some(lines[..i - 1].iter().chain(&lines[i + 1..]).copied().collect())
+}
+
+/// Puts Crawlspace's comment above a share that something else added. The line stays as it is.
+pub fn take_over(fstab: &str, target: &str) -> Option<String> {
+    let lines: Vec<&str> = fstab.split_inclusive('\n').collect();
+    let i = line_of(&lines, target).filter(|i| *i == 0 || !lines[i - 1].starts_with(MARK))?;
+    let mark = format!("{MARK} {}\n", target.rsplit('/').next().unwrap_or_default());
+    Some(lines[..i].iter().copied().chain([mark.as_str()]).chain(lines[i..].iter().copied()).collect())
+}
+
+fn line_of(lines: &[&str], target: &str) -> Option<usize> {
+    lines.iter().position(|l| fields(l).is_some_and(|f| f.1 == target && matches!(f.2, "nfs" | "nfs4" | "cifs")))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    Add,
+    Remove,
+    TakeOver,
+}
+
+/// Replaces /etc/fstab if it is still `old`. The file is checked first, the one before is kept as
+/// /etc/fstab.before-crawlspace, and put back when the share can't be mounted.
+pub fn fstab_script(old: &str, new: &str, change: Change, target: &str) -> String {
+    let (before, after) = match change {
+        Change::Add => (
+            r#"command -v mount.nfs >/dev/null || exit 33
+made=0; if [ ! -e "$t" ]; then mkdir -p "$t" || exit 1; made=1; fi
+[ -z "$(ls -A "$t")" ] || exit 34"#,
+            r#"systemctl start "$auto"
+timeout -k 2 40 stat -t "$t/." >/dev/null 2>&1
+if ! findmnt -rn -t nfs,nfs4 --mountpoint "$t" >/dev/null; then
+  journalctl -q -u "$unit" -n 6 -o cat --no-pager >&2
+  systemctl stop "$auto" "$unit" 2>/dev/null
+  cp -p /etc/fstab.before-crawlspace /etc/fstab; systemctl daemon-reload
+  [ $made = 1 ] && rmdir "$t" 2>/dev/null
+  exit 32
+fi"#,
+        ),
+        Change::Remove => (
+            r#"lazy=; timeout -k 1 8 stat -t "$t/." >/dev/null 2>&1; [ $? -ge 124 ] && lazy=-l
+had=0; systemctl is-active -q "$auto" && { had=1; systemctl stop "$auto"; }
+if findmnt -rn -t nfs,nfs4,cifs --mountpoint "$t" >/dev/null && ! timeout -k 2 30 umount $lazy "$t" >&2; then
+  [ $had = 1 ] && systemctl start "$auto"
+  exit 35
+fi"#,
+            r#"rmdir "$t" 2>/dev/null"#,
+        ),
+        Change::TakeOver => ("", ""),
+    };
+    format!(
+        r#"{{
+old=$(mktemp); echo {old} | base64 -d > "$old"
+cmp -s "$old" /etc/fstab || exit 30
+rm -f "$old"
+t={target}
+auto=$(systemd-escape -p --suffix=automount "$t"); unit=$(systemd-escape -p --suffix=mount "$t")
+{before}
+new=$(mktemp /etc/fstab.XXXXXX) || exit 1
+echo {new} | base64 -d > "$new"; chown --reference=/etc/fstab "$new"; chmod --reference=/etc/fstab "$new"
+if ! findmnt --verify --tab-file "$new" >&2 && findmnt --verify >/dev/null 2>&1; then rm -f "$new"; exit 31; fi
+cp -p /etc/fstab /etc/fstab.before-crawlspace && mv -f "$new" /etc/fstab || exit 1
+systemctl daemon-reload
+{after}
+exit 0
+}} </dev/null
+"#,
+        old = packed(old),
+        new = packed(new),
+        target = quoted(&unescaped(target)),
+    )
+}
+
+/// Mounts a share that is in the file.
+pub fn mount_script(target: &str) -> String {
+    format!(
+        r#"{{ t={}; systemctl daemon-reload
+command -v mount.nfs >/dev/null || exit 33
+findmnt -rn -t nfs,nfs4,cifs --mountpoint "$t" >/dev/null && exit 0
+mkdir -p "$t"; timeout -k 2 60 mount "$t" >&2 || exit 32
+}} </dev/null
+"#,
+        quoted(&unescaped(target))
+    )
+}
+
+/// What the exit codes of the scripts above mean.
+pub fn why(code: Option<i32>) -> &'static str {
+    match code {
+        Some(255) | None => "The server does not answer over SSH.",
+        Some(UPDATE_RUNS) => "An update is running on this server already.",
+        Some(30) => "The file /etc/fstab changed in the meantime. Press Check Now and try again.",
+        Some(31) => "The new /etc/fstab has a mistake, so nothing was changed.",
+        Some(32) => "The NAS did not give this share. Check the path, and that the NAS allows this server. Nothing else was changed.",
+        Some(33) => "This server has no NFS support yet. Apply it under Standard Setup.",
+        Some(34) => "This folder has files in it already, and the share would hide them. Pick another name.",
+        Some(35) => "Something on the server still uses this share, so it stays. Stop that first.",
+        _ => "It did not work. The log says why.",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FSTAB: &str = "# /etc/fstab\nUUID=1 / ext4 defaults 0 1\n/swap.img\tnone\tswap\tsw\t0\t0\n192.168.1.9:/volume1/video /mnt/old-nas nfs ro,soft 0 0";
+
+    fn share() -> Share {
+        Share { server: "nas.home.arpa".into(), path: "/mnt/tank/my videos/".into(), name: "videos".into(), read_only: false }
+    }
+
+    #[test]
+    fn only_own_lines_change() {
+        let one = add(FSTAB, &share()).unwrap();
+        assert!(one.starts_with(FSTAB));
+        assert!(one.ends_with("0 0\n# Crawlspace: videos\nnas.home.arpa:/mnt/tank/my\\040videos  /mnt/videos  nfs  defaults,_netdev,nofail,x-systemd.automount  0  0\n"), "{one}");
+        assert_eq!(mounts(&one).iter().map(|m| (m.target.as_str(), m.ours, m.read_only)).collect::<Vec<_>>(), [("/mnt/old-nas", false, true), ("/mnt/videos", true, false)]);
+        assert!(add(&one, &share()).unwrap_err().contains("already"));
+        assert_eq!(remove(&one, "/mnt/videos").unwrap(), format!("{FSTAB}\n"));
+        // not ours, not a share, not there
+        for t in ["/mnt/old-nas", "/", "/mnt/x"] {
+            assert_eq!(remove(&one, t), None);
+        }
+        let taken = take_over(FSTAB, "/mnt/old-nas").unwrap();
+        assert!(taken.contains("0\n# Crawlspace: old-nas\n192.168.1.9:/volume1/video /mnt/old-nas nfs ro,soft 0 0"));
+        assert_eq!(take_over(&taken, "/mnt/old-nas"), None);
+        assert_eq!(remove(&taken, "/mnt/old-nas").unwrap(), FSTAB.rsplit_once('\n').unwrap().0.to_string() + "\n");
+    }
+
+    #[test]
+    fn a_share_can_not_carry_a_command() {
+        assert_eq!(share().problem(), None);
+        for bad in [Share { server: "a b".into(), ..share() }, Share { path: "/mnt/$(x)".into(), ..share() }, Share { path: "/mnt/../etc".into(), ..share() }, Share { path: "mnt".into(), ..share() }, Share { name: "a/b".into(), ..share() }, Share { name: "..".into(), ..share() }, Share { name: "a'b".into(), ..share() }] {
+            assert!(bad.problem().is_some(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn reads_the_answer() {
+        let text = format!("system=Ubuntu 24.04.3 LTS\nid=ubuntu\nupdates=23\nsecurity=4\nnfs=1\nvm=1\nzone=Etc/UTC\nmissing=htop\nunused=32212254720\nrestart=1\nfstab={}\nmount=dead /mnt/old-nas\nend=1\n", packed(FSTAB));
+        let r = read_report(&text).unwrap();
+        assert_eq!(r.about(), "23 updates, 4 of them for security. A restart finishes the last update. 1 share is not mounted");
+        assert_eq!(r.mounts[0].state, MountState::NoAnswer);
+        let s = Setup { time_zone: "Europe/Amsterdam".into(), packages: "htop".into(), security_updates: true };
+        assert_eq!(
+            r.differences(&s),
+            [Difference::GuestAgent, Difference::SecurityUpdates, Difference::TimeZone("Etc/UTC".into()), Difference::Packages(vec!["htop".into()]), Difference::DiskSpace(30 << 30)]
+        );
+        assert_eq!(read_report(text.strip_suffix("end=1\n").unwrap()), None);
+    }
+}

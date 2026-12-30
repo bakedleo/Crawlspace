@@ -107,6 +107,8 @@ pub struct Reading {
     pub peers: Vec<crate::core::settings::Peer>,
     /// The host that answered, when it is not the one from the settings.
     pub instead: String,
+    /// What the token may not do; see settings::lacking.
+    pub lacking: Vec<&'static str>,
 }
 
 /// A heading in the windows with its machines below: one host.

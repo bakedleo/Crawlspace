@@ -7,6 +7,7 @@ pub mod core {
     pub mod machines;
     pub mod settings;
     pub mod ssh;
+    pub mod ubuntu;
 }
 
 pub mod net {

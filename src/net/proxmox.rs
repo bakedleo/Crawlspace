@@ -200,6 +200,8 @@ pub struct Client {
     now: AtomicUsize,
     peers: Mutex<Vec<Peer>>,
     peers_read: Mutex<Option<std::time::Instant>>,
+    /// When the token had all rights. They are not asked for again for an hour.
+    rights_read: Mutex<Option<std::time::Instant>>,
     auth: String,
     http: reqwest::Client,
     pins: Arc<Mutex<PinState>>,
@@ -230,6 +232,7 @@ impl Client {
             now: AtomicUsize::new(0),
             peers: Mutex::default(),
             peers_read: Mutex::default(),
+            rights_read: Mutex::default(),
             auth: format!("PVEAPIToken={token_id}={secret}"),
             http,
             pins,
@@ -347,6 +350,21 @@ impl Client {
         r
     }
 
+    /// What the token may not do. A server that does not say gets no blame.
+    async fn lacking(&self) -> Vec<&'static str> {
+        if self.rights_read.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(3600)) {
+            return vec![];
+        }
+        // (by path; the app's own command gives all of them for everything)
+        let Ok(paths) = self.get::<HashMap<String, HashMap<String, serde_json::Value>>>("/access/permissions").await else { return vec![] };
+        let rights: Vec<String> = paths.into_values().flat_map(HashMap::into_keys).collect();
+        let l = crate::core::settings::lacking(&rights);
+        if l.is_empty() {
+            *self.rights_read.lock().unwrap() = Some(std::time::Instant::now());
+        }
+        l
+    }
+
     async fn read_here(&self) -> Result<Reading, Error> {
         let version: Version = self.get("/version").await?;
         let members: Vec<Member> = self.get("/cluster/status").await?;
@@ -354,6 +372,7 @@ impl Client {
         let cluster = members.iter().find(|m| m.r#type == "cluster");
         let mut r = Reading {
             version: version.version,
+            lacking: self.lacking().await,
             cluster: cluster.map(|c| c.name.clone()).unwrap_or_default(),
             no_majority: cluster.is_some_and(|c| c.quorate == Some(0)),
             // (without an id, the cluster's name and hosts tell it from another)

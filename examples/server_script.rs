@@ -1,0 +1,27 @@
+//! Prints a script that Crawlspace runs on an Ubuntu server, to try it on a test machine:
+//!   cargo run --example server_script -- check | ssh test-machine sudo -n bash -s
+//! With an answer of "check" in a file: add, remove, take-over, apply.
+use crawlspace::core::create::Setup;
+use crawlspace::core::ubuntu::*;
+
+fn main() {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    let a: Vec<&str> = a.iter().map(String::as_str).collect();
+    let setup = Setup { time_zone: "Europe/Amsterdam".into(), packages: "curl tree".into(), security_updates: true };
+    let report = |file: &str| read_report(&std::fs::read_to_string(file).unwrap()).expect("not a whole answer");
+    let script = match a[..] {
+        ["check"] => check_script(&setup.packages),
+        ["update"] => update_script(),
+        ["show", file] => format!("{:#?}\n{:?}\n", report(file), report(file).differences(&setup)),
+        ["apply", file, n] => report(file).differences(&setup)[n.parse::<usize>().unwrap()].script(&setup),
+        ["mount", target] => mount_script(target),
+        ["add", file, server, path, name] => {
+            let (old, s) = (report(file).fstab, Share { server: server.into(), path: path.into(), name: name.into(), read_only: false });
+            fstab_script(&old, &add(&old, &s).unwrap(), Change::Add, &s.target())
+        }
+        ["remove", file, target] => fstab_script(&report(file).fstab, &remove(&report(file).fstab, target).unwrap(), Change::Remove, target),
+        ["take-over", file, target] => fstab_script(&report(file).fstab, &take_over(&report(file).fstab, target).unwrap(), Change::TakeOver, target),
+        _ => panic!("see the top of this file"),
+    };
+    print!("{script}");
+}
