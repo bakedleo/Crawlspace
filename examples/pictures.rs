@@ -97,8 +97,8 @@ fn main() {
             ("virtual-machines", 0, &hosts, "attic/101", 0, 1040, 760),
             ("shut-down", 0, &broken, "attic/101", 1, 1040, 760),
             ("ssh-keys", 1, &hosts, "", 0, 1040, 760),
-            ("connections", 2, &broken, "", 0, 1040, 760),
-            ("connections-small", 2, &broken, "", 0, 780, 760),
+            ("connections", 2, &broken, "", 0, 1040, 1000),
+            ("connections-small", 2, &broken, "", 0, 780, 1100),
             ("general", 3, &hosts, "", 0, 1040, 480),
             ("appearance", 4, &hosts, "", 0, 1040, 900),
             ("about", 5, &hosts, "", 0, 1040, 760),
@@ -111,6 +111,7 @@ fn main() {
             w.invoke_set_scheme(dark);
             view::machines(&w.global::<Machines>(), hosts);
             w.set_connections(view::connections(hosts, |id| id == "basement" && matches!(hosts[1].link, Link::Failed(_))));
+            view::unifi(&w, matches!(hosts[1].link, Link::Failed(_)).then_some("192.168.1.1"), Some(&Ok("10.6.106".into())));
             view::appearance_lists(&w);
             view::appearance(&w, &Default::default());
             w.set_demo(true);
@@ -122,8 +123,9 @@ fn main() {
             w.set_packages("curl htop".into());
             w.set_security_updates(true);
             w.set_ssh_rows(ModelRc::new(VecModel::from(vec![
-                SshRow { host: "attic".into(), vmid: 101, name: "media-server".into(), details: "alex@192.168.1.21".into(), state: 0, state_text: "Key works".into(), can_put: false },
-                SshRow { host: "basement".into(), vmid: 102, name: "web".into(), details: "alex@192.168.1.32".into(), state: 3, state_text: "No key yet".into(), can_put: true },
+                SshRow { host: "attic".into(), vmid: 101, name: "media-server".into(), details: "alex@192.168.1.21".into(), state: 0, state_text: "Key works".into(), can_put: false, can_free: false },
+                SshRow { host: "basement".into(), vmid: 101, name: "files".into(), details: "alex@files.home.arpa. The key works, but sudo asks for a password".into(), state: 1, state_text: "Sudo asks".into(), can_put: false, can_free: true },
+                SshRow { host: "basement".into(), vmid: 102, name: "web".into(), details: "alex@192.168.1.32".into(), state: 3, state_text: "No key yet".into(), can_put: true, can_free: false },
             ])));
             w.set_page(page);
             w.set_opened(opened.into());
@@ -149,11 +151,11 @@ fn main() {
             w.invoke_set_scheme(dark);
             let mut place = demo_places().remove(0);
             if name == "new-machine-small" {
-                place.storages.push(crawlspace::core::create::Storage { name: "tank".into(), free: 900 << 30 });
+                place.storages.push(crawlspace::core::create::Storage { name: "tank".into(), free: 900 << 30, files: false });
                 w.set_message("There is a machine called photo-server already.".into());
             }
             w.set_places(view::strings(["Attic", "Basement"].into_iter()));
-            view::place(&w, &place, "alex");
+            view::place(&w, &place, "alex", None);
             w.set_name("photo-server".into());
             w.set_disk(60);
             w.set_memory(8);

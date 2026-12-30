@@ -32,6 +32,15 @@ pub struct Peer {
     pub fingerprint: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Unifi {
+    pub address: String,
+    /// Encrypted, base64.
+    pub key_enc: String,
+    pub fingerprint: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
@@ -40,6 +49,10 @@ pub struct Settings {
     pub ssh_user: String,
     /// Addresses typed by hand, by "id of the server or cluster/number of the machine".
     pub addresses: std::collections::BTreeMap<String, String>,
+    /// The storage picked last for a new machine, by Place::key.
+    pub storages: std::collections::BTreeMap<String, String>,
+    /// Optional, for the addresses and names of machines.
+    pub unifi: Option<Unifi>,
     /// What every new Ubuntu server gets.
     pub setup: Setup,
     pub appearance: Appearance,

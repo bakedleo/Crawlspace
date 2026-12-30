@@ -57,6 +57,8 @@ pub struct Guest {
     pub system: Option<String>,
     /// Linux, so SSH can be expected.
     pub linux: bool,
+    /// Of its network cards, asked only while there is no address.
+    pub macs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -371,7 +373,7 @@ pub fn demo() -> Vec<Host> {
         away: false,
         cpus,
         memory: gb(memory),
-        guest: Guest { address: (running && last > 0).then(|| format!("192.168.1.{last}")), system: system.map(String::from), linux: system.is_some_and(|s| s.starts_with("Ubuntu")) },
+        guest: Guest { address: (running && last > 0).then(|| format!("192.168.1.{last}")), system: system.map(String::from), linux: system.is_some_and(|s| s.starts_with("Ubuntu")), macs: vec![] },
         dns: (running && last > 0).then(|| format!("{name}.home.arpa")),
         typed: None,
     };
@@ -409,7 +411,7 @@ pub fn demo_done(host: &mut Host, vmid: u32, a: Action) {
     if let Some(m) = host.reading.machines.iter_mut().find(|m| m.vmid == vmid) {
         m.running = matches!(a, Action::Start | Action::Restart);
         if m.running && m.guest.address.is_none() {
-            m.guest = Guest { address: Some(format!("192.168.1.{}", 40 + vmid % 100)), system: Some("Ubuntu 26.04 LTS".into()), linux: true };
+            m.guest = Guest { address: Some(format!("192.168.1.{}", 40 + vmid % 100)), system: Some("Ubuntu 26.04 LTS".into()), linux: true, macs: vec![] };
         }
     }
 }
@@ -425,7 +427,7 @@ pub fn demo_made(host: &mut Host, p: &crate::core::create::Plan) {
         away: false,
         cpus: p.cpus,
         memory: p.memory_gb as u64 * GB as u64,
-        guest: Guest { address: ubuntu.then(|| p.address.clone()), system: ubuntu.then(|| p.system.label()), linux: ubuntu },
+        guest: Guest { address: ubuntu.then(|| p.address.clone()), system: ubuntu.then(|| p.system.label()), linux: ubuntu, macs: vec![] },
         dns: None,
         typed: None,
     });

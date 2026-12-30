@@ -75,6 +75,12 @@ try {
   Shot "4-stopped"
   Press "SSH Keys"
   Shot "5-ssh-keys"
+  Press "Copy Private Key"      # only text, not for the clipboard history, and gone after a while
+  $held = [System.Windows.Forms.Clipboard]::GetDataObject()
+  if ($held.GetData("UnicodeText") -notlike "a made-up private key*") { throw "the private key was not copied" }
+  foreach ($f in "ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard") { if ($held.GetFormats() -notcontains $f) { throw "the clipboard has no $f" } }
+  Start-Sleep 6
+  if ([System.Windows.Forms.Clipboard]::ContainsText()) { throw "the private key is still in the clipboard" }
   Press "Connections"
   Shot "6-connections"
   Press "Ubuntu Servers"

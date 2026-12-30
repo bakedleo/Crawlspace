@@ -3,6 +3,7 @@
 
 use crate::core::machines::Reading;
 use crate::core::ssh::valid_host;
+use crate::net::unifi::Facts;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::Mutex;
@@ -29,6 +30,17 @@ pub struct Found {
     pub name: Option<String>,
     /// Found by the machine's own name, as Proxmox knows no address. Only where SSH answers.
     pub address: Option<String>,
+}
+
+/// The same with the help of UniFi: it knows addresses by MAC, and its DNS page comes first.
+pub fn find_with(dns: &dyn Dns, unifi: Option<&Facts>, ip: Option<&str>, macs: &[String], machine: &str) -> Found {
+    let Some(u) = unifi else { return find(dns, ip, machine) };
+    let known = ip.and_then(|i| i.parse::<IpAddr>().ok());
+    let by_mac = if known.is_none() { u.address(macs).filter(|ip| dns.ssh_at(*ip)) } else { None };
+    let Some(ip) = known.or(by_mac) else { return find(dns, None, machine) };
+    // (this PC may ask another DNS server than UniFi's, so the name is tried)
+    let name = u.names(ip, machine).into_iter().find(|n| dns.addresses(n).contains(&ip));
+    Found { name: name.or_else(|| find(dns, Some(&ip.to_string()), machine).name), address: by_mac.map(|i| i.to_string()) }
 }
 
 /// `ip` is what the guest agent says, `machine` the name in Proxmox.
@@ -59,14 +71,14 @@ pub struct Names {
 
 impl Names {
     /// Puts the names into the machines that are on. Asks DNS, so not on the UI thread.
-    pub fn fill(&self, dns: &dyn Dns, r: &mut Reading) {
+    pub fn fill(&self, dns: &dyn Dns, unifi: Option<&Facts>, r: &mut Reading) {
         for m in r.machines.iter_mut().filter(|m| m.running) {
             let key = (m.vmid, m.guest.address.clone(), m.name.clone());
             let before = self.known.lock().unwrap().get(&key).cloned();
             let found = match before {
                 Some((f, at)) if at.elapsed() < Duration::from_secs(if f.name.is_some() { 600 } else { 60 }) => f,
                 _ => {
-                    let f = find(dns, m.guest.address.as_deref(), &m.name);
+                    let f = find_with(dns, unifi, m.guest.address.as_deref(), &m.guest.macs, &m.name);
                     self.known.lock().unwrap().insert(key, (f.clone(), Instant::now()));
                     f
                 }
@@ -107,6 +119,7 @@ mod tests {
                 "web.home.arpa" => "10.0.0.1",
                 "old.home.arpa" => "10.0.0.99",
                 "files" => "10.0.0.5",
+                "nas.home.arpa" => "10.0.0.7",
                 "printer" => "10.0.0.6",
                 "example" => "93.184.216.34",
                 _ => return vec![],
@@ -136,12 +149,25 @@ mod tests {
     }
 
     #[test]
+    fn unifi_comes_first() {
+        let (dns, u) = (Made::default(), crate::net::unifi::tests::facts());
+        let f = |ip: Option<&str>, macs: &[&str], m: &str| {
+            let f = find_with(&dns, Some(&u), ip, &macs.iter().map(|m| m.to_string()).collect::<Vec<_>>(), m);
+            (f.name.unwrap_or_default(), f.address.unwrap_or_default())
+        };
+        assert_eq!(f(None, &["bc:24:11:00:00:01"], "x"), ("nas.home.arpa".into(), "10.0.0.7".into()));
+        assert_eq!(f(None, &["bc:24:11:00:00:09"], "files"), ("files".into(), "10.0.0.5".into()));
+        // www.home.arpa is unknown to the DNS of this PC
+        assert_eq!(f(Some("10.0.0.1"), &[], "www").0, "web.home.arpa");
+    }
+
+    #[test]
     fn answers_are_remembered() {
         let (names, dns) = (Names::default(), Made::default());
         let m = Machine { vmid: 1, running: true, guest: crate::core::machines::Guest { address: Some("10.0.0.1".into()), ..Default::default() }, ..Default::default() };
         let mut r = Reading { machines: vec![m.clone(), Machine { running: false, vmid: 2, ..m }], ..Default::default() };
-        names.fill(&dns, &mut r);
-        names.fill(&dns, &mut r);
+        names.fill(&dns, None, &mut r);
+        names.fill(&dns, None, &mut r);
         assert_eq!((r.machines[0].dns.as_deref(), &r.machines[1].dns), (Some("web.home.arpa"), &None));
         assert_eq!(dns.asked.load(Ordering::Relaxed), 1);
     }

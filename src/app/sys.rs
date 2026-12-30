@@ -247,23 +247,61 @@ pub fn work_area(at: Option<POINT>) -> (RECT, f32) {
 }
 
 pub fn copy_text(text: &str) -> Result<()> {
+    copy(text, false)
+}
+
+/// Copies a secret: Windows keeps it out of the clipboard history and off other devices. Returns
+/// what take_back needs.
+pub fn copy_secret(text: &str) -> Result<u32> {
+    copy(text, true)?;
+    Ok(unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() })
+}
+
+/// Empties the clipboard, if nothing else was copied since.
+pub fn take_back(number: u32) {
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard};
+    unsafe {
+        if GetClipboardSequenceNumber() == number && OpenClipboard(None).is_ok() {
+            let _ = EmptyClipboard();
+            let _ = CloseClipboard();
+        }
+    }
+}
+
+fn copy(text: &str, secret: bool) -> Result<()> {
     use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
     use windows::Win32::System::Ole::CF_UNICODETEXT;
-    let w = wide(text);
+    let put = |format: u32, data: &[u8]| -> Result<()> {
+        unsafe {
+            let mem = GlobalAlloc(GMEM_MOVEABLE, data.len())?;
+            let p = GlobalLock(mem) as *mut u8;
+            if p.is_null() {
+                return Err(anyhow!("no memory"));
+            }
+            std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+            let _ = GlobalUnlock(mem);
+            SetClipboardData(format, HANDLE(mem.0))?;
+        }
+        Ok(())
+    };
+    let bytes: Vec<u8> = wide(text).iter().flat_map(|c| c.to_le_bytes()).collect();
     unsafe {
         OpenClipboard(None)?;
         let r = (|| -> Result<()> {
             EmptyClipboard()?;
-            let mem = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2)?;
-            let p = GlobalLock(mem) as *mut u16;
-            if p.is_null() {
-                return Err(anyhow!("no memory"));
+            if secret {
+                // (first, so that the text is never there without them)
+                for name in ["ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"] {
+                    let format = RegisterClipboardFormatW(windows::core::PCWSTR(wide(name).as_ptr()));
+                    if format == 0 {
+                        return Err(anyhow!("no clipboard format {name}"));
+                    }
+                    put(format, &0u32.to_le_bytes())?;
+                }
             }
-            std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
-            let _ = GlobalUnlock(mem);
-            SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(mem.0))?;
-            Ok(())
+            put(CF_UNICODETEXT.0 as u32, &bytes)
         })();
         let _ = CloseClipboard();
         r
@@ -296,9 +334,9 @@ pub fn powershell(script: &str) -> Result<()> {
 }
 
 /// Runs ssh without a window; whether it went well, and its messages.
-pub fn ssh_quiet(args: &[String]) -> Result<(bool, String)> {
+pub fn ssh_quiet(args: &[String]) -> Result<(Option<i32>, String)> {
     let out = Command::new(openssh("ssh.exe")).args(args).stdin(std::process::Stdio::null()).creation_flags(CREATE_NO_WINDOW).output()?;
-    Ok((out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned()))
+    Ok((out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned()))
 }
 
 /// Asks DNS the way Windows is set up to.

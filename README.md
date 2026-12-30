@@ -6,7 +6,7 @@ A Windows tray app that looks after the virtual machines on your Proxmox servers
 
 - See the machines of one or more Proxmox servers, and start, shut down, restart or force them to stop
 - Open an SSH session in PowerShell with one click
-- Create an SSH key for the PC and put it on a server
+- Create an SSH key for the PC and put it on a server, where your user can then also use sudo without a password
 - Create a machine: pick its disk, memory, processors and the ones it runs on. Ubuntu gets your user, your key and the same standard setup every time; other systems start from an installer on the server
 - Light and dark, and 15 icons with matching colors
 
@@ -25,8 +25,10 @@ Creating Ubuntu machines also needs a storage that may hold system images: on th
 - The token is encrypted for your Windows account, and never written to the log.
 - Processor affinity is the one thing Proxmox lets only root change. The command therefore also adds an SSH key of the app to the server, which can start one small script that sets affinity and nothing else. The key's file is in `%AppData%\Crawlspace`.
 - SSH goes to a machine's name in DNS, if the name leads to the address that Proxmox reports, and otherwise to that address. You can type another address for each machine.
+- UniFi is optional and only read, through the official API of UniFi Network. It finds machines without a guest agent by their MAC address, and gives names from UniFi's DNS page (version 10.1 or later).
+- Copy Private Key keeps the key out of the clipboard history and the cloud clipboard, and takes it out of the clipboard after a minute.
 - A server's certificate is remembered at first contact. If it changes, the app stops and says so.
-- The app never sees the password of a server. When it puts a key there, you type the password into `ssh` itself.
+- The app never sees the password of a server. When it puts a key there, you type the password into `ssh` and `sudo` themselves.
 
 ## Build
 

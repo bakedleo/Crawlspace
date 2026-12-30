@@ -134,6 +134,17 @@ pub fn connections(hosts: &[Host], new_certificate: impl Fn(&str) -> bool) -> Mo
     ModelRc::new(VecModel::from(rows.collect::<Vec<_>>()))
 }
 
+/// The row of UniFi on the Connections page. Without a connection the form is there instead.
+pub fn unifi(w: &MainWindow, address: Option<&str>, state: Option<&Result<String, String>>) {
+    let (dot, text, details, problem) = match (address, state) {
+        (None, _) => (Dot::Good, "", String::new(), ""),
+        (Some(a), None) => (Dot::Busy, "Connecting…", format!("UniFi Network at {a}"), ""),
+        (Some(a), Some(Ok(v))) => (Dot::Good, "Connected", format!("UniFi Network {v} at {a}"), ""),
+        (Some(a), Some(Err(why))) => (Dot::Problem, "Not connected", format!("UniFi Network at {a}"), why.as_str()),
+    };
+    w.set_unifi(ConnectionRow { details: details.into(), state: dot as i32, state_text: text.into(), problem: problem.into(), ..Default::default() });
+}
+
 /// The lists on the Appearance page, which never change.
 pub fn appearance_lists(w: &MainWindow) {
     w.set_icons(ModelRc::new(VecModel::from(ICONS.iter().map(|i| IconTile { name: i.name.into(), image: icon_image(i, 96) }).collect::<Vec<_>>())));
@@ -156,11 +167,11 @@ pub fn appearance(w: &MainWindow, a: &Appearance) {
 // ---------------------------------------------------------------- the window for a new machine
 
 /// Offers what the picked server has. (Its place in the list is `w.get_place()`.)
-pub fn place(w: &NewWindow, p: &Place, user: &str) {
+pub fn place(w: &NewWindow, p: &Place, user: &str, storage: Option<&String>) {
     w.set_systems(strings(p.systems().iter().map(|s| s.label())));
     w.set_system(0);
     w.set_storages(strings(p.storages.iter().map(|s| format!("{}, {} free", s.name, size(s.free)))));
-    w.set_storage(0);
+    w.set_storage(p.storages.iter().position(|s| Some(&s.name) == storage).unwrap_or(0) as i32);
     w.set_networks(strings(p.networks.iter().map(|n| n.label())));
     w.set_network(0);
     let memory = (p.memory >> 30).max(1) as i32;
@@ -196,6 +207,7 @@ pub fn plan(w: &NewWindow, p: &Place, user: &str, key: &str, setup: &Setup) -> P
         node: p.node.clone(),
         system: p.systems().swap_remove(at(w.get_system()).min(p.systems().len() - 1)),
         storage: p.storages.get(at(w.get_storage())).map(|s| s.name.clone()).unwrap_or_default(),
+        qcow2: p.storages.get(at(w.get_storage())).is_some_and(|s| s.files),
         disk_gb: w.get_disk().max(1) as u32,
         memory_gb: w.get_memory().max(1) as u32,
         cpus: w.get_cpus().max(1) as u32,

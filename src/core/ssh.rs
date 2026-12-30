@@ -27,19 +27,55 @@ pub fn open_script(target: &str) -> String {
     format!("$Host.UI.RawUI.WindowTitle = {}; ssh {target}", quoted(target))
 }
 
-/// Puts the public key on the server. The password is typed in that window, into ssh itself; the
-/// app never sees it.
-pub fn put_key_script(target: &str, public_key: &str) -> String {
-    // (Windows PowerShell loses double quotes on their way to a program, so there are none. The
-    // empty line is for a file whose last line has no end.)
-    let remote = r"umask 077; mkdir -p ~/.ssh; echo >> ~/.ssh/authorized_keys; tr -d '\r' >> ~/.ssh/authorized_keys";
-    format!(
-        "Write-Host {}; Get-Content -TotalCount 1 -LiteralPath {} | ssh -o StrictHostKeyChecking=accept-new {target} {}; \
-         if ($LASTEXITCODE -eq 0) {{ Write-Host 'Done. You can close this window.' }} else {{ Write-Host 'The key is not on the server yet. Close this window and try again.' }}",
-        quoted(&format!("Type the password of {target} once to put this PC's key on it.")),
-        quoted(public_key),
-        quoted(remote)
-    )
+/// Runs on the server as the user, in a terminal: puts the key there, and then lets this one user
+/// use sudo without a password, as on the servers that Crawlspace makes. sudo reads the password
+/// from the terminal itself. The new file gets a name that sudo leaves out until it is checked,
+/// so a mistake can't lock sudo.
+const PUT_KEY: &str = r#"{
+umask 077
+mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys || exit 1
+grep -qF '@KEY@' ~/.ssh/authorized_keys || printf '\n%s\n' '@KEY@ crawlspace' >> ~/.ssh/authorized_keys || exit 1
+echo 'The key is on the server.'
+if ! command -v sudo >/dev/null; then echo 'This server has no sudo, so nothing else changed.'; exit 3; fi
+free() { sudo -k -n true 2>/dev/null; }
+if free; then echo 'sudo already works without a password.'; exit 0; fi
+echo 'Now type the password of @USER@ for sudo. From then on sudo does not ask for it.'
+sudo sh -c '
+  new=$(mktemp /etc/sudoers.d/.crawlspace.XXXXXX) || exit 1
+  printf "%s\n" "@USER@ ALL=(ALL:ALL) NOPASSWD:ALL" > "$new"
+  chmod 440 "$new"
+  if visudo -c -f "$new" >/dev/null; then mv -f "$new" /etc/sudoers.d/zz-crawlspace-@USER@; else rm -f "$new"; exit 1; fi
+  if ! visudo -c >/dev/null; then rm -f /etc/sudoers.d/zz-crawlspace-@USER@; exit 1; fi'
+if free; then echo 'sudo works without a password now.'; exit 0; fi
+case " $(id -nG) " in
+  *' sudo '*|*' admin '*|*' wheel '*|*' root '*) echo 'sudo still asks for a password. Close this window and try again.' ;;
+  *) echo '@USER@ is not allowed to use sudo on this server. An administrator of it can change that with: usermod -aG sudo @USER@' ;;
+esac
+exit 3
+} </dev/null
+"#;
+
+/// Puts the public key on the server and allows sudo without a password. The passwords are typed
+/// in that window, into ssh and sudo themselves; the app never sees them. None if the key's file
+/// holds something else than a key.
+pub fn put_key_script(user: &str, target: &str, public_key: &str) -> Option<String> {
+    // (its comment is left out: it can hold anything)
+    let mut parts = public_key.split_whitespace();
+    let (kind, key) = (parts.next()?, parts.next()?);
+    let ok = |s: &str, more: &str| s.chars().all(|c| c.is_ascii_alphanumeric() || more.contains(c));
+    if !valid_user(user) || !ok(kind, "-@.") || !ok(key, "+/=") || key.len() < 40 {
+        return None;
+    }
+    let script = PUT_KEY.replace("@KEY@", &format!("{kind} {key}")).replace("@USER@", user);
+    // (Windows PowerShell loses double quotes on their way to a program, so there are none)
+    let remote = format!("echo {} | base64 -d | sh", base64::engine::general_purpose::STANDARD.encode(script));
+    Some(format!(
+        "$Host.UI.RawUI.WindowTitle = {}; Write-Host {}; ssh -t -o StrictHostKeyChecking=accept-new {target} {}; \
+         if ($LASTEXITCODE -eq 0) {{ Write-Host 'Done. You can close this window.' }} elseif ($LASTEXITCODE -eq 255) {{ Write-Host 'The key is not on the server yet. Close this window and try again.' }}",
+        quoted(target),
+        quoted(&format!("This puts the PC's key on {target} and lets {user} use sudo there without a password. If ssh asks for a password, type the one of {user}.")),
+        quoted(&remote)
+    ))
 }
 
 /// The arguments for powershell.exe that run `script` in a window.
@@ -48,9 +84,13 @@ pub fn powershell_args(script: &str) -> Vec<String> {
     vec!["-NoLogo".into(), "-NoExit".into(), "-EncodedCommand".into(), base64::engine::general_purpose::STANDARD.encode(utf16)]
 }
 
-/// The arguments for ssh.exe that find out, without asking anything, whether the key works.
+/// Ends with 42 when sudo asks for a password.
+const CHECK: &str = "sudo -k -n true 2>/dev/null || exit 42";
+
+/// The arguments for ssh.exe that find out, without asking anything, whether the key works, and
+/// whether sudo works without a password.
 pub fn check_args(target: &str) -> Vec<String> {
-    ["-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-o", "StrictHostKeyChecking=accept-new", target, "exit"].map(String::from).to_vec()
+    ["-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-o", "StrictHostKeyChecking=accept-new", target, CHECK].map(String::from).to_vec()
 }
 
 /// The arguments for ssh.exe that run `command` on a server without asking anything.
@@ -73,16 +113,20 @@ pub fn affinity_args(address: &str, key: &str, vmid: u32, cpus: &str) -> Option<
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyState {
     Works,
+    /// The key works, but sudo wants a password.
+    SudoAsks,
     NotThere,
     /// Another machine answers at this address, or it was installed again.
     HostChanged,
     NoAnswer,
 }
 
-/// What ssh's exit and messages mean.
-pub fn key_state(ok: bool, stderr: &str) -> KeyState {
-    if ok {
+/// What ssh's exit code and messages mean.
+pub fn key_state(code: Option<i32>, stderr: &str) -> KeyState {
+    if code == Some(0) {
         KeyState::Works
+    } else if code == Some(42) {
+        KeyState::SudoAsks
     } else if stderr.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") || stderr.contains("Host key verification failed") {
         KeyState::HostChanged
     } else if stderr.contains("Permission denied") || stderr.contains("Too many authentication failures") {
@@ -111,21 +155,27 @@ mod tests {
         assert_eq!(raw, [b's', 0, b's', 0, b'h', 0, b' ', 0, 0xe9, 0]);
     }
 
-    #[test]
-    fn a_folder_with_a_quote_stays_a_folder() {
-        assert!(put_key_script("alex@x", r"C:\Users\O'Neil\.ssh\id_ed25519.pub").contains(r"'C:\Users\O''Neil\.ssh\id_ed25519.pub'"));
-    }
+    const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPuTh1sKeyIsMadeUpForTheTests0000000000000 O'Neil $(x)";
 
     #[test]
-    fn the_command_for_the_server_has_no_double_quotes() {
-        assert!(!put_key_script("alex@x", "k.pub").contains('"'));
+    fn the_command_for_the_server() {
+        let s = put_key_script("alex", "alex@x", KEY).unwrap();
+        assert!(!s.contains('"') && s.len() < 12_000, "{}", s.len());
+        let packed = s.split("'echo ").nth(1).unwrap().split(' ').next().unwrap();
+        let script = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(packed).unwrap()).unwrap();
+        // (nothing of the comment travels)
+        assert!(script.contains("0000 crawlspace'") && !script.contains("Neil") && !script.contains('@'), "{script}");
+        for (user, key) in [("a;b", KEY), ("alex", "-----BEGIN OPENSSH PRIVATE KEY-----"), ("alex", ""), ("alex", "ssh-ed25519 AAAA'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")] {
+            assert_eq!(put_key_script(user, "alex@x", key), None);
+        }
     }
 
     #[test]
     fn messages_of_ssh() {
-        assert_eq!(key_state(true, ""), KeyState::Works);
-        assert_eq!(key_state(false, "alex@x: Permission denied (publickey,password)."), KeyState::NotThere);
-        assert_eq!(key_state(false, "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @"), KeyState::HostChanged);
-        assert_eq!(key_state(false, "ssh: connect to host x port 22: Connection timed out"), KeyState::NoAnswer);
+        assert_eq!(key_state(Some(0), ""), KeyState::Works);
+        assert_eq!(key_state(Some(42), ""), KeyState::SudoAsks);
+        assert_eq!(key_state(Some(255), "alex@x: Permission denied (publickey,password)."), KeyState::NotThere);
+        assert_eq!(key_state(Some(255), "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @"), KeyState::HostChanged);
+        assert_eq!(key_state(Some(255), "ssh: connect to host x port 22: Connection timed out"), KeyState::NoAnswer);
     }
 }

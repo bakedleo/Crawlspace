@@ -7,7 +7,7 @@ export { Look, Machines, PanelWindow, NewWindow, StepRow }
 
 export struct IconTile { name: string, image: image }
 export struct ConnectionRow { id: string, name: string, details: string, state: int, state-text: string, problem: string, new-certificate: bool }
-export struct SshRow { host: string, vmid: int, name: string, details: string, state: int, state-text: string, can-put: bool }
+export struct SshRow { host: string, vmid: int, name: string, details: string, state: int, state-text: string, can-put: bool, can-free: bool }
 
 component ConnectionsPage inherits Page {
     in property <[ConnectionRow]> rows;
@@ -20,6 +20,14 @@ component ConnectionsPage inherits Page {
     in property <bool> copied;
     // asked before a server is taken off the list
     property <string> removing;
+    // details is "" without a connection to UniFi
+    in property <ConnectionRow> unifi;
+    in-out property <string> u-address;
+    in-out property <string> u-key;
+    in property <string> u-message;
+    property <bool> removing-unifi;
+    callback save-unifi();
+    callback remove-unifi();
     callback edit(string);
     callback remove(string);
     callback trust(string);
@@ -65,6 +73,30 @@ component ConnectionsPage inherits Page {
         Button { text: "Save and Connect"; primary: true; clicked => { root.save(); } }
         if root.editing != "": Button { text: "Cancel"; clicked => { root.edit(""); } }
     }
+    Gap { }
+    SectionTitle { text: "UniFi (Optional)"; }
+    Hint { text: "Finds the address of a machine without a guest agent by its MAC address, and takes names from UniFi's DNS page. Crawlspace only reads from UniFi."; }
+    if root.unifi.details != "": RowCard {
+        icon: Ic.globe;
+        title: "UniFi";
+        sub: root.unifi.details;
+        state: root.unifi.state;
+        state-text: root.unifi.state-text;
+        state-width: 116px;
+        if !root.removing-unifi: Mid { Button { text: "Remove"; accessible-label: "Remove UniFi"; clicked => { root.removing-unifi = true; } } }
+        if root.removing-unifi: Text { text: "Forget the address and the key?"; color: Look.text; vertical-alignment: center; }
+        if root.removing-unifi: Mid { Button { text: "Remove"; primary: true; clicked => { root.removing-unifi = false; root.remove-unifi(); } } }
+        if root.removing-unifi: Mid { Button { text: "Cancel"; clicked => { root.removing-unifi = false; } } }
+    }
+    if root.unifi.problem != "": Text { text: root.unifi.problem; font-size: 12px; color: Look.bad; wrap: word-wrap; }
+    if root.unifi.details == "": SettingCard { icon: Ic.globe; title: "UniFi Address"; description: "The gateway or console, without https"; control-width: 300px; fill: true; LineEdit { accessible-label: "UniFi Address"; placeholder-text: "192.168.1.1"; text <=> root.u-address; } }
+    if root.unifi.details == "": SettingCard { icon: Ic.key; title: "API Key"; description: "Made in UniFi under Settings, Integrations. It can do more than read, so it is kept encrypted"; control-width: 300px; fill: true; LineEdit { accessible-label: "UniFi API Key"; input-type: password; text <=> root.u-key; } }
+    if root.u-message != "": Text { text: root.u-message; color: Look.bad; wrap: word-wrap; }
+    if root.unifi.details == "": HorizontalLayout {
+        padding-top: 4px;
+        alignment: start;
+        Button { text: "Connect UniFi"; clicked => { root.save-unifi(); } }
+    }
 }
 
 component KeysPage inherits Page {
@@ -75,8 +107,10 @@ component KeysPage inherits Page {
     in property <bool> user-bad;
     in property <[SshRow]> rows;
     in property <string> message;
+    in property <bool> private-copied;
     callback make-key();
     callback copy-key();
+    callback copy-private-key();
     callback user-edited();
     callback put(string, int);
     callback check();
@@ -88,6 +122,12 @@ component KeysPage inherits Page {
         sub: root.has-key ? root.key-details : "With a key, servers let this PC in without a password";
         if root.has-key: Mid { Button { text: root.copied ? "Copied" : "Copy Public Key"; clicked => { root.copy-key(); } } }
         if !root.has-key: Mid { Button { text: "Create Key"; primary: true; clicked => { root.make-key(); } } }
+    }
+    if root.has-key: RowCard {
+        icon: Ic.lock;
+        title: "Private Key";
+        sub: root.private-copied ? "Paste it in your password manager now. It leaves the clipboard after a minute" : "Whoever has it can sign in to all your servers. Copy it only to keep it in a password manager";
+        Mid { Button { text: root.private-copied ? "Copied" : "Copy Private Key"; clicked => { root.copy-private-key(); } } }
     }
     SettingCard {
         icon: Ic.person;
@@ -103,6 +143,7 @@ component KeysPage inherits Page {
         SectionTitle { text: "Servers"; horizontal-stretch: 1; vertical-alignment: center; }
         Button { text: "Check Now"; enabled: root.has-key && root.user != "" && !root.user-bad; clicked => { root.check(); } }
     }
+    Hint { text: "Put Key on Server also lets this user use sudo there without a password, as on the servers that Crawlspace makes."; }
     if root.rows.length == 0: Hint { text: "Running Linux machines whose guest agent answers appear here."; }
     for r in root.rows: RowCard {
         icon: Ic.server;
@@ -112,6 +153,7 @@ component KeysPage inherits Page {
         state-text: r.state-text;
         state-width: 128px;
         if r.can-put: Mid { Button { text: "Put Key on Server"; clicked => { root.put(r.host, r.vmid); } } }
+        if r.can-free: Mid { Button { text: "Set Up Sudo"; clicked => { root.put(r.host, r.vmid); } } }
         Mid { Button { text: "Open SSH"; enabled: root.user != "" && !root.user-bad; clicked => { Machines.ssh(r.host, r.vmid); } } }
     }
 }
@@ -291,6 +333,12 @@ export component MainWindow inherits Window {
     in-out property <string> c-address;
     in-out property <string> c-token;
     in property <string> c-message;
+    in property <ConnectionRow> unifi;
+    in-out property <string> u-address;
+    in-out property <string> u-key;
+    in property <string> u-message;
+    callback save-unifi();
+    callback remove-unifi();
     in property <bool> c-copied;
     callback edit-connection(string);
     callback remove-connection(string);
@@ -305,6 +353,8 @@ export component MainWindow inherits Window {
     in property <bool> ssh-user-bad;
     in property <[SshRow]> ssh-rows;
     in property <string> ssh-message;
+    in property <bool> private-copied;
+    callback copy-private-key();
     callback make-key();
     callback copy-key();
     callback ssh-user-edited();
@@ -386,6 +436,8 @@ export component MainWindow inherits Window {
                 user-bad: root.ssh-user-bad;
                 rows: root.ssh-rows;
                 message: root.ssh-message;
+                private-copied: root.private-copied;
+                copy-private-key => { root.copy-private-key(); }
                 make-key => { root.make-key(); }
                 copy-key => { root.copy-key(); }
                 user-edited => { root.ssh-user-edited(); }
@@ -399,6 +451,12 @@ export component MainWindow inherits Window {
                 address <=> root.c-address;
                 token <=> root.c-token;
                 message: root.c-message;
+                unifi: root.unifi;
+                u-address <=> root.u-address;
+                u-key <=> root.u-key;
+                u-message: root.u-message;
+                save-unifi => { root.save-unifi(); }
+                remove-unifi => { root.remove-unifi(); }
                 copied: root.c-copied;
                 edit(id) => { root.edit-connection(id); }
                 remove(id) => { root.remove-connection(id); }

@@ -14,6 +14,7 @@ pub mod net {
     pub mod names;
     pub mod proxmox;
     pub mod tls;
+    pub mod unifi;
 }
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

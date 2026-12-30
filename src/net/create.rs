@@ -127,10 +127,10 @@ async fn run(m: &mut Making, step: Step, client: &Client, shell: &Arc<dyn Ssh>) 
                 return Ok(());
             }
             log::warn!("affinity: {:?} {}", said.code, said.messages);
-            Err(match ssh::key_state(false, &said.messages) {
+            Err(match ssh::key_state(None, &said.messages) {
                 ssh::KeyState::NotThere => "The server does not let Crawlspace set the affinity yet. On the Connections page copy the command and run it on this server again, once for a whole cluster, then try again.",
                 ssh::KeyState::HostChanged => "The server has another SSH key than before. Open SSH to it once to see how to forget the old one.",
-                ssh::KeyState::NoAnswer | ssh::KeyState::Works => "The server did not set the affinity. The log says why.",
+                ssh::KeyState::NoAnswer | ssh::KeyState::Works | ssh::KeyState::SudoAsks => "The server did not set the affinity. The log says why.",
             }
             .into())
         }

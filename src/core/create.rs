@@ -21,6 +21,8 @@ pub fn image_file(version: &str) -> String {
 pub struct Storage {
     pub name: String,
     pub free: u64,
+    /// It keeps disks as files. They are made as qcow2, because a raw file can't have snapshots.
+    pub files: bool,
 }
 
 /// Where a machine is plugged in: a bridge of the node, with a VLAN or without one.
@@ -59,10 +61,9 @@ pub struct Place {
     pub storages: Vec<Storage>,
     /// The one most machines use first.
     pub networks: Vec<Network>,
-    /// Where a downloaded system image can go; none until the user allows it on a storage.
-    pub image_storage: Option<String>,
-    /// The images that are there, as "storage:import/file".
-    pub images: Vec<String>,
+    /// Where a downloaded system image can go, the first choice first; none until the user allows
+    /// it on a storage.
+    pub image_storages: Vec<String>,
     /// Installers on the server, as "storage:iso/file".
     pub isos: Vec<String>,
 }
@@ -85,6 +86,17 @@ impl System {
 }
 
 impl Place {
+    /// Where the image goes for a disk on `disk`: beside it, if that is allowed there.
+    pub fn image_storage(&self, disk: &str) -> &str {
+        let one = self.image_storages.iter().find(|s| *s == disk).or(self.image_storages.first());
+        one.map(String::as_str).unwrap_or_default()
+    }
+
+    /// Under this the settings remember the storage picked last on this host.
+    pub fn key(&self) -> String {
+        format!("{}/{}", self.host, self.node)
+    }
+
     pub fn systems(&self) -> Vec<System> {
         UBUNTU.iter().map(|v| System::Ubuntu(v.to_string())).chain(self.isos.iter().cloned().map(System::Iso)).collect()
     }
@@ -137,6 +149,8 @@ pub struct Plan {
     pub node: String,
     pub system: System,
     pub storage: String,
+    /// See Storage::files.
+    pub qcow2: bool,
     pub disk_gb: u32,
     pub memory_gb: u32,
     pub cpus: u32,
@@ -177,7 +191,7 @@ impl Plan {
         if !self.is_ubuntu() {
             return None;
         }
-        if place.image_storage.is_none() {
+        if place.image_storages.is_empty() {
             return Some("No storage of this server may hold system images yet. On the Proxmox web page open Datacenter > Storage, edit “local” and add Import to its content. Then open this window again.".into());
         }
         if !valid_user(&self.user) || self.user == "root" {
@@ -221,9 +235,10 @@ impl Plan {
             net += &format!(",tag={v}");
         }
         c.push(("net0", net));
+        let format = if self.qcow2 { ",format=qcow2" } else { "" };
         match (&self.system, image) {
             (System::Ubuntu(_), Some(image)) => c.extend([
-                ("scsi0", format!("{storage}:0,import-from={image},discard=on,iothread=1")),
+                ("scsi0", format!("{storage}:0,import-from={image}{format},discard=on,iothread=1")),
                 ("ide2", format!("{storage}:cloudinit")),
                 ("boot", "order=scsi0".into()),
                 // (Ubuntu's image writes to it while it starts)
@@ -234,7 +249,7 @@ impl Plan {
                 ("sshkeys", encoded(&self.key)),
             ]),
             (System::Iso(iso), _) => c.extend([
-                ("scsi0", format!("{storage}:{},discard=on,iothread=1", self.disk_gb)),
+                ("scsi0", format!("{storage}:{}{format},discard=on,iothread=1", self.disk_gb)),
                 ("ide2", format!("{iso},media=cdrom")),
                 ("boot", "order=scsi0;ide2".into()),
             ]),
@@ -348,10 +363,9 @@ pub fn demo_places() -> Vec<Place> {
         cpus,
         memory: memory * GB,
         memory_free: (memory - used) * GB,
-        storages: vec![Storage { name: "local-zfs".into(), free: free * GB }],
+        storages: vec![Storage { name: "local-zfs".into(), free: free * GB, files: false }],
         networks: vec![Network { bridge: "vmbr0".into(), vlan: None }],
-        image_storage: Some("local".into()),
-        images: vec![],
+        image_storages: vec!["local".into()],
         isos: vec!["local:iso/debian-13-netinst.iso".into()],
     };
     vec![place("attic", "Attic", 16, 64, 18, 1533), place("basement", "Basement", 8, 32, 9, 780)]
@@ -367,6 +381,7 @@ pub(crate) mod tests {
             node: "pve".into(),
             system: System::Ubuntu("26.04".into()),
             storage: "local-zfs".into(),
+            qcow2: false,
             disk_gb: 60,
             memory_gb: 8,
             cpus: 4,
@@ -399,7 +414,7 @@ pub(crate) mod tests {
         assert!(bad(|p| p.key.clear()).contains("SSH key"));
         assert!(bad(|p| p.setup.packages = "curl; reboot".into()).contains("package"));
         assert!(bad(|p| p.setup.time_zone = "$(reboot)".into()).contains("time zone"));
-        let none = Place { image_storage: None, ..place.clone() };
+        let none = Place { image_storages: vec![], ..place.clone() };
         assert!(plan().problem(&none, &[]).unwrap().contains("Import"));
         // an installer needs none of what only Ubuntu needs
         let iso = Plan { system: System::Iso("local:iso/x.iso".into()), address: String::new(), key: String::new(), ..plan() };
@@ -414,6 +429,11 @@ pub(crate) mod tests {
         assert_eq!(get("net0"), Some("virtio=BC:24:11:5E:0A:73,bridge=vmbr0,tag=2"));
         assert_eq!(get("memory"), Some("8192"));
         assert_eq!(get("sshkeys"), Some("ssh-ed25519%20AAAA%2B%2F%3D%20crawlspace"));
+        // a disk that is a file can have snapshots only as qcow2
+        let c = Plan { storage: "ssd".into(), qcow2: true, ..plan() }.config(104, Some("ssd:import/x.qcow2"));
+        assert!(c.contains(&("scsi0", "ssd:0,import-from=ssd:import/x.qcow2,format=qcow2,discard=on,iothread=1".into())));
+        let place = Place { image_storages: vec!["local".into(), "ssd".into()], ..demo_places().remove(0) };
+        assert_eq!((place.image_storage("ssd"), place.image_storage("tank")), ("ssd", "local"));
         // only root may set this one, so it is not asked for here
         assert_eq!(get("affinity"), None);
         let iso = Plan { system: System::Iso("local:iso/x.iso".into()), ..plan() }.config(104, None);

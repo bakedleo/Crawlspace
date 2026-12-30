@@ -7,10 +7,11 @@ use crawlspace::core::appearance::{ThemeMode, DEFAULT_SCHEME};
 use crawlspace::core::create::{self, Place};
 use crawlspace::core::icon::ICONS;
 use crawlspace::core::machines::{self, overview, Action, Host, Link, Progress, Reading};
-use crawlspace::core::settings::{clean_address, proxmox_command, split_token, Connection, Settings};
+use crawlspace::core::settings::{self, clean_address, proxmox_command, split_token, Connection, Settings};
 use crawlspace::core::ssh::{self, KeyState};
 use crawlspace::net::create::{make, Making};
 use crawlspace::net::names::{Dns, Names};
+use crawlspace::net::unifi::{Facts, Unifi};
 use crawlspace::net::proxmox::{Client, Error};
 use crawlspace::net::tls::PinState;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
@@ -33,6 +34,10 @@ pub enum Cmd {
     Read(String, u64, Result<Reading, Error>),
     Acted(String, u32, Action, Result<(), Error>),
     KeyChecked(String, KeyState),
+    /// What UniFi answered, with its address.
+    Unifi(String, Result<Facts, String>),
+    /// The private key has been in the clipboard long enough.
+    TakeBack(u32),
     /// Whether DNS knows an address that was typed.
     Known(String, bool),
     KeyMade(Result<(), String>),
@@ -47,6 +52,8 @@ pub enum Click {
     Ssh(String, u32),
     Console(String, u32),
     Address(String, u32, String),
+    SaveUnifi,
+    RemoveUnifi,
     ClosePanel,
     OpenMain(i32),
     Quit,
@@ -58,6 +65,7 @@ pub enum Click {
     Save,
     MakeKey,
     CopyKey,
+    CopyPrivateKey,
     UserEdited,
     PutKey(String, u32),
     CheckKeys,
@@ -145,6 +153,12 @@ struct App {
     /// By "user@address".
     keys: HashMap<String, KeyState>,
     checking: Vec<String>,
+    /// What UniFi says, for the readers of the Proxmox servers.
+    unifi_facts: Arc<Mutex<Option<Arc<Facts>>>>,
+    unifi: Option<(Arc<Mutex<PinState>>, tokio::task::JoinHandle<()>)>,
+    unifi_state: Option<Result<String, String>>,
+    /// The private key is in the clipboard under this number.
+    secret: Option<u32>,
     typed_known: HashMap<String, (bool, Instant)>,
     key_error: String,
     main: Option<MainWindow>,
@@ -181,6 +195,10 @@ impl App {
             new_certificate: vec![],
             keys: HashMap::new(),
             checking: vec![],
+            unifi_facts: Arc::default(),
+            unifi: None,
+            unifi_state: None,
+            secret: None,
             typed_known: HashMap::new(),
             key_error: String::new(),
             main: None,
@@ -200,6 +218,7 @@ impl App {
                 app.hosts.push(Host::new(&c.id, &c.name, &c.address));
                 app.connect(&c);
             }
+            app.connect_unifi();
         }
         app
     }
@@ -245,16 +264,16 @@ impl App {
         self.next_run += 1;
         let number = self.next_run;
         let task = self.rt.spawn({
-            let (id, client, wake) = (c.id.clone(), client.clone(), wake.clone());
+            let (id, client, wake, facts) = (c.id.clone(), client.clone(), wake.clone(), self.unifi_facts.clone());
             async move {
                 let mut failures = 0;
                 let names = Arc::new(Names::default());
                 loop {
                     let mut r = client.read().await;
                     if let Ok(reading) = &mut r {
-                        let (names, mut with) = (names.clone(), std::mem::take(reading));
+                        let (names, mut with, facts) = (names.clone(), std::mem::take(reading), facts.lock().unwrap().clone());
                         let with = tokio::task::spawn_blocking(move || {
-                            names.fill(&sys::WindowsDns, &mut with);
+                            names.fill(&sys::WindowsDns, facts.as_deref(), &mut with);
                             with
                         });
                         match with.await {
@@ -404,6 +423,7 @@ impl App {
         if let Some(w) = &self.main {
             view::machines(&w.global::<Machines>(), &self.hosts);
             w.set_connections(view::connections(&self.hosts, |id| self.new_certificate.iter().any(|x| x == id)));
+            view::unifi(w, self.settings.unifi.as_ref().map(|u| u.address.as_str()), self.unifi_state.as_ref());
         }
         self.show_keys();
     }
@@ -572,7 +592,7 @@ impl App {
 
     fn picked_place(&self) {
         if let Some((w, p)) = self.place() {
-            view::place(w, p, &self.settings.ssh_user);
+            view::place(w, p, &self.settings.ssh_user, self.settings.storages.get(&p.key()));
         }
     }
 
@@ -604,8 +624,11 @@ impl App {
         }
         // (any host of a cluster can set the affinity for all: the one that answers)
         let server = self.runs.get(&p.host).map(|r| r.client.address()).unwrap_or_default();
-        let m = Making { plan, image_storage: p.image_storage.clone().unwrap_or_default(), server, affinity_key, vmid: None, done: 0, failed: None };
+        let storage = (p.key(), plan.storage.clone());
+        let m = Making { image_storage: p.image_storage(&plan.storage).into(), plan, server, affinity_key, vmid: None, done: 0, failed: None };
         self.making_on = p.host.clone();
+        self.settings.storages.insert(storage.0, storage.1);
+        self.save();
         self.go_on(m);
     }
 
@@ -731,6 +754,59 @@ impl App {
         }
     }
 
+    /// Reads UniFi every minute, if there is a connection to it.
+    fn connect_unifi(&mut self) {
+        if let Some((_, task)) = self.unifi.take() {
+            task.abort();
+        }
+        *self.unifi_facts.lock().unwrap() = None;
+        self.unifi_state = None;
+        let Some(u) = self.settings.unifi.clone().filter(|_| !self.demo) else { return };
+        let key = match sys::unprotect(&u.key_enc) {
+            Ok(k) => k,
+            Err(e) => {
+                log::error!("UniFi key: {e}");
+                self.unifi_state = Some(Err("The saved API key can't be read. Remove the connection and add it again.".into()));
+                return;
+            }
+        };
+        let mut pins = PinState::default();
+        if !u.fingerprint.is_empty() {
+            pins.pinned.insert(u.address.split(':').next().unwrap_or_default().into(), u.fingerprint.clone());
+        }
+        let pins = Arc::new(Mutex::new(pins));
+        let client = Unifi::new(&u.address, &key, pins.clone());
+        let task = self.rt.spawn(async move {
+            loop {
+                push(Cmd::Unifi(u.address.clone(), client.read().await));
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        });
+        self.unifi = Some((pins, task));
+    }
+
+    fn save_unifi(&mut self) -> Result<(), String> {
+        let Some(w) = &self.main else { return Ok(()) };
+        let address = clean_address(&w.get_u_address())?;
+        let key = w.get_u_key().trim().to_string();
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_graphic()) {
+            return Err("Paste the API key that UniFi shows.".into());
+        }
+        if self.demo {
+            return Err("This is the demo. Start Crawlspace without --demo to add your servers.".into());
+        }
+        let key_enc = sys::protect(&key).map_err(|e| {
+            log::error!("UniFi key not encrypted: {e}");
+            "Windows could not encrypt the key, so it was not saved.".to_string()
+        })?;
+        w.set_u_key(SharedString::new());
+        w.set_u_address(SharedString::new());
+        self.settings.unifi = Some(settings::Unifi { address, key_enc, fingerprint: String::new() });
+        self.save();
+        self.connect_unifi();
+        Ok(())
+    }
+
     fn save_connection(&mut self) -> Result<(), String> {
         let Some(w) = &self.main else { return Ok(()) };
         let address = clean_address(&w.get_c_address())?;
@@ -812,7 +888,13 @@ impl App {
             self.keys.insert(t, KeyState::Works);
             return self.show_keys();
         }
-        if let Err(e) = sys::powershell(&ssh::put_key_script(&t, &key.to_string_lossy())) {
+        let text = std::fs::read_to_string(&key).unwrap_or_default();
+        let Some(script) = ssh::put_key_script(&self.settings.ssh_user, &t, &text) else {
+            log::error!("the .pub file holds no key");
+            self.key_error = "The file of the public key can't be used. The log says why.".into();
+            return self.show_keys();
+        };
+        if let Err(e) = sys::powershell(&script) {
             log::error!("PowerShell: {e}");
         }
     }
@@ -829,13 +911,13 @@ impl App {
                     continue;
                 }
                 if self.demo {
-                    self.keys.entry(t).or_insert(if m.vmid == 102 { KeyState::NotThere } else { KeyState::Works });
+                    self.keys.entry(t).or_insert(if m.vmid == 102 { KeyState::NotThere } else if m.name == "files" { KeyState::SudoAsks } else { KeyState::Works });
                     continue;
                 }
                 self.checking.push(t.clone());
                 self.rt.spawn_blocking(move || {
                     let state = match sys::ssh_quiet(&ssh::check_args(&t)) {
-                        Ok((ok, messages)) => ssh::key_state(ok, &messages),
+                        Ok((code, messages)) => ssh::key_state(code, &messages),
                         Err(e) => {
                             log::error!("ssh: {e}");
                             KeyState::NoAnswer
@@ -870,6 +952,7 @@ impl App {
                 let (dot, text) = match state {
                     _ if checking => (1, "Checking…"),
                     Some(KeyState::Works) => (0, "Key works"),
+                    Some(KeyState::SudoAsks) => (1, "Sudo asks"),
                     Some(KeyState::NotThere) => (3, "No key yet"),
                     Some(KeyState::HostChanged) => (2, "Server changed"),
                     Some(KeyState::NoAnswer) => (2, "No answer"),
@@ -879,6 +962,9 @@ impl App {
                 if state == Some(&KeyState::HostChanged) {
                     details += ". Another server answers here now. If you installed it again, Open SSH shows how to forget the old one";
                 }
+                if state == Some(&KeyState::SudoAsks) {
+                    details += ". The key works, but sudo asks for a password";
+                }
                 rows.push(SshRow {
                     host: h.id.as_str().into(),
                     vmid: m.vmid as i32,
@@ -887,6 +973,7 @@ impl App {
                     state: dot,
                     state_text: text.into(),
                     can_put: state == Some(&KeyState::NotThere) && !checking,
+                    can_free: state == Some(&KeyState::SudoAsks) && !checking,
                 });
             }
         }
@@ -935,6 +1022,37 @@ impl App {
             }
             Cmd::Read(id, number, r) => self.on_read(id, number, r),
             Cmd::Acted(id, vmid, a, r) => self.on_acted(id, vmid, a, r),
+            Cmd::Unifi(address, r) => {
+                let Some(u) = self.settings.unifi.as_mut().filter(|u| u.address == address) else { return };
+                if let (Ok(_), Some((pins, _))) = (&r, &self.unifi) {
+                    let host = address.split(':').next().unwrap_or_default();
+                    if let Some(fp) = pins.lock().unwrap().pinned.get(host).filter(|fp| **fp != u.fingerprint) {
+                        u.fingerprint = fp.clone();
+                        self.save();
+                    }
+                }
+                let state = r.as_ref().map(|f| f.version.clone()).map_err(String::clone);
+                if self.unifi_state.as_ref() != Some(&state) {
+                    match &state {
+                        Ok(v) => log::info!("UniFi Network {v} connected"),
+                        Err(e) => log::warn!("UniFi: {e}"),
+                    }
+                }
+                self.unifi_state = Some(state);
+                if let Ok(f) = r {
+                    *self.unifi_facts.lock().unwrap() = Some(Arc::new(f));
+                }
+                self.show_state();
+            }
+            Cmd::TakeBack(number) => {
+                sys::take_back(number);
+                if self.secret == Some(number) {
+                    self.secret = None;
+                    if let Some(w) = &self.main {
+                        w.set_private_copied(false);
+                    }
+                }
+            }
             Cmd::Known(t, known) => {
                 self.typed_known.insert(t, (known, Instant::now()));
                 self.put_typed();
@@ -988,6 +1106,9 @@ impl App {
             Click::ClosePanel => self.hide_panel(),
             Click::OpenMain(page) => self.open_main(page),
             Click::Quit => {
+                if let Some(number) = self.secret.take() {
+                    sys::take_back(number);
+                }
                 let _ = slint::quit_event_loop();
             }
             Click::PageShown(page) => {
@@ -1031,6 +1152,19 @@ impl App {
                     }
                 }
             }
+            Click::SaveUnifi => {
+                let r = self.save_unifi();
+                if let Some(w) = &self.main {
+                    w.set_u_message(r.err().unwrap_or_default().into());
+                }
+                self.show_state();
+            }
+            Click::RemoveUnifi => {
+                self.settings.unifi = None;
+                self.save();
+                self.connect_unifi();
+                self.show_state();
+            }
             Click::Save => {
                 let r = self.save_connection();
                 if let (Err(why), Some(w)) = (r, &self.main) {
@@ -1052,6 +1186,25 @@ impl App {
                     }
                     Some(Err(e)) => log::error!("clipboard: {e}"),
                     None => {}
+                }
+            }
+            Click::CopyPrivateKey => {
+                let text = if self.demo { Ok("a made-up private key\n".to_string()) } else { sys::public_key().ok_or(std::io::ErrorKind::NotFound.into()).and_then(|p| std::fs::read_to_string(p.with_extension(""))) };
+                // (as ssh-keygen writes it: Bitwarden and OpenSSH want these line ends)
+                match text.map_err(anyhow::Error::from).and_then(|t| sys::copy_secret(&t.replace("\r\n", "\n"))) {
+                    Ok(number) => {
+                        self.secret = Some(number);
+                        if let Some(w) = &self.main {
+                            w.set_private_copied(true);
+                        }
+                        let wait = Duration::from_secs(if self.demo { 5 } else { 60 });
+                        slint::Timer::single_shot(wait, move || push(Cmd::TakeBack(number)));
+                    }
+                    Err(e) => {
+                        log::error!("private key not copied: {e}");
+                        self.key_error = "The private key could not be copied. The log says why.".into();
+                        self.show_keys();
+                    }
                 }
             }
             Click::UserEdited => {
@@ -1202,8 +1355,11 @@ fn wire_main(w: &MainWindow) {
     w.on_remove_connection(|id| click(Click::Remove(id.into())));
     w.on_trust_certificate(|id| click(Click::Trust(id.into())));
     w.on_copy_command(|| click(Click::CopyCommand));
+    w.on_save_unifi(|| click(Click::SaveUnifi));
+    w.on_remove_unifi(|| click(Click::RemoveUnifi));
     w.on_save_connection(|| click(Click::Save));
     w.on_make_key(|| click(Click::MakeKey));
+    w.on_copy_private_key(|| click(Click::CopyPrivateKey));
     w.on_copy_key(|| click(Click::CopyKey));
     w.on_ssh_user_edited(|| click(Click::UserEdited));
     w.on_put_key(|id, vmid| click(Click::PutKey(id.into(), vmid as u32)));

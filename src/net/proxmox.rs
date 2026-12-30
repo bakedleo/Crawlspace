@@ -83,6 +83,8 @@ struct StorageInfo {
     active: u8,
     enabled: u8,
     avail: u64,
+    #[serde(default)]
+    r#type: String,
 }
 
 #[derive(Deserialize)]
@@ -461,6 +463,12 @@ impl Client {
             // no agent in it, or not up yet
             Err(_) => before,
         };
+        let mut guest = guest;
+        if guest.address.is_none() && guest.macs.is_empty() {
+            // UniFi may know the address by these
+            let config: Result<HashMap<String, serde_json::Value>, Error> = self.get(&format!("/nodes/{node}/qemu/{vmid}/config")).await;
+            guest.macs = config.map(|c| macs_of(&c)).unwrap_or_default();
+        }
         self.guests.lock().unwrap().insert(key, Known { guest: guest.clone(), uptime, asked: std::time::Instant::now() });
         guest
     }
@@ -521,13 +529,11 @@ impl Client {
             let stores: Vec<&StorageInfo> = stores.iter().filter(|s| s.active == 1 && s.enabled == 1).collect();
             // (Proxmox 9.2 split "images" into parts; "vm-vol" is the disks)
             let with = |kinds: &'static [&'static str]| stores.iter().filter(move |s| s.content.split(',').any(|c| kinds.contains(&c.trim())));
-            let mut storages: Vec<Storage> = with(&["images", "vm-vol"]).map(|s| Storage { name: s.storage.clone(), free: s.avail }).collect();
+            let mut storages: Vec<Storage> = with(&["images", "vm-vol"]).map(|s| Storage { name: s.storage.clone(), free: s.avail, files: matches!(s.r#type.as_str(), "dir" | "nfs" | "cifs") }).collect();
             storages.sort_by_key(|s| std::cmp::Reverse(s.free));
-            let image_storage = with(&["import"]).max_by_key(|s| (s.storage == "local", s.avail)).map(|s| s.storage.clone());
-            let images = match &image_storage {
-                Some(s) => self.volumes(node, s, "import").await?,
-                None => vec![],
-            };
+            let mut image_storages: Vec<&&StorageInfo> = with(&["import"]).collect();
+            image_storages.sort_by_key(|s| std::cmp::Reverse((s.storage == "local", s.avail)));
+            let image_storages = image_storages.iter().map(|s| s.storage.clone()).collect();
             let mut isos = vec![];
             for s in with(&["iso"]) {
                 // (a storage that does not answer is no reason to offer nothing)
@@ -543,8 +549,7 @@ impl Client {
                 memory_free: n.maxmem.saturating_sub(n.mem),
                 storages,
                 networks: self.networks(node).await?,
-                image_storage,
-                images,
+                image_storages,
                 isos,
             });
         }
@@ -583,6 +588,13 @@ fn address_of(all: &[Interface]) -> Option<String> {
         .map(|a| a.ip.clone())
 }
 
+/// The MAC addresses in a machine's settings, those of its first network card first.
+fn macs_of(config: &HashMap<String, serde_json::Value>) -> Vec<String> {
+    let cards: std::collections::BTreeMap<u32, &str> = config.iter().filter_map(|(k, v)| Some((k.strip_prefix("net")?.parse().ok()?, v.as_str()?))).collect();
+    let is_mac = |m: &&str| m.len() == 17 && m.split(':').count() == 6;
+    cards.values().filter_map(|c| c.split(',').filter_map(|p| p.split_once('=')).map(|(_, v)| v).find(is_mac)).map(str::to_lowercase).collect()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -591,8 +603,14 @@ pub(crate) mod tests {
 
     /// A made-up Proxmox: answers each request with what `answer` returns for "GET /path".
     pub async fn server(answer: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static) -> Client {
+        let base = serve(answer).await + "/api2/json";
+        Client::with_ways(vec![Way { address: "test".into(), base }], "crawlspace@pve!app", "secret", Arc::default())
+    }
+
+    /// The same for any server. Returns the start of its URLs.
+    pub async fn serve(answer: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static) -> String {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}/api2/json", l.local_addr().unwrap());
+        let base = format!("http://{}", l.local_addr().unwrap());
         let answer = Arc::new(answer);
         tokio::spawn(async move {
             while let Ok((mut s, _)) = l.accept().await {
@@ -621,7 +639,7 @@ pub(crate) mod tests {
                 });
             }
         });
-        Client::with_ways(vec![Way { address: "test".into(), base }], "crawlspace@pve!app", "secret", Arc::default())
+        base
     }
 
     #[tokio::test]
@@ -676,8 +694,14 @@ pub(crate) mod tests {
         assert_eq!(r.machines.iter().map(|m| (m.name.as_str(), m.away)).collect::<Vec<_>>(), [("Files", false), ("old", true), ("web", false)]);
         let m = &r.machines[0];
         assert_eq!((m.vmid, m.running, m.cpus), (101, true, 4));
-        assert_eq!(m.guest, Guest { address: Some("192.168.1.31".into()), system: Some("Ubuntu 26.04 LTS".into()), linux: true });
+        assert_eq!(m.guest, Guest { address: Some("192.168.1.31".into()), system: Some("Ubuntu 26.04 LTS".into()), linux: true, macs: vec![] });
         assert!(!r.machines[2].running);
+    }
+
+    #[test]
+    fn finds_mac_addresses() {
+        let c = serde_json::from_str(r#"{"net1":"e1000=BC:24:11:00:00:02,bridge=vmbr1","net0":"virtio=BC:24:11:00:00:01,bridge=vmbr0,firewall=1","cores":2,"net":"x"}"#).unwrap();
+        assert_eq!(macs_of(&c), ["bc:24:11:00:00:01", "bc:24:11:00:00:02"]);
     }
 
     #[tokio::test]
@@ -688,10 +712,9 @@ pub(crate) mod tests {
                 "GET /nodes/a/storage?enabled=1" => {
                     r#"[{"storage":"local","content":"iso,vztmpl,import","active":1,"enabled":1,"avail":5},
                     {"storage":"small","content":"images,rootdir","active":1,"enabled":1,"avail":7},
-                    {"storage":"big","content":"rootdir,vm-vol","active":1,"enabled":1,"avail":70},
+                    {"storage":"big","content":"rootdir,vm-vol,import","type":"dir","active":1,"enabled":1,"avail":70},
                     {"storage":"gone","content":"images","active":0,"enabled":1,"avail":700}]"#
                 }
-                "GET /nodes/a/storage/local/content?content=import" => r#"[{"volid":"local:import/crawlspace-ubuntu-26.04.qcow2","size":1}]"#,
                 "GET /nodes/a/storage/local/content?content=iso" => r#"[{"volid":"local:iso/debian.iso"},{"volid":"local:iso/tool.img"}]"#,
                 "GET /nodes/a/network?type=any_bridge" => r#"[{"iface":"vmbr0"},{"iface":"vmbr1"}]"#,
                 "GET /nodes/a/qemu" => r#"[{"vmid":1,"status":"stopped"},{"vmid":2,"status":"stopped"},{"vmid":3,"status":"stopped"}]"#,
@@ -708,8 +731,9 @@ pub(crate) mod tests {
         // a host of a cluster goes by its own name
         assert_eq!((p.label.as_str(), p.cpus, p.memory_free), ("a", 16, 90));
         assert_eq!(p.storages.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["big", "small"]);
+        assert_eq!(p.storages.iter().map(|s| s.files).collect::<Vec<_>>(), [true, false]);
         assert_eq!(p.networks.iter().map(|n| n.label()).collect::<Vec<_>>(), ["vmbr0, VLAN 2", "vmbr1", "vmbr0"]);
-        assert_eq!((p.image_storage.as_deref(), p.images.len(), p.isos.len()), (Some("local"), 1, 1));
+        assert_eq!((p.image_storages.join(" "), p.isos.len()), ("local big".into(), 1));
     }
 
     #[tokio::test]
