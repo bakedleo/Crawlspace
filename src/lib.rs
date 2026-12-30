@@ -1,0 +1,16 @@
+//! Crawlspace core: everything that does not touch Windows, so it can be unit-tested anywhere.
+
+pub mod core {
+    pub mod appearance;
+    pub mod icon;
+    pub mod machines;
+    pub mod settings;
+    pub mod ssh;
+}
+
+pub mod net {
+    pub mod proxmox;
+    pub mod tls;
+}
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

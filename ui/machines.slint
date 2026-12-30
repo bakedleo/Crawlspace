@@ -1,0 +1,258 @@
+// The machines of the Proxmox servers, on their page and in the tray panel.
+import { Button, ScrollView, Palette } from "std-widgets.slint";
+import { Look, Icon, Ic, IconButton, Page, Gap, Mid, State, Card, Hint, SectionTitle, StatusDot } from "shared.slint";
+
+export struct MachineRow { vmid: int, name: string, details: string, state: int, state-text: string, running: bool, usable: bool, ssh: bool, problem: string }
+export struct HostRow { id: string, name: string, summary: string, memory: string, failed: bool, machines: [MachineRow] }
+
+// What both windows show, and what a click asks for.
+export global Machines {
+    in property <[HostRow]> hosts;
+    in property <int> state: 3;
+    in property <string> state-text;
+    // action: 0 start, 1 shut down, 2 restart, 3 force stop (Action::from_index)
+    callback act(string, int, int);
+    callback ssh(string, int);
+    callback console(string, int);
+}
+
+component PowerButton inherits Rectangle {
+    in property <MachineRow> m;
+    callback clicked();
+    width: 36px;
+    height: 36px;
+    border-radius: 18px;
+    background: root.m.running ? Look.accent : Look.nav-hover;
+    border-width: fs.has-focus ? 2px : 0px;
+    border-color: Look.text;
+    opacity: root.m.usable ? 1.0 : 0.5;
+    accessible-role: switch;
+    accessible-label: root.m.name;
+    accessible-checkable: true;
+    accessible-checked: root.m.running;
+    accessible-enabled: root.m.usable;
+    accessible-action-default => { if (root.m.usable) { root.clicked(); } }
+    fs := FocusScope {
+        enabled: root.m.usable;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") { root.clicked(); return accept; }
+            return reject;
+        }
+    }
+    TouchArea { enabled: root.m.usable; mouse-cursor: root.m.usable ? pointer : default; clicked => { root.clicked(); } }
+    Icon { text: root.m.running ? Ic.desktop : Ic.power; font-size: 18px; color: root.m.running ? (Look.dark ? black : white) : Look.text-dim; }
+}
+
+// What is below an opened machine: its buttons, or the question before one of them acts.
+component MachineMore inherits VerticalLayout {
+    in property <string> host;
+    in property <MachineRow> m;
+    in property <bool> small;
+    in-out property <int> ask;
+    spacing: 8px;
+    if root.m.problem != "": Text { text: root.m.problem; font-size: 12px; color: Look.bad; wrap: word-wrap; }
+    if root.ask == 0: HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        if root.m.running: Button { text: "Restart"; enabled: root.m.usable; clicked => { root.ask = 2; } }
+        if root.m.running: Button { text: "Force Stop"; enabled: root.m.usable; clicked => { root.ask = 3; } }
+        if !root.m.running: Button { text: "Start"; enabled: root.m.usable; clicked => { Machines.act(root.host, root.m.vmid, 0); } }
+        Button { text: root.small ? "Console" : "Open Console"; clicked => { Machines.console(root.host, root.m.vmid); } }
+    }
+    if root.ask != 0: VerticalLayout {
+        spacing: 8px;
+        Text {
+            text: root.ask == 1 ? "Shut down " + root.m.name + "?" : root.ask == 2 ? "Restart " + root.m.name + "?" : "Force " + root.m.name + " to stop? Work that is not saved is lost.";
+            font-size: 14px;
+            color: Look.text;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Button {
+                text: root.ask == 1 ? "Shut Down" : root.ask == 2 ? "Restart" : "Force Stop";
+                primary: true;
+                enabled: root.m.usable;
+                clicked => {
+                    Machines.act(root.host, root.m.vmid, root.ask);
+                    root.ask = 0;
+                }
+            }
+            Button { text: "Cancel"; clicked => { root.ask = 0; } }
+        }
+    }
+}
+
+component MachineCard inherits Rectangle {
+    in property <string> host;
+    in property <MachineRow> m;
+    // the tray panel: no card around it and less room
+    in property <bool> small;
+    // one machine is open at a time: "host/number"
+    in-out property <string> opened;
+    in-out property <int> ask;
+    property <string> me: root.host + "/" + root.m.vmid;
+    property <bool> open: root.opened == root.me;
+    border-radius: root.small ? 0px : 6px;
+    background: root.small ? transparent : Look.card;
+    border-width: root.small ? 0px : 1px;
+    border-color: Look.card-border;
+    VerticalLayout {
+        HorizontalLayout {
+            padding-left: root.small ? 14px : 18px;
+            padding-right: root.small ? 10px : 18px;
+            padding-top: root.small ? 8px : 12px;
+            padding-bottom: root.small ? 8px : 12px;
+            spacing: root.small ? 12px : 14px;
+            Mid {
+                PowerButton {
+                    m: root.m;
+                    clicked => {
+                        if (root.m.running) {
+                            root.ask = 1;
+                            root.opened = root.me;
+                        } else {
+                            Machines.act(root.host, root.m.vmid, 0);
+                        }
+                    }
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 2px;
+                Text { text: root.m.name; font-size: 14px; font-weight: root.small ? 600 : 400; color: Look.text; overflow: elide; }
+                if root.small: HorizontalLayout { alignment: start; State { state: root.m.state; text: root.m.state-text; } }
+                if !root.small: Text { text: root.m.details; font-size: 12px; color: Look.text-dim; overflow: elide; }
+            }
+            if !root.small: State { state: root.m.state; text: root.m.state-text; width: 104px; }
+            HorizontalLayout {
+                min-width: root.small ? 0px : 140px;
+                alignment: end;
+                spacing: 8px;
+                if root.m.ssh: Mid { Button { text: "Open SSH"; clicked => { Machines.ssh(root.host, root.m.vmid); } } }
+                Mid {
+                    IconButton {
+                        icon: root.open ? Ic.up : Ic.down;
+                        label: (root.open ? "Fewer options for " : "More options for ") + root.m.name;
+                        clicked => {
+                            root.ask = 0;
+                            root.opened = root.open ? "" : root.me;
+                        }
+                    }
+                }
+            }
+        }
+        if root.open && !root.small: Rectangle { height: 1px; background: Look.line; }
+        if root.open: HorizontalLayout {
+            padding-left: root.small ? 62px : 68px;
+            padding-right: 14px;
+            padding-top: root.small ? 0px : 12px;
+            padding-bottom: 12px;
+            MachineMore { host: root.host; m: root.m; small: root.small; ask <=> root.ask; }
+        }
+    }
+}
+
+export component MachinesPage inherits Page {
+    in-out property <string> opened;
+    in-out property <int> ask;
+    callback connections();
+    title: "Virtual Machines";
+    if Machines.hosts.length == 0: Card {
+        HorizontalLayout {
+            padding: 18px;
+            spacing: 14px;
+            Icon { text: Ic.server; width: 20px; font-size: 18px; }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 2px;
+                Text { text: "No Server Yet"; font-size: 14px; color: Look.text; }
+                Hint { text: "Add a Proxmox server, and its machines appear here."; }
+            }
+            Mid { Button { text: "Set Up Crawlspace"; primary: true; clicked => { root.connections(); } } }
+        }
+    }
+    for h[i] in Machines.hosts: VerticalLayout {
+        spacing: 6px;
+        if i > 0: Gap { }
+        SectionTitle { text: h.name; }
+        Hint { text: h.summary; color: h.failed ? Look.bad : Look.text-dim; }
+        for m in h.machines: MachineCard { host: h.id; m: m; opened <=> root.opened; ask <=> root.ask; }
+    }
+}
+
+export component PanelWindow inherits Window {
+    title: "Crawlspace";
+    no-frame: true;
+    always-on-top: true;
+    width: 384px;
+    height: 560px;
+    background: Look.page;
+    in-out property <string> opened;
+    in-out property <int> ask;
+    callback settings();
+    callback set-up();
+    callback quit();
+    callback dismissed();
+    public function set-scheme(dark: bool) { Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
+    public function fold() { root.opened = ""; root.ask = 0; }
+    forward-focus: keys;
+    keys := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Escape) { root.dismissed(); return accept; }
+            return reject;
+        }
+        VerticalLayout {
+            HorizontalLayout {
+                height: 60px;
+                padding-left: 14px;
+                padding-right: 10px;
+                spacing: 12px;
+                Mid { Image { source: Look.app-icon; width: 28px; height: 28px; } }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    Text { text: "Crawlspace"; font-size: 15px; font-weight: 600; color: Look.text; }
+                    HorizontalLayout { alignment: start; State { state: Machines.state; text: Machines.state-text; } }
+                }
+                Mid { IconButton { icon: Ic.gear; label: "Settings"; clicked => { root.settings(); } } }
+                Mid { IconButton { icon: Ic.power; label: "Quit Crawlspace"; clicked => { root.quit(); } } }
+            }
+            Rectangle { height: 1px; background: Look.line; }
+            if Machines.hosts.length == 0: VerticalLayout {
+                vertical-stretch: 1;
+                alignment: center;
+                spacing: 14px;
+                padding: 28px;
+                Text { text: "Add a Proxmox server to see its machines here."; color: Look.text-dim; horizontal-alignment: center; wrap: word-wrap; }
+                HorizontalLayout { alignment: center; Button { text: "Set Up Crawlspace"; primary: true; clicked => { root.set-up(); } } }
+            }
+            if Machines.hosts.length > 0: sv := ScrollView {
+                vertical-stretch: 1;
+                content-width: self.visible-width;
+                content-height: list.preferred-height;
+                list := VerticalLayout {
+                    width: sv.visible-width;
+                    alignment: start;
+                    padding-bottom: 8px;
+                    for h in Machines.hosts: VerticalLayout {
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            padding-top: 10px;
+                            padding-bottom: 4px;
+                            spacing: 8px;
+                            Text { text: h.name; font-size: 12px; font-weight: 600; color: Look.text-dim; horizontal-stretch: 1; overflow: elide; }
+                            Text { text: h.memory; font-size: 12px; color: h.failed ? Look.bad : Look.text-dim; }
+                        }
+                        for m in h.machines: MachineCard { small: true; host: h.id; m: m; opened <=> root.opened; ask <=> root.ask; }
+                    }
+                }
+            }
+        }
+    }
+}

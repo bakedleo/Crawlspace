@@ -1,0 +1,383 @@
+// The main window. The tray panel is in machines.slint.
+import { Button, ComboBox, LineEdit, Switch, Palette } from "std-widgets.slint";
+import { Look, Icon, Ic, NavItem, Hint, PageTitle, SectionTitle, SettingCard, CreditCard, Card, StatusDot, Page, Gap, Mid, State, RowCard } from "shared.slint";
+import { Machines, MachinesPage, PanelWindow } from "machines.slint";
+export { Look, Machines, PanelWindow }
+
+export struct IconTile { name: string, image: image }
+export struct ConnectionRow { id: string, name: string, details: string, state: int, state-text: string, problem: string, new-certificate: bool }
+export struct SshRow { host: string, vmid: int, name: string, details: string, state: int, state-text: string, can-put: bool }
+
+component ConnectionsPage inherits Page {
+    in property <[ConnectionRow]> rows;
+    // the one in the form, or "" for a new one
+    in property <string> editing;
+    in-out property <string> name;
+    in-out property <string> address;
+    in-out property <string> token;
+    in property <string> message;
+    in property <bool> copied;
+    // asked before a server is taken off the list
+    property <string> removing;
+    callback edit(string);
+    callback remove(string);
+    callback trust(string);
+    callback copy-command();
+    callback save();
+    title: "Connections";
+    if root.rows.length > 0: SectionTitle { text: "Servers"; }
+    for r in root.rows: VerticalLayout {
+        spacing: 6px;
+        RowCard {
+            icon: Ic.server;
+            title: r.name;
+            sub: r.problem != "" ? r.problem : r.details;
+            state: r.state;
+            state-text: r.state-text;
+            state-width: 116px;
+            if root.removing != r.id && r.new-certificate: Mid { Button { text: "Trust New Certificate"; clicked => { root.trust(r.id); } } }
+            if root.removing != r.id: Mid { Button { text: "Edit"; accessible-label: "Edit " + r.name; clicked => { root.edit(r.id); } } }
+            if root.removing != r.id: Mid { Button { text: "Remove"; accessible-label: "Remove " + r.name; clicked => { root.removing = r.id; } } }
+            if root.removing == r.id: Text { text: "Take it off this list?"; color: Look.text; vertical-alignment: center; }
+            if root.removing == r.id: Mid { Button { text: "Remove"; primary: true; clicked => { root.removing = ""; root.remove(r.id); } } }
+            if root.removing == r.id: Mid { Button { text: "Cancel"; clicked => { root.removing = ""; } } }
+        }
+    }
+    if root.rows.length > 0: Gap { }
+    SectionTitle { text: root.editing == "" ? "Add a Proxmox Server" : "Edit " + root.name; }
+    SettingCard { icon: Ic.tag; title: "Name"; description: "As you want to see it here"; control-width: 300px; fill: true; LineEdit { accessible-label: "Name"; placeholder-text: "Attic"; text <=> root.name; } }
+    SettingCard { icon: Ic.globe; title: "Address"; description: "LAN address or name of the Proxmox server"; control-width: 300px; fill: true; LineEdit { accessible-label: "Address"; placeholder-text: "192.168.1.10"; text <=> root.address; } }
+    SettingCard { icon: Ic.console; title: "Command for the Server"; description: "Paste it in the server’s Shell on the Proxmox web page. It makes a token with only the needed rights and shows it"; control-width: 180px; Button { text: root.copied ? "Copied" : "Copy Command"; clicked => { root.copy-command(); } } }
+    SettingCard { icon: Ic.key; title: "Token"; description: root.editing == "" ? "The line that the command shows" : "Leave this empty to keep the saved one"; control-width: 300px; fill: true; LineEdit { accessible-label: "Token"; input-type: password; placeholder-text: "crawlspace@pve!app-…"; text <=> root.token; } }
+    if root.message != "": Text { text: root.message; color: Look.bad; wrap: word-wrap; }
+    HorizontalLayout {
+        padding-top: 4px;
+        spacing: 8px;
+        alignment: start;
+        Button { text: "Save and Connect"; primary: true; clicked => { root.save(); } }
+        if root.editing != "": Button { text: "Cancel"; clicked => { root.edit(""); } }
+    }
+}
+
+component KeysPage inherits Page {
+    in property <bool> has-key;
+    in property <string> key-details;
+    in property <bool> copied;
+    in-out property <string> user;
+    in property <bool> user-bad;
+    in property <[SshRow]> rows;
+    in property <string> message;
+    callback make-key();
+    callback copy-key();
+    callback user-edited();
+    callback put(string, int);
+    callback check();
+    title: "SSH Keys";
+    SectionTitle { text: "This PC"; }
+    RowCard {
+        icon: Ic.key;
+        title: root.has-key ? "Key for This PC" : "No Key Yet";
+        sub: root.has-key ? root.key-details : "With a key, servers let this PC in without a password";
+        if root.has-key: Mid { Button { text: root.copied ? "Copied" : "Copy Public Key"; clicked => { root.copy-key(); } } }
+        if !root.has-key: Mid { Button { text: "Create Key"; primary: true; clicked => { root.make-key(); } } }
+    }
+    SettingCard {
+        icon: Ic.person;
+        title: "User on the Servers";
+        description: root.user-bad ? "Use small letters, digits, - and _ only." : "The same on every Ubuntu server";
+        control-width: 240px;
+        fill: true;
+        LineEdit { accessible-label: "User on the Servers"; placeholder-text: "alex"; text <=> root.user; edited => { root.user-edited(); } }
+    }
+    if root.message != "": Text { text: root.message; color: Look.bad; wrap: word-wrap; }
+    Gap { }
+    HorizontalLayout {
+        SectionTitle { text: "Servers"; horizontal-stretch: 1; vertical-alignment: center; }
+        Button { text: "Check Now"; enabled: root.has-key && root.user != "" && !root.user-bad; clicked => { root.check(); } }
+    }
+    if root.rows.length == 0: Hint { text: "Running Linux machines whose guest agent answers appear here."; }
+    for r in root.rows: RowCard {
+        icon: Ic.server;
+        title: r.name;
+        sub: r.details;
+        state: r.state;
+        state-text: r.state-text;
+        state-width: 128px;
+        if r.can-put: Mid { Button { text: "Put Key on Server"; clicked => { root.put(r.host, r.vmid); } } }
+        Mid { Button { text: "Open SSH"; enabled: root.user != "" && !root.user-bad; clicked => { Machines.ssh(r.host, r.vmid); } } }
+    }
+}
+
+component AppearancePage inherits Page {
+    in-out property <int> theme-index;
+    in-out property <bool> match-icon;
+    in-out property <int> scheme-index;
+    in property <[string]> scheme-names;
+    in property <[IconTile]> icons;
+    in property <int> icon-index;
+    in property <image> tray-preview;
+    callback save-appearance();
+    callback pick-icon(int);
+    title: "Appearance";
+    SettingCard {
+        icon: "\u{E793}";
+        title: "Theme";
+        description: root.theme-index == 0 ? "Light or dark, as set in Windows" : "For all windows of Crawlspace";
+        control-width: 200px; fill: true;
+        ComboBox { model: ["Follow Windows", "Light", "Dark"]; current-index <=> root.theme-index; selected => { root.save-appearance(); } }
+    }
+    SettingCard {
+        icon: "\u{E790}";
+        title: "Match Color Scheme to Icon";
+        description: "Picking an icon picks its colors too";
+        control-width: 120px;
+        Switch { checked <=> root.match-icon; toggled => { root.save-appearance(); } }
+    }
+    if !root.match-icon: SettingCard {
+        icon: "\u{E771}";
+        title: "Color Scheme";
+        description: root.scheme-index == 0 ? "Neutral greys with your Windows accent color" : "The colors of the " + root.scheme-names[root.scheme-index] + " icon";
+        control-width: 200px; fill: true;
+        ComboBox { model: root.scheme-names; current-index <=> root.scheme-index; selected => { root.save-appearance(); } }
+    }
+    Rectangle { height: 10px; }
+    SectionTitle { text: "Icon"; }
+    Hint { text: "Used in the notification area, on Crawlspace’s windows and shortcuts, and on the taskbar."; }
+    Card {
+        // preview: large, and at notification area size on a light and a dark taskbar
+        min-height: 92px;
+        HorizontalLayout {
+            padding: 18px;
+            spacing: 18px;
+            VerticalLayout { alignment: center; Image { source: Look.app-icon; width: 56px; height: 56px; } }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 2px;
+                Text { text: root.icons[root.icon-index].name; color: Look.text; font-size: 16px; font-weight: 600; }
+                Text { text: "Dot: green when connected, orange while busy, red for a problem, grey before setup"; wrap: word-wrap; color: Look.text-dim; font-size: 12px; }
+            }
+            for bar in [#eef1f5, #1c1f24]: VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 96px;
+                    height: 40px;
+                    border-radius: 5px;
+                    background: bar;
+                    border-width: 1px;
+                    border-color: Look.line;
+                    Image { source: root.tray-preview; width: 16px; height: 16px; }
+                }
+            }
+        }
+    }
+    icon-grid := Card {
+        property <length> cell: (self.width - 24px) / 5;
+        height: 3 * 104px + 24px;
+        for ic[i] in root.icons: Rectangle {
+            x: 12px + mod(i, 5) * icon-grid.cell;
+            y: 12px + floor(i / 5) * 104px;
+            width: icon-grid.cell;
+            height: 104px;
+            accessible-role: radio-button;
+            accessible-label: ic.name;
+            accessible-checkable: true;
+            accessible-checked: i == root.icon-index;
+            accessible-action-default => { root.pick-icon(i); }
+            ita := TouchArea { mouse-cursor: pointer; clicked => { root.pick-icon(i); } }
+            Rectangle {
+                x: 4px; y: 4px;
+                width: parent.width - 8px;
+                height: parent.height - 8px;
+                border-radius: 6px;
+                background: i == root.icon-index || ita.has-hover ? Look.nav-hover : transparent;
+                border-width: i == root.icon-index ? 2px : 0px;
+                border-color: Look.accent;
+                Image { y: 12px; source: ic.image; width: 48px; height: 48px; }
+                Text { y: 68px; width: parent.width; horizontal-alignment: center; text: ic.name; color: Look.text; font-size: 12px; font-weight: i == root.icon-index ? 600 : 400; }
+            }
+        }
+    }
+}
+
+component AboutPage inherits Page {
+    in property <string> version;
+    callback open-link(string);
+    callback open-logs();
+    title: "About";
+    Card {
+        HorizontalLayout {
+            padding: 18px;
+            spacing: 16px;
+            Mid { Image { source: Look.app-icon; width: 48px; height: 48px; } }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 2px;
+                Text { text: "Crawlspace " + root.version; color: Look.text; font-size: 16px; font-weight: 600; }
+                Text { text: "Looks after your Proxmox machines and Ubuntu servers. Talks only to your own servers. No cloud, no telemetry."; wrap: word-wrap; color: Look.text-dim; font-size: 12px; }
+                Text { text: "Copyright © 2026 Zehner Software and contributors"; wrap: word-wrap; color: Look.text-dim; font-size: 12px; }
+            }
+            Mid { Button { text: "Source Code"; clicked => { root.open-link("https://github.com/bakedleo/Crawlspace"); } } }
+        }
+    }
+    SettingCard { icon: "\u{ED15}"; title: "Report a Problem"; description: "Opens Crawlspace’s issues page on GitHub. Everyone can read it, so take addresses and device names out of logs you post."; control-width: 120px; Button { text: "Report"; clicked => { root.open-link("https://github.com/bakedleo/Crawlspace/issues"); } } }
+    SettingCard { icon: "\u{E9F9}"; title: "Logs"; description: "Useful when something doesn’t work. They never contain tokens, keys or passwords."; control-width: 120px; Button { text: "Open Folder"; clicked => { root.open-logs(); } } }
+    SettingCard { icon: "\u{E8A5}"; title: "Licenses"; description: "Crawlspace’s own license"; control-width: 120px; Button { text: "Open"; clicked => { root.open-link("https://github.com/bakedleo/Crawlspace/blob/main/LICENSE"); } } }
+    Gap { }
+    SectionTitle { text: "Credits"; }
+    CreditCard { slint-logo: true; title: "Slint"; description: "By its developers. Draws the windows of this app"; link: "https://slint.dev"; open(to) => { root.open-link(to); } }
+    Rectangle { height: 2px; }
+    Hint { text: "Crawlspace is not made or endorsed by Proxmox Server Solutions or Canonical. Proxmox and Ubuntu are their trademarks."; }
+}
+
+export component MainWindow inherits Window {
+    changed width => { Look.window-width = self.width; }
+    init => { Look.window-width = self.width; }
+    title: "Crawlspace";
+    preferred-width: 1040px;
+    preferred-height: 760px;
+    min-width: 780px;
+    min-height: 480px;
+    background: Look.page;
+    // 0 machines, 1 SSH keys, 2 connections, 3 general, 4 appearance, 5 about
+    in-out property <int> page;
+    in property <bool> demo;
+    // the machine that is open on the first page
+    in-out property <string> opened;
+    in-out property <int> ask;
+    public function set-scheme(dark: bool) { Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
+
+    in property <[ConnectionRow]> connections;
+    in property <string> editing;
+    in-out property <string> c-name;
+    in-out property <string> c-address;
+    in-out property <string> c-token;
+    in property <string> c-message;
+    in property <bool> c-copied;
+    callback edit-connection(string);
+    callback remove-connection(string);
+    callback trust-certificate(string);
+    callback copy-command();
+    callback save-connection();
+
+    in property <bool> has-key;
+    in property <string> key-details;
+    in property <bool> key-copied;
+    in-out property <string> ssh-user;
+    in property <bool> ssh-user-bad;
+    in property <[SshRow]> ssh-rows;
+    in property <string> ssh-message;
+    callback make-key();
+    callback copy-key();
+    callback ssh-user-edited();
+    callback put-key(string, int);
+    callback check-keys();
+    callback page-shown(int);
+    changed page => { root.page-shown(root.page); }
+
+    in-out property <bool> autostart;
+    callback set-autostart(bool);
+
+    in-out property <int> theme-index;
+    in-out property <bool> match-icon;
+    in-out property <int> scheme-index;
+    in property <[string]> scheme-names;
+    in property <[IconTile]> icons;
+    in property <int> icon-index;
+    in property <image> tray-preview;
+    callback save-appearance();
+    callback pick-icon(int);
+
+    in property <string> version;
+    callback open-link(string);
+    callback open-logs();
+
+    HorizontalLayout {
+        Rectangle {
+            width: Look.window-width < 900px ? 210px : 250px;
+            VerticalLayout {
+                padding: 12px;
+                padding-top: 20px;
+                spacing: 3px;
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-bottom: 14px;
+                    spacing: 12px;
+                    Image { source: Look.app-icon; width: 36px; height: 36px; }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        Text { text: "Crawlspace"; font-size: 15px; font-weight: 600; color: Look.text; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Mid { StatusDot { state: Machines.state; width: 8px; height: 8px; border-radius: 4px; } }
+                            Text { text: Machines.state-text; font-size: 12px; color: Look.text-dim; overflow: elide; horizontal-stretch: 1; }
+                        }
+                    }
+                }
+                NavItem { icon: Ic.desktop; text: "Virtual Machines"; selected: root.page == 0; clicked => { root.page = 0; } }
+                NavItem { icon: Ic.key; text: "SSH Keys"; selected: root.page == 1; clicked => { root.page = 1; } }
+                NavItem { icon: Ic.plug; text: "Connections"; selected: root.page == 2; clicked => { root.page = 2; } }
+                NavItem { icon: Ic.gear; text: "General"; selected: root.page == 3; clicked => { root.page = 3; } }
+                NavItem { icon: Ic.color; text: "Appearance"; selected: root.page == 4; clicked => { root.page = 4; } }
+                NavItem { icon: Ic.info; text: "About"; selected: root.page == 5; clicked => { root.page = 5; } }
+                Rectangle { vertical-stretch: 1; }
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    Hint { text: root.demo ? "Demo with made-up servers. Nothing is saved." : root.page == 2 ? "A connection changes when you press Save and Connect." : "Changes are saved as you make them."; color: Look.text-faint; }
+                }
+            }
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+            clip: true;
+            if root.page == 0: MachinesPage { opened <=> root.opened; ask <=> root.ask; connections => { root.page = 2; } }
+            if root.page == 1: KeysPage {
+                has-key: root.has-key;
+                key-details: root.key-details;
+                copied: root.key-copied;
+                user <=> root.ssh-user;
+                user-bad: root.ssh-user-bad;
+                rows: root.ssh-rows;
+                message: root.ssh-message;
+                make-key => { root.make-key(); }
+                copy-key => { root.copy-key(); }
+                user-edited => { root.ssh-user-edited(); }
+                put(h, m) => { root.put-key(h, m); }
+                check => { root.check-keys(); }
+            }
+            if root.page == 2: ConnectionsPage {
+                rows: root.connections;
+                editing: root.editing;
+                name <=> root.c-name;
+                address <=> root.c-address;
+                token <=> root.c-token;
+                message: root.c-message;
+                copied: root.c-copied;
+                edit(id) => { root.edit-connection(id); }
+                remove(id) => { root.remove-connection(id); }
+                trust(id) => { root.trust-certificate(id); }
+                copy-command => { root.copy-command(); }
+                save => { root.save-connection(); }
+            }
+            if root.page == 3: Page {
+                title: "General";
+                SettingCard { icon: Ic.power; title: "Start with Windows"; description: "Crawlspace waits in the notification area"; control-width: 120px; Switch { accessible-label: "Start with Windows"; checked <=> root.autostart; toggled => { root.set-autostart(root.autostart); } } }
+            }
+            if root.page == 4: AppearancePage {
+                theme-index <=> root.theme-index;
+                match-icon <=> root.match-icon;
+                scheme-index <=> root.scheme-index;
+                scheme-names: root.scheme-names;
+                icons: root.icons;
+                icon-index: root.icon-index;
+                tray-preview: root.tray-preview;
+                save-appearance => { root.save-appearance(); }
+                pick-icon(i) => { root.pick-icon(i); }
+            }
+            if root.page == 5: AboutPage { version: root.version; open-link(to) => { root.open-link(to); } open-logs => { root.open-logs(); } }
+        }
+    }
+}

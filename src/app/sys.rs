@@ -1,0 +1,325 @@
+//! Small Windows services: folders, the log, encryption, the registry, the clipboard, programs.
+
+use anyhow::{anyhow, Result};
+use base64::Engine;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Mutex;
+use windows::core::{HSTRING, PCWSTR};
+use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL, POINT, RECT};
+use windows::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPT_INTEGER_BLOB};
+use windows::Win32::System::Registry::*;
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+/// %AppData%\Crawlspace (settings); CRAWLSPACE_HOME overrides it for tests.
+pub fn config_dir() -> PathBuf {
+    if let Some(h) = std::env::var_os("CRAWLSPACE_HOME") {
+        let d = PathBuf::from(h).join("config");
+        let _ = std::fs::create_dir_all(&d);
+        return d;
+    }
+    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    let d = base.join("Crawlspace");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+/// %LocalAppData%\Crawlspace (the log).
+pub fn data_dir() -> PathBuf {
+    if let Some(h) = std::env::var_os("CRAWLSPACE_HOME") {
+        let d = PathBuf::from(h).join("data");
+        let _ = std::fs::create_dir_all(&d);
+        return d;
+    }
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    let d = base.join("Crawlspace");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+// ---------------------------------------------------------------- logging
+
+struct FileLog {
+    file: Mutex<Option<std::fs::File>>,
+}
+
+impl log::Log for FileLog {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= log::Level::Info || m.target().starts_with("crawlspace")
+    }
+    fn log(&self, r: &log::Record) {
+        if !self.enabled(r.metadata()) {
+            return;
+        }
+        let line = format!("{} {:5} {}: {}\n", chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"), r.level(), r.target(), r.args());
+        if let Ok(mut g) = self.file.lock() {
+            if let Some(f) = g.as_mut() {
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
+        if cfg!(debug_assertions) {
+            eprint!("{line}");
+        }
+    }
+    fn flush(&self) {}
+}
+
+pub fn init_logging() {
+    let path = data_dir().join("crawlspace.log");
+    // keep the log small: start over above 2 MB, keeping one old copy
+    if std::fs::metadata(&path).map(|m| m.len() > 2_000_000).unwrap_or(false) {
+        let _ = std::fs::rename(&path, data_dir().join("crawlspace.old.log"));
+    }
+    let file = OpenOptions::new().create(true).append(true).open(&path).ok();
+    let logger = Box::leak(Box::new(FileLog { file: Mutex::new(file) }));
+    let _ = log::set_logger(logger);
+    log::set_max_level(log::LevelFilter::Debug);
+}
+
+// ---------------------------------------------------------------- DPAPI
+
+pub fn protect(plain: &str) -> Result<String> {
+    if plain.is_empty() {
+        return Ok(String::new());
+    }
+    unsafe {
+        let bytes = plain.as_bytes();
+        let input = CRYPT_INTEGER_BLOB { cbData: bytes.len() as u32, pbData: bytes.as_ptr() as *mut u8 };
+        let mut out = CRYPT_INTEGER_BLOB::default();
+        CryptProtectData(&input, &HSTRING::from("Crawlspace"), None, None, None, 0, &mut out)?;
+        let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        let _ = LocalFree(HLOCAL(out.pbData as _));
+        Ok(base64::engine::general_purpose::STANDARD.encode(v))
+    }
+}
+
+pub fn unprotect(enc: &str) -> Result<String> {
+    if enc.is_empty() {
+        return Ok(String::new());
+    }
+    let data = base64::engine::general_purpose::STANDARD.decode(enc)?;
+    unsafe {
+        let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
+        let mut out = CRYPT_INTEGER_BLOB::default();
+        CryptUnprotectData(&input, None, None, None, None, 0, &mut out).map_err(|e| anyhow!("cannot decrypt (made on another PC or user?): {e}"))?;
+        let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        let _ = LocalFree(HLOCAL(out.pbData as _));
+        Ok(String::from_utf8(v)?)
+    }
+}
+
+// ---------------------------------------------------------------- autostart
+
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+pub fn autostart_enabled() -> bool {
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(RUN_KEY), 0, KEY_READ, &mut key).is_err() {
+            return false;
+        }
+        let ok = RegQueryValueExW(key, &HSTRING::from("Crawlspace"), None, None, None, None).is_ok();
+        let _ = RegCloseKey(key);
+        ok
+    }
+}
+
+pub fn set_autostart(on: bool) -> Result<()> {
+    unsafe {
+        let mut key = HKEY::default();
+        RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(RUN_KEY), 0, KEY_SET_VALUE, &mut key).ok()?;
+        let r = if on {
+            let exe = std::env::current_exe()?;
+            let v = wide(&format!("\"{}\" --autostart", exe.display()));
+            let bytes = std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2);
+            RegSetValueExW(key, &HSTRING::from("Crawlspace"), 0, REG_SZ, Some(bytes))
+        } else {
+            RegDeleteValueW(key, &HSTRING::from("Crawlspace"))
+        };
+        let _ = RegCloseKey(key);
+        r.ok()?;
+        Ok(())
+    }
+}
+
+pub fn open_url(url: &str) {
+    let u = wide(url);
+    let verb = wide("open");
+    unsafe {
+        ShellExecuteW(None, PCWSTR(verb.as_ptr()), PCWSTR(u.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+    }
+}
+
+fn reg_read_string(key: HKEY, name: &str) -> Option<String> {
+    unsafe {
+        let mut len = 0u32;
+        RegQueryValueExW(key, &HSTRING::from(name), None, None, None, Some(&mut len)).ok().ok()?;
+        let mut buf = vec![0u16; (len as usize / 2) + 1];
+        let mut len2 = (buf.len() * 2) as u32;
+        RegQueryValueExW(key, &HSTRING::from(name), None, None, Some(buf.as_mut_ptr() as *mut u8), Some(&mut len2)).ok().ok()?;
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..n]))
+    }
+}
+
+/// Reads a string value under `root\path` (None if missing).
+pub fn reg_string(root: HKEY, path: &str, name: &str) -> Option<String> {
+    unsafe {
+        let mut key = HKEY::default();
+        RegOpenKeyExW(root, &HSTRING::from(path), 0, KEY_READ, &mut key).ok().ok()?;
+        let v = reg_read_string(key, name);
+        let _ = RegCloseKey(key);
+        v
+    }
+}
+
+/// Reads a DWORD value under `root\path` (None if missing).
+pub fn reg_dword(root: HKEY, path: &str, name: &str) -> Option<u32> {
+    unsafe {
+        let mut key = HKEY::default();
+        RegOpenKeyExW(root, &HSTRING::from(path), 0, KEY_READ, &mut key).ok().ok()?;
+        let mut v = 0u32;
+        let mut len = 4u32;
+        let r = RegQueryValueExW(key, &HSTRING::from(name), None, None, Some(&mut v as *mut u32 as *mut u8), Some(&mut len));
+        let _ = RegCloseKey(key);
+        r.ok().ok().map(|_| v)
+    }
+}
+
+/// Title bar in the theme's colors (Windows 11; Windows 10 only takes light or dark).
+pub fn set_title_bar(hwnd: windows::Win32::Foundation::HWND, dark: bool, bg: u32, text: u32) {
+    use windows::Win32::Graphics::Dwm::*;
+    let set = |attr, v: u32| unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, attr, &v as *const u32 as *const _, 4);
+    };
+    set(DWMWA_USE_IMMERSIVE_DARK_MODE, dark as u32);
+    set(DWMWA_CAPTION_COLOR, colorref(bg));
+    set(DWMWA_TEXT_COLOR, colorref(text));
+}
+
+/// Ends the process once everything is saved and closed. A normal exit runs the unload code of
+/// every DLL, and one of them can block there for good: the process stays and keeps the exe locked.
+pub fn end_process() -> ! {
+    use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    log::logger().flush();
+    unsafe {
+        let _ = TerminateProcess(GetCurrentProcess(), 0);
+    }
+    std::process::exit(0)
+}
+
+fn colorref(rgb: u32) -> u32 {
+    (rgb & 0xff) << 16 | (rgb & 0xff00) | rgb >> 16
+}
+
+/// The symbol font of this Windows. Both have the same codes.
+pub fn icon_face() -> &'static str {
+    let fluent = reg_string(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts", "Segoe Fluent Icons (TrueType)").is_some();
+    if fluent {
+        "Segoe Fluent Icons"
+    } else {
+        "Segoe MDL2 Assets"
+    }
+}
+
+/// The free part of the screen that holds `at` (or of the main one), and its scale.
+pub fn work_area(at: Option<POINT>) -> (RECT, f32) {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    unsafe {
+        let m = match at {
+            Some(p) => MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST),
+            None => MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY),
+        };
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(m, &mut mi);
+        let (mut x, mut y) = (96u32, 96u32);
+        let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut x, &mut y);
+        (mi.rcWork, x as f32 / 96.0)
+    }
+}
+
+pub fn copy_text(text: &str) -> Result<()> {
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows::Win32::System::Ole::CF_UNICODETEXT;
+    let w = wide(text);
+    unsafe {
+        OpenClipboard(None)?;
+        let r = (|| -> Result<()> {
+            EmptyClipboard()?;
+            let mem = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2)?;
+            let p = GlobalLock(mem) as *mut u16;
+            if p.is_null() {
+                return Err(anyhow!("no memory"));
+            }
+            std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
+            let _ = GlobalUnlock(mem);
+            SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(mem.0))?;
+            Ok(())
+        })();
+        let _ = CloseClipboard();
+        r
+    }
+}
+
+const CREATE_NEW_CONSOLE: u32 = 0x10;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn system32() -> PathBuf {
+    std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows")).join("System32")
+}
+
+/// Windows' own OpenSSH, or whatever is on the path.
+fn openssh(exe: &str) -> PathBuf {
+    let p = system32().join("OpenSSH").join(exe);
+    if p.exists() {
+        p
+    } else {
+        PathBuf::from(exe)
+    }
+}
+
+/// Opens a PowerShell window (in Windows Terminal, where that is the default) that runs `script`.
+pub fn powershell(script: &str) -> Result<()> {
+    let exe = system32().join(r"WindowsPowerShell\v1.0\powershell.exe");
+    let home = std::env::var_os("USERPROFILE").unwrap_or_default();
+    Command::new(exe).args(crawlspace::core::ssh::powershell_args(script)).current_dir(home).creation_flags(CREATE_NEW_CONSOLE).spawn()?;
+    Ok(())
+}
+
+/// Runs ssh without a window; whether it went well, and its messages.
+pub fn ssh_quiet(args: &[String]) -> Result<(bool, String)> {
+    let out = Command::new(openssh("ssh.exe")).args(args).stdin(std::process::Stdio::null()).creation_flags(CREATE_NO_WINDOW).output()?;
+    Ok((out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned()))
+}
+
+/// The public key of this PC that ssh uses by itself, if there is one.
+pub fn public_key() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("USERPROFILE")?).join(".ssh");
+    // (the order in which ssh tries them)
+    ["id_rsa", "id_ecdsa", "id_ed25519"].iter().rev().filter(|n| dir.join(n).exists()).map(|n| dir.join(format!("{n}.pub"))).find(|p| p.exists())
+}
+
+pub fn make_key() -> Result<()> {
+    let dir = PathBuf::from(std::env::var_os("USERPROFILE").ok_or_else(|| anyhow!("no user folder"))?).join(".ssh");
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join("id_ed25519");
+    if file.exists() {
+        // never over a key that is there
+        return Err(anyhow!("{} exists, but its .pub file does not", file.display()));
+    }
+    let out = Command::new(openssh("ssh-keygen.exe")).args(["-q", "-t", "ed25519", "-N", "", "-C", "crawlspace", "-f"]).arg(&file).stdin(std::process::Stdio::null()).creation_flags(CREATE_NO_WINDOW).output()?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(anyhow!("ssh-keygen: {}", String::from_utf8_lossy(&out.stderr)))
+    }
+}

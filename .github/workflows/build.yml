@@ -1,0 +1,40 @@
+name: Build
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --locked --lib
+      - name: Build
+        run: cargo build --locked --release --bin crawlspace --example pictures
+      - name: Draw the windows
+        run: ./target/release/examples/pictures.exe pictures
+      - name: Try the demo
+        run: ./tools/try-demo.ps1 -Exe target/release/crawlspace.exe -Out pictures/real
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pictures
+          path: pictures
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Crawlspace
+          path: |
+            target/release/crawlspace.exe
+            LICENSE
