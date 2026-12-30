@@ -146,6 +146,17 @@ try {
   Press "Close"
   [void](Find "vm-photos-1")   # in the list
   Shot "9-list"
+  Press "Clean Up test-old"
+  Press "Delete"
+  [void](Find "test-old and its disks are deleted.")
+  Press "OK"
+  Press "More options for test-bench"
+  Press "Remove test-bench"
+  Fill "Name to Confirm" "test-bench"
+  Shot "9-remove"
+  Press "Delete for Good"
+  [void](Find "test-bench and its disks are deleted.")
+  Shot "9-removed"
   # a click on the tray icon, as Windows reports it
   $tray = [W]::FindWindowW("CrawlspaceTray", "CrawlspaceTray")
   if ($tray -eq [IntPtr]::Zero) { throw "no tray window" }

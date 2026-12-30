@@ -345,6 +345,17 @@ impl Unifi {
         Err(Fault::Away(format!("UniFi made an entry for {}, but {}.", new.mac, wrong.join(" and "))))
     }
 
+    /// The addresses that devices with these MAC addresses have now, or else have reserved.
+    pub async fn addresses(&self, macs: &[String]) -> Result<Vec<(String, Ipv4Addr)>, Fault> {
+        let all = self.read_all().await?;
+        let of = |mac: &String| {
+            let here = |e: &&Entry| e.mac.eq_ignore_ascii_case(mac);
+            let now = all.iter().flat_map(|a| &a.connected).find(here).and_then(|c| c.ip.as_ref()?.parse().ok());
+            now.or(all.iter().flat_map(|a| &a.entries).find(here).and_then(Entry::fixed)).map(|ip| (mac.clone(), ip))
+        };
+        Ok(macs.iter().filter_map(of).collect())
+    }
+
     /// The entries for these MAC addresses.
     pub async fn entries(&self, macs: &[String]) -> Result<Vec<Found>, Fault> {
         let all = self.read_all().await?;

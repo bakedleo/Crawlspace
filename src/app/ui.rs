@@ -11,7 +11,7 @@ use crawlspace::core::pattern::Pattern;
 use crawlspace::core::settings::{clean_address, proxmox_command, split_token, Connection, Settings};
 use crawlspace::core::ssh::{self, KeyState};
 use crawlspace::net::create::{make, set_affinity, Making, Ssh};
-use crawlspace::net::names::{self, Dns, Names};
+use crawlspace::net::names::{self, Dns, Located, Names};
 use crawlspace::net::unifi::{Reservation, Unifi};
 use crawlspace::net::proxmox::{Client, Error};
 use crawlspace::net::tls::PinState;
@@ -193,6 +193,8 @@ struct App {
     checking: Vec<String>,
     unifi: Option<(Arc<Mutex<PinState>>, Arc<Unifi>)>,
     unifi_state: Option<Result<(), String>>,
+    /// The same connection, for the tasks that read the servers.
+    unifi_now: Arc<Mutex<Option<Arc<Unifi>>>>,
     /// How machines are named, for the readers of the Proxmox servers.
     pattern: Arc<Mutex<Pattern>>,
     /// The addresses of the hosts, by Place::key, and the hosts that were on when they were read.
@@ -256,6 +258,7 @@ impl App {
             checking: vec![],
             unifi: None,
             unifi_state: None,
+            unifi_now: Arc::default(),
             pattern,
             own: if demo { [("attic/pve".into(), [192, 168, 1, 10].into()), ("basement/pve".into(), [192, 168, 1, 99].into())].into() } else { HashMap::new() },
             own_asked: HashMap::new(),
@@ -333,12 +336,19 @@ impl App {
         let number = self.next_run;
         let task = self.rt.spawn({
             let (id, client, wake, pattern) = (c.id.clone(), client.clone(), wake.clone(), self.pattern.clone());
+            let unifi = self.unifi_now.clone();
             async move {
                 let mut failures = 0;
                 let names = Arc::new(Names::default());
+                let mut located = Located::default();
                 loop {
                     let mut r = client.read().await;
                     if let Ok(reading) = &mut r {
+                        let unifi = unifi.lock().unwrap().clone();
+                        if let Some(u) = unifi {
+                            located.ask(reading, &client, &u).await;
+                        }
+                        located.put(reading);
                         let (names, mut with, pattern) = (names.clone(), std::mem::take(reading), pattern.lock().unwrap().clone());
                         let with = tokio::task::spawn_blocking(move || {
                             names.fill(&sys::WindowsDns, &pattern, &mut with);
@@ -1061,6 +1071,7 @@ impl App {
     fn connect_unifi(&mut self) {
         self.unifi = None;
         self.unifi_state = None;
+        *self.unifi_now.lock().unwrap() = None;
         let Some(u) = self.settings.unifi.clone().filter(|_| !self.demo) else { return };
         let password = match sys::unprotect(&u.password_enc) {
             Ok(p) => p,
@@ -1370,6 +1381,8 @@ impl App {
                 if let Err(e) = &r {
                     log::warn!("UniFi: {e}");
                 }
+                // (not with a wrong password again and again: UniFi would lock the user out)
+                *self.unifi_now.lock().unwrap() = self.unifi.as_ref().filter(|_| r.is_ok()).map(|(_, u)| u.clone());
                 self.unifi_state = Some(r);
                 self.show_state();
             }

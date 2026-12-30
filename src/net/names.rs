@@ -4,6 +4,8 @@
 use crate::core::machines::{Reading, Unnamed};
 use crate::core::pattern::Pattern;
 use crate::core::ssh::valid_host;
+use crate::net::proxmox::Client;
+use crate::net::unifi::Unifi;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::Mutex;
@@ -97,6 +99,66 @@ impl Names {
     }
 }
 
+/// The addresses of machines that have no guest agent, by their MAC addresses in UniFi. Without
+/// this only the name says where such a machine is, and it can lead to another one.
+#[derive(Default)]
+pub struct Located {
+    /// By number: the address, and whether SSH answers there.
+    known: HashMap<u32, (Ipv4Addr, bool)>,
+    /// The machines that UniFi was asked about.
+    asked: Option<(Vec<u32>, Instant)>,
+}
+
+impl Located {
+    pub fn put(&self, r: &mut Reading) {
+        for m in r.machines.iter_mut().filter(|m| m.running && m.guest.address.is_none()) {
+            if let Some((ip, ssh)) = self.known.get(&m.vmid) {
+                m.guest.address = Some(ip.to_string());
+                m.guest.linux |= ssh;
+            }
+        }
+    }
+
+    /// Asks when there is a new one, and again now and then. `r` is as Proxmox gave it. True when
+    /// it learned something.
+    pub async fn ask(&mut self, r: &Reading, client: &Client, unifi: &Unifi) -> bool {
+        let silent: Vec<_> = r.machines.iter().filter(|m| m.running && m.guest.address.is_none()).collect();
+        let ids: Vec<u32> = silent.iter().map(|m| m.vmid).collect();
+        self.known.retain(|k, _| ids.contains(k));
+        let again = match &self.asked {
+            None => true,
+            Some((old, at)) => at.elapsed() > Duration::from_secs(if ids.iter().all(|i| old.contains(i)) { 300 } else { 30 }),
+        };
+        if ids.is_empty() || !again {
+            return false;
+        }
+        self.asked = Some((ids, Instant::now()));
+        let mut macs = vec![];
+        for m in silent {
+            if let Ok(mac) = client.mac(&m.node, m.vmid).await {
+                macs.push((m.vmid, mac));
+            }
+        }
+        let all = match unifi.addresses(&macs.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>()).await {
+            Ok(all) => all,
+            Err(e) => {
+                log::info!("addresses of machines without a guest agent: {}", e.text());
+                return false;
+            }
+        };
+        let mut new = HashMap::new();
+        for (vmid, mac) in macs {
+            if let Some((_, ip)) = all.iter().find(|(m, _)| *m == mac) {
+                let ssh = tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect((*ip, 22))).await.is_ok_and(|c| c.is_ok());
+                new.insert(vmid, (*ip, ssh));
+            }
+        }
+        let changed = new != self.known;
+        self.known = new;
+        changed
+    }
+}
+
 /// Two machines with the same name in Proxmox should have the same one in DNS, which can only
 /// lead to one of them: the one that has its address, as its guest agent says.
 fn one_name_each(r: &mut Reading) {
@@ -184,6 +246,7 @@ mod tests {
                 "old.home.arpa" => "10.0.0.99",
                 "files.lan" => "10.0.0.5",
                 "printer.lan" => "10.0.0.6",
+                "twin.lan" => "10.0.0.20",
                 "example.lan" => "93.184.216.34",
                 _ => return vec![],
             };
@@ -229,6 +292,25 @@ mod tests {
         names.fill(&dns, &Pattern::same(), &mut r);
         assert_eq!((r.machines[0].dns.as_deref(), &r.machines[1].dns), (Some("web.home.arpa"), &None));
         assert_eq!(dns.asked.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn unifi_says_which_machine_has_the_name() {
+        let client = crate::net::proxmox::tests::server(|line, _| {
+            let mac = if line.contains("/1/") { "BC:24:11:00:00:01" } else { "BC:24:11:00:00:99" };
+            (200, format!(r#"{{"data":{{"net0":"virtio={mac},bridge=vmbr0"}}}}"#))
+        })
+        .await;
+        let (unifi, _) = crate::net::unifi::tests::gateway(99, true).await;
+        let m = |vmid| Machine { vmid, node: "a".into(), name: "twin.lan".into(), running: true, ..Default::default() };
+        let mut r = Reading { machines: vec![m(1), m(2)], ..Default::default() };
+        let mut located = Located::default();
+        assert!(located.ask(&r, &client, &unifi).await);
+        assert!(!located.ask(&r, &client, &unifi).await);
+        located.put(&mut r);
+        assert_eq!((r.machines[0].guest.address.as_deref(), &r.machines[1].guest.address), (Some("10.0.0.20"), &None));
+        Names::default().fill(&Made::default(), &Pattern::same(), &mut r);
+        assert_eq!((r.machines[0].dns.as_deref(), r.machines[1].unnamed.as_ref().map(|u| u.1)), (Some("twin.lan"), Some(Unnamed::Elsewhere)));
     }
 
     #[test]

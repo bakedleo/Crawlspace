@@ -120,6 +120,7 @@ fn main() {
             ("virtual-machines", 0, &hosts, "attic/101", 0, 1040, 760),
             ("reserve-in-unifi", 0, &nameless, "attic/101", 0, 780, 480),
             ("reserve-in-unifi-question", 0, &nameless, "attic/101", 4, 780, 480),
+            ("remove", 0, &hosts, "attic/103", 5, 1040, 900),
             ("shut-down", 0, &broken, "attic/101", 1, 1040, 760),
             ("ssh-keys", 1, &hosts, "", 0, 1040, 760),
             ("connections", 2, &broken, "", 0, 1040, 1000),
@@ -178,6 +179,18 @@ fn main() {
             w.global::<Machines>().set_fix_ready(true);
             w.global::<Machines>().set_fix_text("Reserve 192.168.1.23 for media-server in UniFi and give it the DNS name media-1.home.arpa? It restarts to take the address.".into());
             w.set_ask(ask);
+            if name == "remove" {
+                let g = w.global::<Machines>();
+                g.set_remove_name("test-bench".into());
+                g.set_remove_text("This deletes test-bench, VM 103 and its disk (scsi0 on local-lvm), for good. Its entry in UniFi goes too: 192.168.1.23, test-bench.home.arpa. Its backups stay. Type test-bench to confirm.".into());
+                g.set_notice("web, its disks and its entry in UniFi are deleted. Its IP address and DNS name are free again.".into());
+                g.set_unfinished(ModelRc::new(VecModel::from(vec![UnfinishedRow { mac: "BC:24:11:00:00:09".into(), name: "vm-photos-1".into(), details: "BC:24:11:00:00:09, 192.168.1.29, photos-1.home.arpa".into(), busy: false }])));
+            }
+            if name == "connections" {
+                w.set_left_text("UniFi keeps these for machines that none of your Proxmox servers has. If you have a Proxmox server that is not on this page, its machines can be among them.".into());
+                w.set_leftovers(ModelRc::new(VecModel::from(vec![LeftoverRow { mac: "bc:24:11:00:00:08".into(), name: "vm-wiki-1".into(), details: "192.168.1.28, wiki-1.home.arpa".into() }])));
+            }
+            w.set_left_out("truenas (VM 104 on pve): A TrueNAS, which gets no key and no setup from here.\nold-box (VM 105 on pve): old-box.home.arpa does not answer SSH, and Proxmox does not know its system.".into());
             w.show().unwrap();
             w.global::<Look>().set_window_width(width as f32);
             shot.take(w.window(), width, height, dark, name);
@@ -192,7 +205,7 @@ fn main() {
             w.show().unwrap();
             shot.take(w.window(), 384, 560, dark, name);
         }
-        for (name, width, height) in [("new-machine", 700, 1100), ("new-machine-small", 560, 600), ("new-machine-no-affinity", 700, 1100), ("making", 700, 1010), ("making-failed", 700, 880), ("making-done", 700, 880), ("making-done-no-affinity", 700, 960)] {
+        for (name, width, height) in [("new-machine", 700, 1100), ("new-machine-small", 560, 600), ("new-machine-no-affinity", 700, 1100), ("making", 700, 1010), ("making-failed", 700, 880), ("making-clean-up", 700, 700), ("making-done", 700, 880), ("making-done-no-affinity", 700, 960)] {
             let w = NewWindow::new().unwrap();
             w.global::<Look>().set_icon_font(icon_font.as_str().into());
             view::look(&w.global::<Look>(), &shot.palette(dark), &ICONS[0]);
@@ -228,7 +241,8 @@ fn main() {
                 }
                 if name == "making" {
                     m.done = 5;
-                } else if name == "making-failed" {
+                } else if name == "making-failed" || name == "making-clean-up" {
+                    w.set_cleaning((name == "making-clean-up") as i32);
                     m.done = 7;
                     m.by_hand = Some("UniFi does not answer.".into());
                     m.failed = Some("Nothing answers at photos-1.home.arpa. Check in your router that the name and its address belong to BC:24:11:5E:0A:73, restart the machine, and try again.".into());
