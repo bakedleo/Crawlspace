@@ -65,7 +65,9 @@ thread_local! {
 
 /// Hands something over to the app; from any thread.
 pub fn push(c: Cmd) {
-    let _ = slint::invoke_from_event_loop(move || handle(c));
+    if let Err(e) = slint::invoke_from_event_loop(move || handle(c)) {
+        log::error!("event loop: {e}");
+    }
 }
 
 fn handle(c: Cmd) {

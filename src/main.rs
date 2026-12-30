@@ -57,6 +57,10 @@ fn main() {
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio runtime");
+    // first of all: nothing can be handed to the event loop before this
+    if let Err(e) = slint::BackendSelector::new().backend_name("winit".into()).renderer_name("software".into()).select() {
+        log::error!("window system: {e}");
+    }
     tray::create();
     ui::start(demo, !has("--autostart"), rt.handle().clone());
     if let Err(e) = slint::run_event_loop_until_quit() {

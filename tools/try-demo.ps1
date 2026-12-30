@@ -70,6 +70,11 @@ try {
   "The demo works."
 } catch {
   Shot "failed"
+  foreach ($w in $auto::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)) {
+    if ($w.Current.ProcessId -ne $p.Id) { continue }
+    "window: $($w.Current.Name)"
+    foreach ($e in $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)) { "  $($e.Current.ControlType.ProgrammaticName) $($e.Current.Name)" }
+  }
   Get-Content "$env:LOCALAPPDATA\Crawlspace\crawlspace.log" -ErrorAction SilentlyContinue
   if (-not $p.HasExited) { $p.Kill() }
   throw
