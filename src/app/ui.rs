@@ -25,6 +25,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 mod care;
+mod tidy;
 
 /// Everything that can happen.
 pub enum Cmd {
@@ -65,6 +66,7 @@ pub enum Cmd {
     Making(Box<Making>),
     /// Affinity was tried again for the machine that was made.
     AffinitySet(Result<(), String>),
+    Tidy(tidy::Done),
     Click(Click),
 }
 
@@ -73,6 +75,7 @@ pub enum Click {
     /// The question about the entry in UniFi for a machine, and the yes to it.
     Fix(String, u32),
     FixNow,
+    HostSsh(String),
     Ssh(String, u32),
     Console(String, u32),
     Address(String, u32, String),
@@ -93,6 +96,7 @@ pub enum Click {
     Trust(String),
     /// With a new token, or without.
     CopyCommand(bool),
+    Tidy(tidy::Click),
     CheckAffinity,
     SetAffinity,
     Add,
@@ -196,6 +200,7 @@ struct App {
     own_asked: HashMap<String, Vec<String>>,
     /// The machine that the user is asked about, and its entry for UniFi.
     fix: Option<(String, u32, Option<Reservation>)>,
+    tidy: tidy::Tidy,
     /// By connection: whether the server lets the app set processor affinity.
     affinity: HashMap<String, bool>,
     /// The connections whose token the server refuses.
@@ -233,6 +238,9 @@ impl App {
                 settings.connections.push(Connection { id: h.id, name: h.name, address: h.address, token_id: "crawlspace@pve!app-1a2b".into(), token_secret_enc: "made up".into(), ..Default::default() });
             }
         }
+        if demo {
+            settings.unfinished.push(crawlspace::core::settings::Unfinished { connection: "attic".into(), name: "test-old".into(), mac: "BC:24:11:00:00:09".into(), ip: "192.168.1.29".into(), dns: "test-old.home.arpa".into() });
+        }
         theme::set_appearance(&settings.appearance);
         let pattern = Arc::new(Mutex::new(settings.names.clone()));
         let mut app = App {
@@ -252,6 +260,7 @@ impl App {
             own: if demo { [("attic/pve".into(), [192, 168, 1, 10].into()), ("basement/pve".into(), [192, 168, 1, 99].into())].into() } else { HashMap::new() },
             own_asked: HashMap::new(),
             fix: None,
+            tidy: Default::default(),
             affinity: HashMap::new(),
             bad_token: vec![],
             care: HashMap::new(),
@@ -649,6 +658,7 @@ impl App {
         w.set_message(SharedString::new());
         w.set_affinity(false);
         w.set_setting_affinity(false);
+        w.set_cleaning(0);
         w.set_mac(create::mac_of(random()).into());
         w.set_waiting("Asking your servers what they offer…".into());
         if self.demo {
@@ -882,6 +892,9 @@ impl App {
     fn go_on(&mut self, mut m: Making) {
         m.failed = None;
         self.making = Some(m.clone());
+        if let Some(w) = &self.new {
+            w.set_cleaning(0);
+        }
         self.show_making();
         if self.demo {
             return demo_step(m);
@@ -912,7 +925,8 @@ impl App {
                 machines::demo_made(h, &m.plan);
             }
         }
-        self.making = Some(m);
+        self.making = Some(m.clone());
+        self.note_unfinished(&m);
         self.show_making();
         self.show_state();
     }
@@ -1175,6 +1189,16 @@ impl App {
         }
     }
 
+    /// A Proxmox host, as root. The PC's own key counts there if it was put there, else ssh asks
+    /// for the password.
+    fn open_host(&mut self, name: &str) {
+        self.hide_panel();
+        let Some(t) = ssh::target("root", name).filter(|_| !self.demo) else { return };
+        if let Err(e) = sys::powershell(&ssh::open_script(&t)) {
+            log::error!("PowerShell: {e}");
+        }
+    }
+
     fn put_key(&mut self, id: &str, vmid: u32) {
         let (Some(t), Some(key)) = (self.target(id, vmid), sys::public_key()) else { return };
         if self.demo {
@@ -1192,10 +1216,10 @@ impl App {
         }
     }
 
-    /// Where SSH can go: connection, number, name and address.
-    fn with_ssh(&self) -> Vec<(String, u32, String, String)> {
-        let machines = machines::shown(&self.hosts).flat_map(|h| h.reading.machines.iter().filter(|m| m.can_ssh()).map(|m| (h.id.clone(), m.vmid, m.name.clone(), m.address().unwrap_or_default().to_string())));
-        let own = self.settings.servers.iter().enumerate().map(|(i, s)| (care::OWN.to_string(), i as u32, s.name.clone(), s.address.clone()));
+    /// The servers for the key: connection, number, name, address and which one it is.
+    fn with_ssh(&self) -> Vec<(String, u32, String, String, String)> {
+        let machines = machines::shown(&self.hosts).flat_map(|h| h.reading.machines.iter().filter(|m| m.can_ssh() && !m.is_nas()).map(|m| (h.id.clone(), m.vmid, m.name.clone(), m.address().unwrap_or_default().to_string(), m.place())));
+        let own = self.settings.servers.iter().enumerate().map(|(i, s)| (care::OWN.to_string(), i as u32, s.name.clone(), s.address.clone(), String::new()));
         machines.chain(own).collect()
     }
 
@@ -1204,7 +1228,7 @@ impl App {
         if sys::public_key().is_none() && !self.demo {
             return self.show_keys();
         }
-        for (id, vmid, name, _) in self.with_ssh() {
+        for (id, vmid, name, ..) in self.with_ssh() {
             let Some(t) = self.target(&id, vmid) else { continue };
             if self.checking.contains(&t) {
                 continue;
@@ -1242,7 +1266,7 @@ impl App {
         w.set_ssh_message(self.key_error.as_str().into());
         w.set_ssh_user_bad(!self.settings.ssh_user.is_empty() && !ssh::valid_user(&self.settings.ssh_user));
         let mut rows = vec![];
-        for (id, vmid, name, address) in self.with_ssh() {
+        for (id, vmid, name, address, place) in self.with_ssh() {
             let t = self.target(&id, vmid);
             let state = t.as_ref().and_then(|t| self.keys.get(t));
             let checking = t.as_ref().is_some_and(|t| self.checking.contains(t));
@@ -1256,6 +1280,9 @@ impl App {
                 None => (3, "Not checked"),
             };
             let mut details = t.unwrap_or(address);
+            if !place.is_empty() {
+                details += &format!(". {place}");
+            }
             if state == Some(&KeyState::HostChanged) {
                 details += ". Another server answers here now. If you installed it again, Open SSH shows how to forget the old one";
             }
@@ -1273,6 +1300,8 @@ impl App {
                 can_free: state == Some(&KeyState::SudoAsks) && !checking,
             });
         }
+        let out: Vec<String> = machines::shown(&self.hosts).filter(|h| h.link == Link::Connected).flat_map(|h| h.reading.machines.iter().filter_map(|m| m.left_out())).collect();
+        w.set_left_out(out.join("\n").into());
         use slint::Model;
         if !w.get_ssh_rows().iter().eq(rows.iter().cloned()) {
             w.set_ssh_rows(ModelRc::new(VecModel::from(rows)));
@@ -1434,6 +1463,7 @@ impl App {
             }
             Cmd::Places(r) => self.on_places(r),
             Cmd::Making(m) => self.on_making(*m),
+            Cmd::Tidy(d) => self.on_tidy(d),
             Cmd::AffinitySet(r) => {
                 if let Some(m) = &mut self.making {
                     m.no_affinity = r.err();
@@ -1452,6 +1482,7 @@ impl App {
             Click::Act(id, vmid, a) => self.act(id, vmid, a),
             Click::Fix(id, vmid) => self.ask_fix(id, vmid),
             Click::FixNow => self.fix_now(),
+            Click::HostSsh(name) => self.open_host(&name),
             Click::Ssh(id, vmid) => self.open_ssh(&id, vmid),
             Click::Console(id, vmid) => {
                 if let Some(h) = self.hosts.iter().find(|h| h.id == id) {
@@ -1714,6 +1745,7 @@ impl App {
                 }
             }
             Click::Create => self.create(),
+            Click::Tidy(c) => self.on_tidy_click(c),
             Click::CheckAffinity => {
                 if let Some(id) = self.place().map(|(_, p)| p.host.clone()) {
                     self.check_affinity(&id);
@@ -1734,7 +1766,7 @@ impl App {
                 }
             }
             Click::Again => {
-                if let Some(m) = self.making.clone().filter(|m| m.failed.is_some()) {
+                if let Some(m) = self.making.clone().filter(|m| m.failed.is_some() && !self.is_cleaning()) {
                     self.go_on(m);
                 }
             }
@@ -1793,13 +1825,16 @@ fn wire_new(w: &NewWindow) {
     w.on_again(|| click(Click::Again));
     w.on_start_over(|| click(Click::StartOver));
     w.on_open(|| click(Click::OpenMade));
+    tidy::wire_new(w);
 }
 
 fn wire_machines(m: &Machines) {
     m.on_create(|| click(Click::NewMachine));
+    tidy::wire_machines(m);
     m.on_act(|id, vmid, a| click(Click::Act(id.into(), vmid as u32, a)));
     m.on_fix(|id, vmid| click(Click::Fix(id.into(), vmid as u32)));
     m.on_fix_now(|| click(Click::FixNow));
+    m.on_host_ssh(|name| click(Click::HostSsh(name.into())));
     m.on_ssh(|id, vmid| click(Click::Ssh(id.into(), vmid as u32)));
     m.on_address(|id, vmid, t| click(Click::Address(id.into(), vmid as u32, t.into())));
     m.on_console(|id, vmid| click(Click::Console(id.into(), vmid as u32)));
@@ -1813,6 +1848,7 @@ fn wire_main(w: &MainWindow) {
     w.on_copy_command(|token| click(Click::CopyCommand(token)));
     w.on_add_connection(|| click(Click::Add));
     care::wire(w);
+    tidy::wire_main(w);
     w.on_save_unifi(|| click(Click::SaveUnifi));
     w.on_remove_unifi(|| click(Click::RemoveUnifi));
     w.on_patterns_edited(|| click(Click::Patterns));

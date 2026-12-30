@@ -184,6 +184,10 @@ export component NewWindow inherits Window {
     in property <bool> finished;
     in property <bool> can-ssh;
     callback again();
+    // what was made is deleted: 0 no, 1 the user is asked, 2 now, 3 done, 4 it failed
+    in-out property <int> cleaning;
+    in property <string> clean-text;
+    callback clean-up();
     callback start-over();
     callback open();
 
@@ -191,7 +195,18 @@ export component NewWindow inherits Window {
         title: "New Virtual Machine";
         Hint { text: root.waiting; font-size: 14px; }
     }
-    if root.waiting == "" && root.steps.length > 0: VerticalLayout {
+    if root.waiting == "" && root.steps.length > 0 && root.cleaning == 3: VerticalLayout {
+        Page {
+            vertical-stretch: 1;
+            title: "Cleaned Up";
+            Hint { text: root.clean-text; font-size: 14px; }
+        }
+        Footer {
+            Button { text: "Close"; clicked => { root.cancel(); } }
+            Button { text: "New Virtual Machine"; primary: true; clicked => { root.start-over(); } }
+        }
+    }
+    if root.waiting == "" && root.steps.length > 0 && root.cleaning != 3: VerticalLayout {
         Page {
             vertical-stretch: 1;
             title: root.made-title;
@@ -223,10 +238,14 @@ export component NewWindow inherits Window {
             for s in root.steps: RowCard { icon: s.state == 0 ? Ic.check : ""; title: s.title; sub: s.hint; state: s.state; state-text: s.state-text; }
         }
         Footer {
-            message: root.failed;
-            if root.failed != "": Button { text: "Start Over"; clicked => { root.start-over(); } }
-            Button { text: "Close"; clicked => { root.cancel(); } }
-            if root.failed != "": Button { text: "Try Again"; primary: true; clicked => { root.again(); } }
+            message: root.cleaning == 1 ? "Delete the machine with its disks, and its entry in UniFi? This can't be undone." : root.cleaning == 4 ? root.clean-text : root.failed;
+            if root.failed != "" && (root.cleaning == 0 || root.cleaning == 4): Button { text: "Clean Up"; clicked => { root.cleaning = 1; } }
+            if root.failed != "" && (root.cleaning == 0 || root.cleaning == 4): Button { text: "Start Over"; clicked => { root.start-over(); } }
+            if root.cleaning == 1: Button { text: "Delete"; primary: true; clicked => { root.clean-up(); } }
+            if root.cleaning == 1: Button { text: "Keep"; clicked => { root.cleaning = 0; } }
+            if root.cleaning == 2: Text { text: "Deleting…"; color: Look.text-dim; vertical-alignment: center; }
+            if root.cleaning != 1: Button { text: "Close"; clicked => { root.cancel(); } }
+            if root.failed != "" && (root.cleaning == 0 || root.cleaning == 4): Button { text: "Try Again"; primary: true; clicked => { root.again(); } }
             if root.finished: Button { text: root.can-ssh ? "Open SSH" : "Open Console"; primary: true; clicked => { root.open(); } }
         }
     }

@@ -5,6 +5,9 @@ import { Look, Icon, Ic, Page, Gap, Mid, Card, Hint, SectionTitle, SettingCard, 
 // todo: what the token or the server still lacks, or ""
 export struct ConnectionRow { id: string, name: string, details: string, state: int, state-text: string, problem: string, new-certificate: bool, todo: string, token-id: string, bad-token: bool }
 
+// an entry in UniFi whose machine is gone
+export struct LeftoverRow { mac: string, name: string, details: string }
+
 component Copy inherits SettingCard {
     in property <bool> copied;
     in property <string> what: "Copy Command";
@@ -49,6 +52,13 @@ export component ConnectionsPage inherits Page {
     property <bool> removing-unifi;
     callback save-unifi();
     callback remove-unifi();
+    in property <[LeftoverRow]> leftovers;
+    in property <string> left-text;
+    in property <bool> left-busy;
+    // the one that the user is asked about
+    property <string> removing-left;
+    callback find-left();
+    callback remove-left(string);
     callback add();
     callback edit(string);
     callback back();
@@ -149,7 +159,7 @@ export component ConnectionsPage inherits Page {
     // ---- UniFi
     if root.form == 0: Gap { }
     if root.form == 0: SectionTitle { text: "UniFi (Optional)"; }
-    if root.form == 0: Hint { text: "For each new machine Crawlspace reserves the IP address and adds the DNS name in UniFi. It never changes or deletes what is there. Ubiquiti does not support this way in, so an update of UniFi can end it. Then you do those two steps yourself."; }
+    if root.form == 0: Hint { text: "For each new machine Crawlspace reserves the IP address and adds the DNS name in UniFi. When you remove a machine here, its entry goes too. Other entries are never changed. Ubiquiti does not support this way in, so an update of UniFi can end it. Then you do those two steps yourself."; }
     if root.form == 0 && root.unifi.details != "": RowCard {
         icon: Ic.globe;
         title: "UniFi";
@@ -163,6 +173,26 @@ export component ConnectionsPage inherits Page {
         if root.removing-unifi: Mid { Button { text: "Keep"; clicked => { root.removing-unifi = false; } } }
     }
     if root.form == 0 && root.unifi.problem != "": Text { text: root.unifi.problem; font-size: 12px; color: Look.bad; wrap: word-wrap; }
+    if root.form == 0 && root.unifi.details != "": SettingCard {
+        icon: Ic.info;
+        title: "Entries Left Over";
+        description: "Of machines that were removed in Proxmox itself. You pick which ones go.";
+        control-width: 180px;
+        Button { text: "Look for Them"; enabled: !root.left-busy; clicked => { root.removing-left = ""; root.find-left(); } }
+    }
+    if root.form == 0 && root.unifi.details != "" && root.left-text != "": Hint { text: root.left-text; }
+    if root.form == 0 && root.unifi.details != "": VerticalLayout {
+        spacing: 6px;
+        for e in root.leftovers: RowCard {
+            icon: Ic.desktop;
+            title: e.name;
+            sub: e.details + (e.details == e.mac ? "" : ", " + e.mac);
+            if root.removing-left != e.mac: Mid { Button { text: "Remove"; accessible-label: "Remove the entry of " + e.name; enabled: !root.left-busy; clicked => { root.removing-left = e.mac; } } }
+            if root.removing-left == e.mac: Text { text: "Delete it in UniFi?"; color: Look.text; vertical-alignment: center; }
+            if root.removing-left == e.mac: Mid { Button { text: "Delete"; primary: true; enabled: !root.left-busy; clicked => { root.removing-left = ""; root.remove-left(e.mac); } } }
+            if root.removing-left == e.mac: Mid { Button { text: "Keep"; clicked => { root.removing-left = ""; } } }
+        }
+    }
     if root.form == 0 && root.unifi.details == "": SettingCard { icon: Ic.globe; title: "Gateway"; description: "Its DNS name"; control-width: 300px; fill: true; LineEdit { accessible-label: "UniFi Gateway"; placeholder-text: "unifi.lan"; text <=> root.u-address; } }
     if root.form == 0 && root.unifi.details == "": SettingCard { icon: Ic.tag; title: "User"; description: "A local admin made for Crawlspace, with Site Admin for Network and nothing else"; control-width: 300px; fill: true; LineEdit { accessible-label: "UniFi User"; placeholder-text: "crawlspace"; text <=> root.u-user; } }
     if root.form == 0 && root.unifi.details == "": SettingCard { icon: Ic.key; title: "Password"; description: "Kept encrypted on this PC"; control-width: 300px; fill: true; LineEdit { accessible-label: "UniFi Password"; input-type: password; text <=> root.u-password; } }

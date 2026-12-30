@@ -50,6 +50,18 @@ pub struct Server {
     pub address: String,
 }
 
+/// A new machine that did not get through all steps. Something of it may be there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Unfinished {
+    pub connection: String,
+    pub name: String,
+    /// What belongs to it is found by this.
+    pub mac: String,
+    pub ip: String,
+    pub dns: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
@@ -62,6 +74,7 @@ pub struct Settings {
     pub storages: std::collections::BTreeMap<String, String>,
     /// Ubuntu servers that are not on Proxmox.
     pub servers: Vec<Server>,
+    pub unfinished: Vec<Unfinished>,
     /// The NAS of the last share that was mounted.
     pub nas: String,
     /// Updates without a snapshot before.

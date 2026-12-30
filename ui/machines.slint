@@ -1,9 +1,11 @@
 // The machines of the Proxmox servers, on their page and in the tray panel.
 import { Button, LineEdit, ScrollView, Palette } from "std-widgets.slint";
-import { Look, Icon, Ic, IconButton, Page, Gap, Mid, State, Card, Hint, SectionTitle, StatusDot } from "shared.slint";
+import { Look, Icon, Ic, IconButton, Page, Gap, Mid, State, Card, Hint, SectionTitle, StatusDot, RowCard } from "shared.slint";
 
 export struct MachineRow { vmid: int, name: string, details: string, state: int, state-text: string, running: bool, usable: bool, ssh: bool, problem: string, typed: string, about-address: string, nameless: bool }
-export struct HostRow { id: string, name: string, summary: string, memory: string, failed: bool, machines: [MachineRow] }
+// a new machine that was not finished
+export struct UnfinishedRow { mac: string, name: string, details: string, busy: bool }
+export struct HostRow { id: string, name: string, summary: string, memory: string, failed: bool, ssh: string, machines: [MachineRow] }
 
 // What both windows show, and what a click asks for.
 export global Machines {
@@ -13,6 +15,8 @@ export global Machines {
     // action: 0 start, 1 shut down, 2 restart, 3 force stop (Action::from_index)
     callback act(string, int, int);
     callback ssh(string, int);
+    // a Proxmox host itself, by its name in DNS
+    callback host-ssh(string);
     callback console(string, int);
     // the DNS name typed for a machine
     callback address(string, int, string);
@@ -22,6 +26,18 @@ export global Machines {
     in property <bool> fix-ready;
     callback fix(string, int);
     callback fix-now();
+    // removing a machine: what goes, and the name to type (empty until the button may work)
+    in property <string> remove-text;
+    in property <string> remove-name;
+    callback remove(string, int);
+    callback remove-now();
+    // what came of it, until the user closes it
+    in property <string> notice;
+    in property <bool> notice-bad;
+    callback close-notice();
+    in property <[UnfinishedRow]> unfinished;
+    callback clean-up(string);
+    callback keep(string);
     // the window for a new machine
     callback create();
 }
@@ -60,6 +76,7 @@ component MachineMore inherits VerticalLayout {
     in property <MachineRow> m;
     in property <bool> small;
     in-out property <int> ask;
+    property <string> confirm;
     spacing: 8px;
     if root.m.problem != "": Text { text: root.m.problem; font-size: 12px; color: Look.bad; wrap: word-wrap; }
     if root.ask == 0: HorizontalLayout {
@@ -69,6 +86,18 @@ component MachineMore inherits VerticalLayout {
         if root.m.running: Button { text: "Force Stop"; enabled: root.m.usable; clicked => { root.ask = 3; } }
         if !root.m.running: Button { text: "Start"; enabled: root.m.usable; clicked => { Machines.act(root.host, root.m.vmid, 0); } }
         Button { text: root.small ? "Console" : "Open Console"; clicked => { Machines.console(root.host, root.m.vmid); } }
+        if !root.m.running && !root.small: Button { text: "Remove"; accessible-label: "Remove " + root.m.name; enabled: root.m.usable; clicked => { root.ask = 5; Machines.remove(root.host, root.m.vmid); } }
+    }
+    if root.ask == 5: VerticalLayout {
+        spacing: 8px;
+        Text { text: Machines.remove-text; font-size: 14px; color: Look.text; wrap: word-wrap; }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            if Machines.remove-name != "": typed := LineEdit { width: 240px; accessible-label: "Name to Confirm"; placeholder-text: Machines.remove-name; edited(t) => { root.confirm = t; } }
+            if Machines.remove-name != "": Button { text: "Delete for Good"; primary: true; enabled: root.confirm == Machines.remove-name; clicked => { root.confirm = ""; Machines.remove-now(); } }
+            Button { text: "Cancel"; clicked => { root.confirm = ""; root.ask = 0; } }
+        }
     }
     if root.ask == 0 && Machines.unifi && root.m.nameless: HorizontalLayout {
         alignment: start;
@@ -90,7 +119,7 @@ component MachineMore inherits VerticalLayout {
         LineEdit { width: 240px; accessible-label: "DNS Name of " + root.m.name; placeholder-text: "Another DNS name"; text: root.m.typed; edited(t) => { Machines.address(root.host, root.m.vmid, t); } }
         Text { horizontal-stretch: 1; text: root.m.about-address; font-size: 12px; color: Look.text-dim; vertical-alignment: center; wrap: word-wrap; }
     }
-    if root.ask != 0 && root.ask != 4: VerticalLayout {
+    if root.ask != 0 && root.ask < 4: VerticalLayout {
         spacing: 8px;
         Text {
             text: root.ask == 1 ? "Shut down " + root.m.name + "?" : root.ask == 2 ? "Restart " + root.m.name + "?" : "Force " + root.m.name + " to stop? Work that is not saved is lost.";
@@ -190,6 +219,8 @@ export component MachinesPage inherits Page {
     in-out property <string> opened;
     in-out property <int> ask;
     callback connections();
+    // the unfinished one that the user is asked about
+    property <string> cleaning;
     title: "Virtual Machines";
     action: Machines.hosts.length > 0 ? "New Virtual Machine" : "";
     act => { Machines.create(); }
@@ -208,10 +239,33 @@ export component MachinesPage inherits Page {
             Mid { Button { text: "Set Up Crawlspace"; primary: true; clicked => { root.connections(); } } }
         }
     }
+    if Machines.notice != "": Card {
+        HorizontalLayout {
+            padding: 14px;
+            padding-left: 18px;
+            spacing: 14px;
+            Mid { Icon { text: Ic.info; width: 20px; font-size: 18px; } }
+            Text { horizontal-stretch: 1; text: Machines.notice; font-size: 14px; color: Machines.notice-bad ? Look.bad : Look.text; vertical-alignment: center; wrap: word-wrap; }
+            Mid { Button { text: "OK"; clicked => { Machines.close-notice(); } } }
+        }
+    }
+    for u in Machines.unfinished: RowCard {
+        icon: Ic.info;
+        title: root.cleaning == u.mac ? "Delete what there is of " + u.name + "?" : u.name + " Was Not Finished";
+        sub: root.cleaning == u.mac ? "The machine with its disks, and its entry in UniFi. This can't be undone." : u.details;
+        if u.busy: Text { text: "Deleting…"; color: Look.text-dim; vertical-alignment: center; }
+        if !u.busy && root.cleaning != u.mac: Mid { Button { text: "Clean Up"; accessible-label: "Clean Up " + u.name; clicked => { root.cleaning = u.mac; } } }
+        if !u.busy && root.cleaning != u.mac: Mid { Button { text: "Keep"; accessible-label: "Keep " + u.name; clicked => { Machines.keep(u.mac); } } }
+        if !u.busy && root.cleaning == u.mac: Mid { Button { text: "Delete"; primary: true; clicked => { root.cleaning = ""; Machines.clean-up(u.mac); } } }
+        if !u.busy && root.cleaning == u.mac: Mid { Button { text: "Cancel"; clicked => { root.cleaning = ""; } } }
+    }
     for h[i] in Machines.hosts: VerticalLayout {
         spacing: 6px;
         if i > 0: Gap { }
-        SectionTitle { text: h.name; }
+        HorizontalLayout {
+            SectionTitle { text: h.name; horizontal-stretch: 1; vertical-alignment: center; }
+            if h.ssh != "": Button { text: "Open SSH"; accessible-label: "Open SSH to " + h.name; clicked => { Machines.host-ssh(h.ssh); } }
+        }
         Hint { text: h.summary; color: h.failed ? Look.bad : Look.text-dim; }
         for m in h.machines: MachineCard { host: h.id; m: m; opened <=> root.opened; ask <=> root.ask; }
     }

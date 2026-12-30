@@ -73,6 +73,7 @@ fn host_row(h: &Host, p: Part) -> HostRow {
         id: h.id.as_str().into(),
         machines: ModelRc::new(VecModel::from(machines.collect::<Vec<_>>())),
         name: p.title.into(),
+        ssh: p.ssh.into(),
         summary: p.summary.into(),
         memory: p.memory.into(),
         failed: p.failed,

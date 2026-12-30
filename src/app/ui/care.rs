@@ -30,18 +30,20 @@ struct One {
     vmid: u32,
     name: String,
     target: String,
+    /// Which machine it is, or empty.
+    place: String,
 }
 
 impl App {
     fn servers(&self) -> Vec<One> {
         let mut out = vec![];
         for h in machines::shown(&self.hosts) {
-            for m in h.reading.machines.iter().filter(|m| m.can_ssh() && m.guest.system.as_ref().map_or(true, |s| s.starts_with("Ubuntu"))) {
-                out.extend(self.target(&h.id, m.vmid).map(|target| One { id: h.id.clone(), vmid: m.vmid, name: m.name.clone(), target }));
+            for m in h.reading.machines.iter().filter(|m| m.can_ssh() && m.is_ubuntu() && !m.is_nas()) {
+                out.extend(self.target(&h.id, m.vmid).map(|target| One { id: h.id.clone(), vmid: m.vmid, name: m.name.clone(), place: m.place(), target }));
             }
         }
         for (i, s) in self.settings.servers.iter().enumerate() {
-            out.extend(self.target(OWN, i as u32).map(|target| One { id: OWN.into(), vmid: i as u32, name: s.name.clone(), target }));
+            out.extend(self.target(OWN, i as u32).map(|target| One { id: OWN.into(), vmid: i as u32, name: s.name.clone(), place: String::new(), target }));
         }
         out
     }
@@ -88,6 +90,8 @@ impl App {
         };
         if s.id == OWN {
             details += ". Not on Proxmox";
+        } else {
+            details += &format!(". {}", s.place);
         }
         let share = |m: &crawlspace::core::ubuntu::Mount| {
             let (state, text) = match m.state {

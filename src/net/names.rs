@@ -93,6 +93,26 @@ impl Names {
             m.unnamed = found.unnamed;
             m.guest.linux |= found.ssh;
         }
+        one_name_each(r);
+    }
+}
+
+/// Two machines with the same name in Proxmox should have the same one in DNS, which can only
+/// lead to one of them: the one that has its address, as its guest agent says.
+fn one_name_each(r: &mut Reading) {
+    let mut by_name: HashMap<String, (usize, bool)> = HashMap::new();
+    for m in r.machines.iter().filter(|m| m.running) {
+        if let Some(n) = &m.dns {
+            let e = by_name.entry(n.to_lowercase()).or_default();
+            *e = (e.0 + 1, e.1 || m.guest.address.is_some());
+        }
+    }
+    for m in r.machines.iter_mut().filter(|m| m.guest.address.is_none()) {
+        let Some((n, (count, sure))) = m.dns.clone().and_then(|n| Some((n.clone(), *by_name.get(&n.to_lowercase())?))) else { continue };
+        if count > 1 {
+            m.dns = None;
+            m.unnamed = Some((n, if sure { Unnamed::Elsewhere } else { Unnamed::Shared }));
+        }
     }
 }
 
@@ -209,6 +229,19 @@ mod tests {
         names.fill(&dns, &Pattern::same(), &mut r);
         assert_eq!((r.machines[0].dns.as_deref(), &r.machines[1].dns), (Some("web.home.arpa"), &None));
         assert_eq!(dns.asked.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_name_leads_to_one_machine() {
+        let m = |vmid, ip: Option<&str>| Machine { vmid, name: "files.lan".into(), running: true, guest: crate::core::machines::Guest { address: ip.map(String::from), ..Default::default() }, ..Default::default() };
+        let named = |all: Vec<Machine>| {
+            let mut r = Reading { machines: all, ..Default::default() };
+            Names::default().fill(&Made::default(), &Pattern::same(), &mut r);
+            r.machines.iter().map(|m| (m.dns.is_some(), m.unnamed.as_ref().map(|(_, u)| *u))).collect::<Vec<_>>()
+        };
+        assert_eq!(named(vec![m(1, None), Machine { running: false, ..m(2, None) }])[0], (true, None));
+        assert_eq!(named(vec![m(1, None), m(2, None)]), [(false, Some(Unnamed::Shared)); 2]);
+        assert_eq!(named(vec![m(1, None), m(2, Some("10.0.0.5"))]), [(false, Some(Unnamed::Elsewhere)), (true, None)]);
     }
 
     #[test]

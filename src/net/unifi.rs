@@ -1,7 +1,8 @@
 //! UniFi: which addresses are reserved, and the reservation with the DNS name for a new machine.
 //! Its official API has no reservations, so this uses the one of UniFi's own web page. Nobody
-//! promises that it stays as it is. So every answer is checked. No entry is ever deleted, and none
-//! changed but the ones made here, or an empty one of a machine when the user asks for that.
+//! promises that it stays as it is. So every answer is checked. No entry is
+//! changed but the ones made here, or an empty one of a machine when the user asks for that. One
+//! is deleted only together with its machine, or when the user picks it.
 
 use crate::net::tls::{pinned_config, PinState};
 use reqwest::Method;
@@ -119,6 +120,16 @@ pub struct Reservation {
     pub name: String,
     pub mac: String,
     pub ip: Ipv4Addr,
+    pub dns: String,
+}
+
+/// An entry as the user sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Found {
+    pub mac: String,
+    pub name: String,
+    /// Empty without a fixed address, and without a DNS name.
+    pub ip: String,
     pub dns: String,
 }
 
@@ -334,6 +345,41 @@ impl Unifi {
         Err(Fault::Away(format!("UniFi made an entry for {}, but {}.", new.mac, wrong.join(" and "))))
     }
 
+    /// The entries for these MAC addresses.
+    pub async fn entries(&self, macs: &[String]) -> Result<Vec<Found>, Fault> {
+        let all = self.read_all().await?;
+        Ok(all.iter().flat_map(|a| &a.entries).filter(|e| macs.iter().any(|m| m.eq_ignore_ascii_case(&e.mac))).map(Entry::found).collect())
+    }
+
+    /// The entries of devices that are not connected.
+    pub async fn idle(&self) -> Result<Vec<Found>, Fault> {
+        let all = self.read_all().await?;
+        let on = |e: &&Entry| all.iter().any(|a| a.connected.iter().any(|c| c.mac.eq_ignore_ascii_case(&e.mac)));
+        Ok(all.iter().flat_map(|a| &a.entries).filter(|e| !on(e)).map(Entry::found).collect())
+    }
+
+    /// Deletes the entries for these MAC addresses, as Remove in UniFi's list of clients does.
+    /// That frees their fixed addresses and DNS names. Says how many there were.
+    pub async fn forget(&self, macs: &[String]) -> Result<usize, Fault> {
+        let mut count = 0;
+        for a in self.read_all().await? {
+            let ours: Vec<String> = a.entries.iter().filter(|e| macs.iter().any(|m| m.eq_ignore_ascii_case(&e.mac))).map(|e| e.mac.to_lowercase()).collect();
+            if ours.is_empty() {
+                continue;
+            }
+            let said = self.write(Method::POST, &format!("/api/s/{}/cmd/stamgr", a.site), &json!({ "cmd": "forget-sta", "macs": ours })).await;
+            // what counts is whether they are gone. (One that was on a moment ago can come back
+            // by itself, without a name and an address.)
+            let left = self.rows::<Entry>(&format!("/api/s/{}/rest/user", a.site)).await?;
+            if left.iter().any(|e| ours.contains(&e.mac.to_lowercase()) && !e.empty()) {
+                said?;
+                return Err(away("UniFi said yes, but the entry is still in its list."));
+            }
+            count += ours.len();
+        }
+        Ok(count)
+    }
+
     async fn write(&self, method: Method, path: &str, body: &Value) -> Result<(), Fault> {
         let (code, answer) = self.ask(method.clone(), path, Some(body)).await?;
         let why = answer["meta"]["msg"].as_str().unwrap_or_default();
@@ -343,7 +389,7 @@ impl Unifi {
             return Ok(());
         }
         Err(match code {
-            401 | 403 => away("The user in UniFi may not add devices. Give it the role Site Admin for Network."),
+            401 | 403 => away("The user in UniFi may not change devices. Give it the role Site Admin for Network."),
             _ => Fault::Away(format!("UniFi refused the entry{}.", if why.is_empty() { format!(" with error {code}") } else { format!(" ({why})") })),
         })
     }
@@ -358,6 +404,10 @@ impl Entry {
     /// As UniFi makes it when a device asks for an address.
     fn empty(&self) -> bool {
         self.name.as_deref().unwrap_or_default().is_empty() && !self.use_fixedip && self.dns().is_none()
+    }
+
+    fn found(&self) -> Found {
+        Found { mac: self.mac.clone(), name: self.called().into(), ip: self.fixed().map(|i| i.to_string()).unwrap_or_default(), dns: self.dns().unwrap_or_default().into() }
     }
 
     /// What UniFi did not keep, for the user.
@@ -417,7 +467,7 @@ pub mod tests {
     /// A made-up gateway with two devices, one of them off. Sessions end after `lasts` requests.
     pub async fn gateway(lasts: usize, keeps_dns: bool) -> (Unifi, Arc<Mutex<Vec<String>>>) {
         let asked: Arc<Mutex<Vec<String>>> = Arc::default();
-        let (log, left, added) = (asked.clone(), Mutex::new(0usize), Mutex::new(Vec::<String>::new()));
+        let (log, left, added, gone) = (asked.clone(), Mutex::new(0usize), Mutex::new(Vec::<String>::new()), Mutex::new(String::new()));
         let start = serve_with(move |line, text| {
             let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
             let none = String::new;
@@ -439,12 +489,14 @@ pub mod tests {
             match line.trim_start_matches("GET /proxy/network").trim_start_matches("POST /proxy/network").trim_start_matches("PUT /proxy/network") {
                 "/api/self/sites" => data(r#"{"name":"default","desc":"Default"}"#.into()),
                 "/api/s/default/rest/user" if line.starts_with("GET") => {
-                    let mut all = vec![r#"{"mac":"bc:24:11:00:00:01","name":"files","use_fixedip":true,"fixed_ip":"10.0.0.20","local_dns_record_enabled":true,"local_dns_record":"files-1.lan"}"#.to_string(), r#"{"_id":"tv-1","mac":"bc:24:11:00:00:02","hostname":"tv","use_fixedip":false,"fixed_ip":"10.0.0.30"}"#.into()];
+                    let mut all = vec![r#"{"mac":"bc:24:11:00:00:01","name":"files","use_fixedip":true,"fixed_ip":"10.0.0.20","local_dns_record_enabled":true,"local_dns_record":"files-1.lan"}"#.to_string(), r#"{"mac":"bc:24:11:00:00:08","name":"gone","local_dns_record_enabled":true,"local_dns_record":"gone-1.lan"}"#.into(), r#"{"_id":"tv-1","mac":"bc:24:11:00:00:02","hostname":"tv","use_fixedip":false,"fixed_ip":"10.0.0.30"}"#.into()];
                     let added = added.lock().unwrap();
                     if added.iter().any(|a| a.contains("tv-1")) {
                         all.pop();
                     }
                     all.extend(added.iter().cloned());
+                    let gone = gone.lock().unwrap();
+                    all.retain(|a| !gone.contains(a.split("mac\":\"").nth(1).unwrap().get(..17).unwrap()));
                     data(all.join(","))
                 }
                 "/api/s/default/rest/user" => {
@@ -460,6 +512,11 @@ pub mod tests {
                     let part = if keeps_dns { body.clone() } else { body.replace("local_dns", "x") };
                     let id = if line.ends_with("tv-1") { r#"{"_id":"tv-1","# } else { r#"{"_id":"new-1","# };
                     *added.lock().unwrap() = vec![part.replacen('{', id, 1)];
+                    data(String::new())
+                }
+                "/api/s/default/cmd/stamgr" => {
+                    log.lock().unwrap().push(body.clone());
+                    gone.lock().unwrap().push_str(&body);
                     data(String::new())
                 }
                 "/api/s/default/stat/sta" => data(r#"{"mac":"bc:24:11:00:00:02","hostname":"tv","ip":"10.0.0.21"}"#.into()),

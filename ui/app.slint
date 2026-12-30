@@ -7,9 +7,11 @@ import { UbuntuPage } from "ubuntu.slint";
 export { Servers, ServerRow, ShareRow, DifferenceRow } from "ubuntu.slint";
 import { GeneralPage, FirstIp } from "general.slint";
 export { FirstIp } from "general.slint";
-import { ConnectionsPage, ConnectionRow } from "connections.slint";
+import { ConnectionsPage, ConnectionRow, LeftoverRow } from "connections.slint";
 export { ConnectionRow } from "connections.slint";
 import { NewWindow, StepRow } from "create.slint";
+export { UnfinishedRow } from "machines.slint";
+export { LeftoverRow } from "connections.slint";
 export { Look, Machines, PanelWindow, NewWindow, StepRow }
 
 export struct IconTile { name: string, image: image }
@@ -22,6 +24,7 @@ component KeysPage inherits Page {
     in-out property <string> user;
     in property <bool> user-bad;
     in property <[SshRow]> rows;
+    in property <string> left-out;
     in property <string> message;
     in property <bool> private-copied;
     callback make-key();
@@ -72,6 +75,7 @@ component KeysPage inherits Page {
         if r.can-free: Mid { Button { text: "Set Up Sudo"; clicked => { root.put(r.host, r.vmid); } } }
         Mid { Button { text: "Open SSH"; enabled: root.user != "" && !root.user-bad; clicked => { Machines.ssh(r.host, r.vmid); } } }
     }
+    if root.left-out != "": Hint { text: "Running machines that are not in this list:\n" + root.left-out; }
 }
 
 component AppearancePage inherits Page {
@@ -215,6 +219,8 @@ export component MainWindow inherits Window {
     public function set-scheme(dark: bool) { Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
 
     in property <[ConnectionRow]> connections;
+    // machines that are not on the page of the keys, and why
+    in property <string> left-out;
     in property <int> c-form;
     in property <ConnectionRow> c-row;
     in-out property <bool> c-replacing;
@@ -226,6 +232,11 @@ export component MainWindow inherits Window {
     in property <string> u-message;
     callback save-unifi();
     callback remove-unifi();
+    in property <[LeftoverRow]> leftovers;
+    in property <string> left-text;
+    in property <bool> left-busy;
+    callback find-left();
+    callback remove-left(string);
     in-out property <string> c-name;
     in-out property <string> c-address;
     in-out property <string> c-token;
@@ -334,6 +345,7 @@ export component MainWindow inherits Window {
                 user <=> root.ssh-user;
                 user-bad: root.ssh-user-bad;
                 rows: root.ssh-rows;
+                left-out: root.left-out;
                 message: root.ssh-message;
                 private-copied: root.private-copied;
                 copy-private-key => { root.copy-private-key(); }
@@ -353,6 +365,11 @@ export component MainWindow inherits Window {
                 u-message: root.u-message;
                 save-unifi => { root.save-unifi(); }
                 remove-unifi => { root.remove-unifi(); }
+                leftovers: root.leftovers;
+                left-text: root.left-text;
+                left-busy: root.left-busy;
+                find-left => { root.find-left(); }
+                remove-left(mac) => { root.remove-left(mac); }
                 current: root.c-row;
                 replacing <=> root.c-replacing;
                 add => { root.add-connection(); }

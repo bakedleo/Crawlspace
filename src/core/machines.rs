@@ -85,6 +85,8 @@ pub enum Unnamed {
     Unknown,
     /// The name leads to another machine.
     Elsewhere,
+    /// Several machines should have it, and nothing says which one does.
+    Shared,
 }
 
 /// One host: a server of its own, or a part of a cluster.
@@ -122,6 +124,8 @@ pub struct Reading {
 /// A heading in the windows with its machines below: one host.
 pub struct Part<'a> {
     pub title: String,
+    /// The name in DNS of the host, for SSH, or empty.
+    pub ssh: String,
     pub summary: String,
     pub memory: String,
     pub failed: bool,
@@ -216,11 +220,21 @@ impl Host {
         self.link == Link::Connected && !self.is_busy(m.vmid) && !m.away && !self.reading.no_majority
     }
 
+    /// The name in DNS of one of the hosts.
+    fn ssh_name(&self, node: &str) -> Option<String> {
+        let own = || self.address.split(':').next().unwrap_or_default().to_string();
+        let name = match self.reading.nodes.len() {
+            0 | 1 => own(),
+            _ => self.reading.peers.iter().find(|p| p.name == node)?.address.split(':').next()?.to_string(),
+        };
+        (crate::core::ssh::valid_host(&name) && !crate::core::settings::is_ip(&name)).then_some(name)
+    }
+
     /// The hosts with their machines. A server of its own goes by the name the user gave it, the
     /// hosts of a cluster by their own.
     pub fn parts(&self) -> Vec<Part<'_>> {
         let r = &self.reading;
-        let whole = |summary: String, memory: &str, failed| vec![Part { title: self.name.clone(), summary, memory: memory.into(), failed, machines: r.machines.iter().collect() }];
+        let whole = |summary: String, memory: &str, failed| vec![Part { title: self.name.clone(), ssh: String::new(), summary, memory: memory.into(), failed, machines: r.machines.iter().collect() }];
         match &self.link {
             Link::Connecting => return whole(format!("Connecting to {}…", self.address), "Connecting…", false),
             Link::Failed(why) => return whole(why.clone(), "Not connected", true),
@@ -246,7 +260,12 @@ impl Host {
                 if n.online && r.no_majority {
                     summary = "Too few hosts of the cluster are on, so Proxmox allows no changes until more of them are back.".into();
                 }
+                let ssh = self.ssh_name(&n.name).unwrap_or_default();
+                if n.online && ssh.is_empty() {
+                    summary += &format!(" DNS does not know the name {}, so there is no Open SSH.", n.name);
+                }
                 Part {
+                    ssh: if n.online { ssh } else { String::new() },
                     title: if several { n.name.clone() } else { self.name.clone() },
                     summary,
                     memory,
@@ -296,9 +315,41 @@ impl Machine {
             (_, Some(a), _) => format!("SSH goes to {a}."),
             (_, None, Some((n, Unnamed::Unknown))) => format!("DNS does not know {n}. Add it there, or type the name that this machine has."),
             (_, None, Some((n, Unnamed::Elsewhere))) => format!("DNS sends {n} to another machine. Correct it there, or type the name that this machine has."),
+            (_, None, Some((n, Unnamed::Shared))) => format!("Several machines would have the name {n}, and nothing says which one has it. Type the DNS name of this one."),
             (_, None, None) if self.running => "Type the DNS name of this machine for SSH.".into(),
             _ => String::new(),
         }
+    }
+
+    /// A TrueNAS. It is not a server to set up, whatever it says of the Linux in it.
+    pub fn is_nas(&self) -> bool {
+        [Some(&self.name), self.guest.system.as_ref()].into_iter().flatten().map(|n| n.to_lowercase()).any(|n| n.contains("truenas") || n.contains("freenas"))
+    }
+
+    pub fn is_ubuntu(&self) -> bool {
+        self.guest.system.as_ref().map_or(true, |s| s.starts_with("Ubuntu"))
+    }
+
+    /// Which one it is: names can repeat.
+    pub fn place(&self) -> String {
+        format!("VM {} on {}", self.vmid, self.node)
+    }
+
+    /// Why a machine that is on is not among the servers for SSH.
+    pub fn left_out(&self) -> Option<String> {
+        if !self.running {
+            return None;
+        }
+        let why = if self.is_nas() {
+            "A TrueNAS, which gets no key and no setup from here.".into()
+        } else if self.can_ssh() {
+            return None;
+        } else if self.address().is_none() {
+            self.about_address()
+        } else {
+            format!("{} does not answer SSH, and Proxmox does not know its system.", self.address().unwrap_or_default())
+        };
+        Some(format!("{} ({}): {why}", self.name, self.place()))
     }
 
     pub fn can_ssh(&self) -> bool {
@@ -447,6 +498,31 @@ pub fn demo_made(host: &mut Host, p: &crate::core::create::Plan) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn why_a_machine_is_left_out() {
+        let ssh = Machine { vmid: 7, node: "b".into(), name: "photos".into(), running: true, dns: Some("photos.lan".into()), guest: Guest { linux: true, ..Default::default() }, ..Default::default() };
+        assert_eq!(ssh.left_out(), None);
+        let silent = Machine { guest: Guest::default(), ..ssh.clone() };
+        assert_eq!(silent.left_out().unwrap(), "photos (VM 7 on b): photos.lan does not answer SSH, and Proxmox does not know its system.");
+        assert!(Machine { name: "nas-TrueNAS-1".into(), ..ssh.clone() }.left_out().unwrap().contains("A TrueNAS"));
+        let shared = Machine { dns: None, unnamed: Some(("photos.lan".into(), Unnamed::Shared)), ..ssh.clone() };
+        assert!(shared.left_out().unwrap().contains("Several machines"));
+        assert_eq!(Machine { running: false, ..silent }.left_out(), None);
+    }
+
+    #[test]
+    fn every_host_of_a_cluster_has_its_own_name_for_ssh() {
+        use crate::core::settings::Peer;
+        let node = |n: &str, online| Node { name: n.into(), online, ..Default::default() };
+        let mut h = Host { link: Link::Connected, ..Host::new("x", "X", "a.lan:8006") };
+        h.reading.nodes = vec![node("a", true)];
+        assert_eq!(h.parts()[0].ssh, "a.lan");
+        h.reading.nodes = vec![node("a", true), node("b", true), node("c", true), node("d", false)];
+        h.reading.peers = ["a", "b", "d"].map(|n| Peer { name: n.into(), address: format!("{n}.lan"), ..Default::default() }).to_vec();
+        assert_eq!(h.parts().iter().map(|p| p.ssh.as_str()).collect::<Vec<_>>(), ["a.lan", "b.lan", "", ""]);
+        assert!(h.parts()[2].summary.contains("DNS does not know the name c"));
+    }
 
     #[test]
     fn sizes_read_well() {

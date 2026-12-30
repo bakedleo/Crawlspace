@@ -32,6 +32,8 @@ pub fn open_script(target: &str) -> String {
 /// from the terminal itself. The new file gets a name that sudo leaves out until it is checked,
 /// so a mistake can't lock sudo.
 const PUT_KEY: &str = r#"{
+[ -r /etc/os-release ] && . /etc/os-release
+if [ "$ID" != ubuntu ]; then echo 'This is not Ubuntu, so nothing was changed on it.'; exit 4; fi
 umask 077
 mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys || exit 1
 grep -qF '@KEY@' ~/.ssh/authorized_keys || printf '\n%s\n' '@KEY@ crawlspace' >> ~/.ssh/authorized_keys || exit 1
@@ -71,7 +73,7 @@ pub fn put_key_script(user: &str, target: &str, public_key: &str) -> Option<Stri
     let remote = format!("echo {} | base64 -d | sh", base64::engine::general_purpose::STANDARD.encode(script));
     Some(format!(
         "$Host.UI.RawUI.WindowTitle = {}; Write-Host {}; ssh -t -o StrictHostKeyChecking=accept-new {target} {}; \
-         if ($LASTEXITCODE -eq 0) {{ Write-Host 'Done. You can close this window.' }} elseif ($LASTEXITCODE -eq 255) {{ Write-Host 'The key is not on the server yet. Close this window and try again.' }}",
+         if ($LASTEXITCODE -eq 0) {{ Write-Host 'Done. You can close this window.' }} elseif ($LASTEXITCODE -ne 3 -and $LASTEXITCODE -ne 4) {{ Write-Host 'The key is not on the server yet. Close this window and try again.' }}",
         quoted(target),
         quoted(&format!("This puts the PC's key on {target} and lets {user} use sudo there without a password. If ssh asks for a password, type the one of {user}.")),
         quoted(&remote)

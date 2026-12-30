@@ -75,6 +75,44 @@ struct Resource {
     maxdisk: u64,
 }
 
+/// A machine or a container, and its network cards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Card {
+    pub node: String,
+    pub vmid: u32,
+    pub name: String,
+    pub container: bool,
+    pub running: bool,
+    pub macs: Vec<String>,
+}
+
+impl Card {
+    pub fn has(&self, mac: &str) -> bool {
+        self.macs.iter().any(|m| m.eq_ignore_ascii_case(mac))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    pub name: String,
+    pub macs: Vec<String>,
+    pub disks: Vec<String>,
+    pub protected: bool,
+    pub template: bool,
+}
+
+/// The MAC address in the line of a network card.
+fn mac_in(line: &serde_json::Value) -> Option<String> {
+    let mac = |v: &&str| v.len() == 17 && v.split(':').count() == 6 && v.chars().all(|c| c == ':' || c.is_ascii_hexdigit());
+    line.as_str()?.split(',').filter_map(|p| p.split_once('=')).map(|(_, v)| v).find(mac).map(String::from)
+}
+
+fn macs(config: &HashMap<String, serde_json::Value>) -> Vec<String> {
+    let mut all: Vec<String> = config.iter().filter(|(k, _)| k.strip_prefix("net").is_some_and(|n| n.parse::<u32>().is_ok())).filter_map(|(_, v)| mac_in(v)).collect();
+    all.sort();
+    all
+}
+
 /// One entry of /nodes/{node}/storage.
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -522,13 +560,45 @@ impl Client {
         self.ask(reqwest::Method::POST, node, &format!("qemu/{vmid}/status/{}", action.verb()), &[], 600).await
     }
 
+    /// All machines and containers of the server or its cluster with their MAC addresses, and
+    /// whether that is certain: not while a host is off.
+    pub async fn cards(&self) -> Result<(Vec<Card>, bool), Error> {
+        let all: Vec<Resource> = self.get("/cluster/resources").await?;
+        let mut whole = !all.iter().any(|r| r.r#type == "node" && r.status != "online");
+        let mut cards = vec![];
+        for r in all.iter().filter(|r| matches!(r.r#type.as_str(), "qemu" | "lxc")) {
+            let Some(vmid) = r.vmid else { continue };
+            match self.get::<HashMap<String, serde_json::Value>>(&format!("/nodes/{}/{}/{vmid}/config", r.node, r.r#type)).await {
+                Ok(c) => cards.push(Card { node: r.node.clone(), vmid, name: r.name.clone().unwrap_or_default(), container: r.r#type == "lxc", running: r.status == "running", macs: macs(&c) }),
+                Err(e) => {
+                    log::warn!("network cards of {vmid}: {e}");
+                    whole = false;
+                }
+            }
+        }
+        Ok((cards, whole))
+    }
+
+    /// What a machine is, before it is deleted.
+    pub async fn config(&self, node: &str, vmid: u32) -> Result<Config, Error> {
+        let c: HashMap<String, serde_json::Value> = self.get(&format!("/nodes/{node}/qemu/{vmid}/config")).await?;
+        let on = |k: &str| c.get(k).is_some_and(|v| v.as_u64() == Some(1) || v.as_str() == Some("1"));
+        let disk = |k: &str| ["scsi", "virtio", "sata", "ide", "unused"].iter().any(|p| k.strip_prefix(p).is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())));
+        let mut disks: Vec<String> = c.iter().filter(|(k, _)| disk(k)).filter_map(|(k, v)| Some((k, v.as_str()?))).filter(|(_, v)| !v.contains("media=cdrom")).filter_map(|(k, v)| Some(format!("{k} on {}", v.split_once(':')?.0))).collect();
+        disks.sort();
+        Ok(Config { name: c.get("name").and_then(|n| n.as_str()).unwrap_or_default().into(), macs: macs(&c), disks, protected: on("protection"), template: on("template") })
+    }
+
+    /// Deletes a machine that is off, with its disks, and takes it out of backup jobs. Its
+    /// backups stay.
+    pub async fn delete(&self, node: &str, vmid: u32) -> Result<(), Error> {
+        self.ask(reqwest::Method::DELETE, node, &format!("qemu/{vmid}?purge=1"), &[], 900).await
+    }
+
     /// The MAC address of the first network card of a machine.
     pub async fn mac(&self, node: &str, vmid: u32) -> Result<String, Error> {
         let config: HashMap<String, serde_json::Value> = self.get(&format!("/nodes/{node}/qemu/{vmid}/config")).await?;
-        let net = config.get("net0").and_then(|n| n.as_str()).unwrap_or_default();
-        let mac = |v: &&str| v.len() == 17 && v.split(':').count() == 6 && v.chars().all(|c| c == ':' || c.is_ascii_hexdigit());
-        let found = net.split(',').filter_map(|p| p.split_once('=')).map(|(_, v)| v).find(mac);
-        found.map(String::from).ok_or_else(|| Error::Refused("The machine has no network card.".into()))
+        config.get("net0").and_then(mac_in).ok_or_else(|| Error::Refused("The machine has no network card.".into()))
     }
 
     /// Reads something about the node.
