@@ -21,7 +21,7 @@ jobs:
         with:
           cache-on-failure: true
       - name: Test
-        run: cargo test --locked --lib
+        run: cargo test --locked --lib --bin crawlspace
       - name: Build
         run: cargo build --locked --release --bin crawlspace --example pictures
       - name: Draw the windows
