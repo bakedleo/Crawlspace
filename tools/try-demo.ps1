@@ -24,10 +24,10 @@ function Shot($name) {
 }
 $auto = [System.Windows.Automation.AutomationElement]
 $p = Start-Process $Exe "--demo" -PassThru
-function Find($name) {
+function Find($name, $tries = 20) {
   $of = New-Object System.Windows.Automation.PropertyCondition($auto::ProcessIdProperty, $p.Id)
   $is = New-Object System.Windows.Automation.PropertyCondition($auto::NameProperty, $name)
-  for ($n = 0; $n -lt 20; $n++) {
+  for ($n = 0; $n -lt $tries; $n++) {
     foreach ($w in $auto::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, $of)) {
       $e = $w.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $is)
       if ($e) { return $e }
@@ -45,6 +45,16 @@ function Press($name) {
   else { throw "cannot press: $name" }
   Start-Sleep -Milliseconds 700
 }
+function Type($name, $text) {
+  $is = New-Object System.Windows.Automation.AndCondition(
+    (New-Object System.Windows.Automation.PropertyCondition($auto::ProcessIdProperty, $p.Id)),
+    (New-Object System.Windows.Automation.PropertyCondition($auto::NameProperty, $name)),
+    (New-Object System.Windows.Automation.PropertyCondition($auto::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)))
+  $e = $auto::RootElement.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $is)
+  if (-not $e) { throw "no text box: $name" }
+  $e.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($text)
+  Start-Sleep -Milliseconds 300
+}
 try {
   Start-Sleep 3
   Shot "1-start"
@@ -58,6 +68,28 @@ try {
   Shot "5-ssh-keys"
   Press "Connections"
   Shot "6-connections"
+  Press "Ubuntu Servers"
+  Shot "6-ubuntu-servers"
+  Press "Virtual Machines"
+  Press "New Virtual Machine"
+  Start-Sleep 1
+  Shot "8-new-machine"
+  Press "Create"                # nothing filled in yet: says what is missing
+  Shot "8-new-machine-empty"
+  Type "Name" "photo-server"
+  Type "Reserved Address" "192.168.1.23"
+  Press "Processor Affinity"
+  Press "Processor 4"
+  Press "Processor 5"
+  Shot "8-new-machine-filled"
+  Press "Create"
+  Start-Sleep 1
+  Shot "9-making"
+  [void](Find "photo-server Is Ready" 80)
+  Shot "9-made"
+  Press "Close"
+  [void](Find "photo-server")   # in the list
+  Shot "9-list"
   # a click on the tray icon, as Windows reports it
   $tray = [W]::FindWindowW("CrawlspaceTray", "CrawlspaceTray")
   if ($tray -eq [IntPtr]::Zero) { throw "no tray window" }

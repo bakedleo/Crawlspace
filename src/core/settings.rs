@@ -2,6 +2,7 @@
 //! account by the app; this module only holds the shape, the defaults and the file handling.
 
 use crate::core::appearance::Appearance;
+use crate::core::create::Setup;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -27,6 +28,8 @@ pub struct Settings {
     pub connections: Vec<Connection>,
     /// The user of the Ubuntu servers, for SSH.
     pub ssh_user: String,
+    /// What every new Ubuntu server gets.
+    pub setup: Setup,
     pub appearance: Appearance,
 }
 
@@ -88,15 +91,38 @@ pub fn split_token(pasted: &str) -> Result<(String, String), &'static str> {
     }
 }
 
-/// What the token may do. Later versions of the app need more; the command can be run again.
-const RIGHTS: &str = "VM.Audit,VM.PowerMgmt,VM.GuestAgent.Audit,Sys.Audit,Datastore.Audit";
+/// What the token may do: see machines and change their state, and make new ones.
+const RIGHTS: &str = "VM.Audit,VM.PowerMgmt,VM.GuestAgent.Audit,Sys.Audit,Datastore.Audit,\
+VM.Allocate,VM.Config.Disk,VM.Config.CPU,VM.Config.Memory,VM.Config.Network,VM.Config.HWType,VM.Config.Options,VM.Config.Cloudinit,\
+Datastore.AllocateSpace,Datastore.AllocateTemplate,Sys.AccessNetwork,SDN.Use";
 
-/// The command for the Proxmox shell. It makes (or updates) a role and a user, and a new token
-/// with `suffix` in its name, and shows the token as one line to copy.
-pub fn proxmox_command(suffix: &str) -> String {
+/// The one thing that Proxmox lets only root do. The app's key for the Proxmox server starts this
+/// script, whatever it asks for, and the script takes nothing but this one request.
+/// (No single quotes in it: the command puts each line in a pair.)
+const AFFINITY_SCRIPT: &str = r#"#!/bin/bash
+# Made by Crawlspace. Sets which processors a machine runs on, and nothing else.
+[[ "$SSH_ORIGINAL_COMMAND" =~ ^affinity\ ([1-9][0-9]{2,8})\ ([0-9][0-9,-]{0,199}|all)$ ]] || { echo "not allowed" >&2; exit 2; }
+id=${BASH_REMATCH[1]}; cpus=${BASH_REMATCH[2]}
+f=$(echo /etc/pve/nodes/*/qemu-server/$id.conf)
+[ -f "$f" ] || { echo "no machine $id" >&2; exit 3; }
+node=${f#/etc/pve/nodes/}
+set -- --affinity "$cpus"; [ "$cpus" = all ] && set -- --delete affinity
+exec pvesh set "/nodes/${node%%/*}/qemu/$id/config" "$@""#;
+
+/// The command for the Proxmox shell. It makes (or updates) a role and a user, lets `key` (one
+/// line of a public key) set processor affinity, makes a new token with `suffix` in its name, and
+/// shows the token as one line to copy.
+pub fn proxmox_command(suffix: &str, key: &str) -> String {
+    let script = AFFINITY_SCRIPT.lines().map(|l| format!("'{l}'")).collect::<Vec<_>>().join(" ");
+    let key = key.trim().replace('\'', "");
+    // the part that is the key itself, without its kind and comment
+    let bare = key.split_whitespace().nth(1).unwrap_or(&key).to_string();
     format!(
         "pveum role add Crawlspace --privs \"{RIGHTS}\" 2>/dev/null || pveum role modify Crawlspace --privs \"{RIGHTS}\"; \
          pveum user add crawlspace@pve 2>/dev/null; \
+         printf '%s\\n' {script} > /usr/local/sbin/crawlspace-affinity; chmod 755 /usr/local/sbin/crawlspace-affinity; \
+         mkdir -p -m 700 /root/.ssh; grep -qsF '{bare}' /root/.ssh/authorized_keys || \
+         printf '\\n%s\\n' 'restrict,command=\"/usr/local/sbin/crawlspace-affinity\" {key}' >> /root/.ssh/authorized_keys; \
          pveum acl modify / --users crawlspace@pve --roles Crawlspace && \
          pveum user token add crawlspace@pve app-{suffix} --privsep 0 --output-format json | \
          perl -MJSON -0ne '$t = decode_json($_); print qq(\\n), $t->{{q(full-tokenid)}}, q(=), $t->{{value}}, qq(\\n\\n)'"
@@ -127,10 +153,50 @@ mod tests {
 
     #[test]
     fn command_shows_the_token_as_one_line() {
-        let c = proxmox_command("1a2b");
+        let c = proxmox_command("1a2b", "ssh-ed25519 AAAAkey crawlspace\n");
         assert!(c.contains("app-1a2b --privsep 0"));
         assert!(c.ends_with(r"print qq(\n), $t->{q(full-tokenid)}, q(=), $t->{value}, qq(\n\n)'"), "{c}");
         assert!(!c.contains('\n'));
+    }
+
+    /// Runs the command in a folder of its own, with made-up Proxmox programs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_command_and_its_script_work() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        let dir = std::env::temp_dir().join(format!("crawlspace-command-{}", std::process::id()));
+        let d = dir.to_str().unwrap();
+        for sub in ["bin", "usr/local/sbin", "etc/pve/nodes/pve2/qemu-server"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        std::fs::write(dir.join("etc/pve/nodes/pve2/qemu-server/104.conf"), "").unwrap();
+        for name in ["pveum", "pvesh"] {
+            let f = dir.join("bin").join(name);
+            std::fs::write(&f, format!("#!/bin/bash\necho {name} \"$@\" >> {d}/calls\n")).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let here = |s: &str| s.replace("/usr/local", &format!("{d}/usr/local")).replace("/root/", &format!("{d}/root/")).replace("/etc/pve", &format!("{d}/etc/pve"));
+        let path = format!("{d}/bin:{}", std::env::var("PATH").unwrap());
+        // twice: the key must be there once
+        for _ in 0..2 {
+            Command::new("bash").args(["-c", &here(&proxmox_command("1a2b", "ssh-ed25519 AAAAkey crawlspace\n"))]).env("PATH", &path).output().unwrap();
+        }
+        let keys = std::fs::read_to_string(dir.join("root/.ssh/authorized_keys")).unwrap();
+        assert_eq!(keys, format!("\nrestrict,command=\"{d}/usr/local/sbin/crawlspace-affinity\" ssh-ed25519 AAAAkey crawlspace\n"));
+        let ask = |what: &str| {
+            let _ = std::fs::remove_file(dir.join("calls"));
+            let o = Command::new(dir.join("usr/local/sbin/crawlspace-affinity")).env("PATH", &path).env("SSH_ORIGINAL_COMMAND", what).output().unwrap();
+            (o.status.code().unwrap(), std::fs::read_to_string(dir.join("calls")).unwrap_or_default())
+        };
+        let ok = |args: &str| (0, format!("pvesh set /nodes/pve2/qemu/104/config {args}\n").replace("/etc/pve", &format!("{d}/etc/pve")));
+        assert_eq!(ask("affinity 104 0,4-7"), ok("--affinity 0,4-7"));
+        assert_eq!(ask("affinity 104 all"), ok("--delete affinity"));
+        assert_eq!(ask("affinity 999 1"), (3, String::new()));
+        for bad in ["", "reboot", "affinity 104 1; reboot", "affinity 104 $(reboot)", "affinity 104 1\nreboot", "affinity ../1 1", " affinity 104 1"] {
+            assert_eq!(ask(bad), (2, String::new()), "{bad}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

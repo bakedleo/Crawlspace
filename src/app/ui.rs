@@ -2,12 +2,14 @@
 //! the UI thread; network work runs in tokio tasks that report back with `push`.
 
 use crate::app::{sys, theme, tray, view};
-use crate::{Look, Machines, MainWindow, PanelWindow, SshRow};
+use crate::{Look, Machines, MainWindow, NewWindow, PanelWindow, SshRow};
 use crawlspace::core::appearance::{ThemeMode, DEFAULT_SCHEME};
+use crawlspace::core::create::{self, Place};
 use crawlspace::core::icon::ICONS;
 use crawlspace::core::machines::{self, overview, Action, Host, Link, Progress, Reading};
 use crawlspace::core::settings::{clean_address, proxmox_command, split_token, Connection, Settings};
 use crawlspace::core::ssh::{self, KeyState};
+use crawlspace::net::create::{make, Making};
 use crawlspace::net::proxmox::{Client, Error};
 use crawlspace::net::tls::PinState;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
@@ -31,6 +33,9 @@ pub enum Cmd {
     Acted(String, u32, Action, Result<(), Error>),
     KeyChecked(String, KeyState),
     KeyMade(Result<(), String>),
+    /// What the servers offer for a new machine, or why there is nothing.
+    Places(Result<Vec<Place>, String>),
+    Making(Box<Making>),
     Click(Click),
 }
 
@@ -57,6 +62,17 @@ pub enum Click {
     Icon(i32),
     Link(String),
     Logs,
+    SetupEdited,
+    NewMachine,
+    PickedPlace,
+    PickedOther,
+    Core(i32),
+    CopyMac,
+    Create,
+    CloseNew,
+    Again,
+    StartOver,
+    OpenMade,
 }
 
 thread_local! {
@@ -128,6 +144,11 @@ struct App {
     key_error: String,
     main: Option<MainWindow>,
     panel: Option<PanelWindow>,
+    new: Option<NewWindow>,
+    places: Vec<Place>,
+    making: Option<Making>,
+    /// The connection of the server that `making` is about.
+    making_on: String,
     panel_shown: Option<Instant>,
     panel_hidden: Option<Instant>,
     editing: String,
@@ -141,6 +162,7 @@ impl App {
         let mut settings = if demo { Settings::default() } else { Settings::load(&file) };
         if demo {
             settings.ssh_user = "alex".into();
+            settings.setup.time_zone = "Europe/Amsterdam".into();
         }
         theme::set_appearance(&settings.appearance);
         let mut app = App {
@@ -157,6 +179,10 @@ impl App {
             key_error: String::new(),
             main: None,
             panel: None,
+            new: None,
+            places: vec![],
+            making: None,
+            making_on: String::new(),
             panel_shown: None,
             panel_hidden: None,
             editing: String::new(),
@@ -343,6 +369,10 @@ impl App {
             view::look(&w.global::<Look>(), &p, icon);
             w.invoke_set_scheme(p.dark);
         }
+        if let Some(w) = &self.new {
+            view::look(&w.global::<Look>(), &p, icon);
+            w.invoke_set_scheme(p.dark);
+        }
         tray::icon_changed();
         self.style_frames();
     }
@@ -352,7 +382,7 @@ impl App {
     fn style_frames(&self) {
         let p = theme::palette();
         let mut done = true;
-        if let Some(w) = self.main.as_ref().map(|w| w.window()).filter(|w| w.is_visible()) {
+        for w in [self.main.as_ref().map(|w| w.window()), self.new.as_ref().map(|w| w.window())].into_iter().flatten().filter(|w| w.is_visible()) {
             view::set_widget_accent(w, p.accent);
             match hwnd_of(w) {
                 Some(h) => {
@@ -395,6 +425,9 @@ impl App {
         w.set_page(page);
         w.set_autostart(!self.demo && sys::autostart_enabled());
         w.set_ssh_user(self.settings.ssh_user.as_str().into());
+        w.set_time_zone(self.settings.setup.time_zone.as_str().into());
+        w.set_packages(self.settings.setup.packages.as_str().into());
+        w.set_security_updates(self.settings.setup.security_updates);
         view::appearance(w, &self.settings.appearance);
         self.show_state();
         self.restyle();
@@ -404,8 +437,175 @@ impl App {
         }
         self.restyle();
         bring_to_front(self.main.as_ref().unwrap().window());
-        if page == 1 {
-            self.check_keys();
+        match page {
+            1 => self.check_keys(),
+            6 => self.show_keys(),
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------ a new machine
+
+    fn open_new(&mut self) {
+        self.hide_panel();
+        if self.new.is_none() {
+            let w = match NewWindow::new() {
+                Ok(w) => w,
+                Err(e) => return log::error!("window for a new machine: {e}"),
+            };
+            w.global::<Look>().set_icon_font(sys::icon_face().into());
+            wire_new(&w);
+            self.new = Some(w);
+        }
+        // a form that is open, or a machine that is not done, stays as it is
+        let open = self.new.as_ref().is_some_and(|w| w.window().is_visible());
+        if !open && self.making.as_ref().map_or(true, |m| m.finished()) {
+            self.new_form();
+        }
+        self.restyle();
+        if let Err(e) = self.new.as_ref().unwrap().show() {
+            log::error!("window for a new machine: {e}");
+        }
+        self.restyle();
+        bring_to_front(self.new.as_ref().unwrap().window());
+    }
+
+    /// An empty form, once the servers have said what they offer.
+    fn new_form(&mut self) {
+        let Some(w) = &self.new else { return };
+        self.making = None;
+        w.set_steps(ModelRc::default());
+        w.set_name(SharedString::new());
+        w.set_address(SharedString::new());
+        w.set_message(SharedString::new());
+        w.set_affinity(false);
+        w.set_mac(create::mac_of(random()).into());
+        w.set_waiting("Asking your servers what they offer…".into());
+        if self.demo {
+            return push(Cmd::Places(Ok(create::demo_places())));
+        }
+        let asked: Vec<(String, String, Arc<Client>)> =
+            self.hosts.iter().filter(|h| h.link == Link::Connected).filter_map(|h| Some((h.id.clone(), h.name.clone(), self.runs.get(&h.id)?.client.clone()))).collect();
+        self.rt.spawn(async move {
+            let mut places = vec![];
+            let mut why = "No server is connected. See the Connections page.".to_string();
+            for (id, name, client) in asked {
+                match client.places(&id, &name).await {
+                    Ok(p) => places.extend(p),
+                    Err(e) => {
+                        log::warn!("{id}: what it offers: {e}");
+                        why = format!("{name}: {}", e.for_people());
+                    }
+                }
+            }
+            push(Cmd::Places(if places.is_empty() { Err(why) } else { Ok(places) }));
+        });
+    }
+
+    fn on_places(&mut self, r: Result<Vec<Place>, String>) {
+        let Some(w) = &self.new else { return };
+        match r {
+            Ok(places) => {
+                self.places = places;
+                w.set_places(view::strings(self.places.iter().map(|p| p.label.clone())));
+                w.set_place(0);
+                w.set_waiting(SharedString::new());
+                self.picked_place();
+            }
+            Err(why) => w.set_waiting(why.into()),
+        }
+    }
+
+    fn place(&self) -> Option<(&NewWindow, &Place)> {
+        let w = self.new.as_ref()?;
+        Some((w, self.places.get(w.get_place().max(0) as usize)?))
+    }
+
+    fn picked_place(&self) {
+        if let Some((w, p)) = self.place() {
+            view::place(w, p, &self.settings.ssh_user);
+        }
+    }
+
+    fn create(&mut self) {
+        let Some((w, p)) = self.place() else { return };
+        let key = match sys::public_key().and_then(|k| std::fs::read_to_string(k).ok()) {
+            _ if self.demo => "ssh-ed25519 AAAA crawlspace".to_string(),
+            k => k.unwrap_or_default().trim().to_string(),
+        };
+        let plan = view::plan(w, p, &self.settings.ssh_user, &key, &self.settings.setup);
+        let names: Vec<String> = self.hosts.iter().filter(|h| h.id == p.host).flat_map(|h| h.reading.machines.iter().map(|m| m.name.clone())).collect();
+        let mut problem = plan.problem(p, &names);
+        if w.get_affinity() && plan.affinity.is_empty() {
+            problem = problem.or(Some("Pick the processors it may run on, or turn Processor Affinity off.".into()));
+        }
+        let mut affinity_key = String::new();
+        if !self.demo && problem.is_none() && !plan.affinity.is_empty() {
+            match sys::affinity_key() {
+                Ok((file, _)) => affinity_key = file.to_string_lossy().into_owned(),
+                Err(e) => {
+                    log::error!("key for affinity: {e}");
+                    problem = Some("Windows could not make the key that sets the affinity. The log says why.".into());
+                }
+            }
+        }
+        w.set_message(problem.clone().unwrap_or_default().into());
+        if problem.is_some() {
+            return;
+        }
+        let server = self.hosts.iter().find(|h| h.id == p.host).map(|h| h.address.clone()).unwrap_or_default();
+        let m = Making { plan, image_storage: p.image_storage.clone().unwrap_or_default(), server, affinity_key, vmid: None, done: 0, failed: None };
+        self.making_on = p.host.clone();
+        self.go_on(m);
+    }
+
+    /// Does the steps that are left.
+    fn go_on(&mut self, mut m: Making) {
+        m.failed = None;
+        self.making = Some(m.clone());
+        self.show_making();
+        if self.demo {
+            return demo_step(m);
+        }
+        let Some(run) = self.runs.get(&self.making_on) else { return };
+        let client = run.client.clone();
+        self.rt.spawn(make(m, client, Arc::new(sys::WindowsSsh), |m| push(Cmd::Making(Box::new(m)))));
+    }
+
+    fn show_making(&self) {
+        if let (Some(w), Some(m)) = (&self.new, &self.making) {
+            let server = self.hosts.iter().find(|h| h.id == self.making_on).map_or("the server", |h| h.name.as_str());
+            view::making(w, m, server);
+        }
+    }
+
+    fn on_making(&mut self, m: Making) {
+        if let Some(run) = self.runs.get(&self.making_on) {
+            run.wake.notify_one();
+        }
+        if m.finished() {
+            if let Some(t) = ssh::target(&m.plan.user, &m.plan.address).filter(|_| m.plan.is_ubuntu()) {
+                self.keys.insert(t, KeyState::Works);
+            }
+            let (demo, on) = (self.demo, self.making_on.clone());
+            if let Some(h) = self.host(&on).filter(|_| demo) {
+                machines::demo_made(h, &m.plan);
+            }
+        }
+        self.making = Some(m);
+        self.show_making();
+        self.show_state();
+    }
+
+    fn open_made(&mut self) {
+        let Some(m) = &self.making else { return };
+        if let (false, Some(vmid)) = (m.plan.is_ubuntu(), m.vmid) {
+            return self.on_click(Click::Console(self.making_on.clone(), vmid));
+        }
+        if let Some(t) = ssh::target(&m.plan.user, &m.plan.address).filter(|_| !self.demo) {
+            if let Err(e) = sys::powershell(&ssh::open_script(&t)) {
+                log::error!("PowerShell: {e}");
+            }
         }
     }
 
@@ -598,7 +798,7 @@ impl App {
     }
 
     fn show_keys(&self) {
-        let Some(w) = self.main.as_ref().filter(|w| w.get_page() == 1) else { return };
+        let Some(w) = self.main.as_ref().filter(|w| matches!(w.get_page(), 1 | 6)) else { return };
         let key = sys::public_key();
         w.set_has_key(key.is_some() || self.demo);
         if self.demo {
@@ -667,6 +867,9 @@ impl App {
                         w.set_c_copied(false);
                         w.set_key_copied(false);
                     }
+                    if let Some(w) = &self.new {
+                        w.set_copied(false);
+                    }
                 }
                 if self.runs.is_empty() {
                     self.show_state();
@@ -696,6 +899,8 @@ impl App {
                 };
                 self.check_keys();
             }
+            Cmd::Places(r) => self.on_places(r),
+            Cmd::Making(m) => self.on_making(*m),
             Cmd::Click(c) => self.on_click(c),
         }
     }
@@ -719,8 +924,10 @@ impl App {
                 let _ = slint::quit_event_loop();
             }
             Click::PageShown(page) => {
-                if page == 1 {
-                    self.check_keys();
+                match page {
+                    1 => self.check_keys(),
+                    6 => self.show_keys(),
+                    _ => {}
                 }
             }
             Click::Edit(id) => self.edit(&id),
@@ -741,14 +948,20 @@ impl App {
             }
             Click::CopyCommand => {
                 let suffix = format!("{:04x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() & 0xffff));
-                match sys::copy_text(&proxmox_command(&suffix)) {
+                let key = if self.demo { Ok("ssh-ed25519 AAAA crawlspace-affinity".to_string()) } else { sys::affinity_key().map(|(_, public)| public) };
+                match key.and_then(|k| sys::copy_text(&proxmox_command(&suffix, &k))) {
                     Ok(()) => {
                         if let Some(w) = &self.main {
                             w.set_c_copied(true);
                         }
                         self.copied();
                     }
-                    Err(e) => log::error!("clipboard: {e}"),
+                    Err(e) => {
+                        log::error!("command for the server: {e}");
+                        if let Some(w) = &self.main {
+                            w.set_c_message("The command could not be copied. The log says why.".into());
+                        }
+                    }
                 }
             }
             Click::Save => {
@@ -809,6 +1022,56 @@ impl App {
                 }
             }
             Click::Link(to) => sys::open_url(&to),
+            Click::SetupEdited => {
+                if let Some(w) = &self.main {
+                    let s = &mut self.settings.setup;
+                    s.time_zone = w.get_time_zone().trim().into();
+                    s.packages = w.get_packages().trim().into();
+                    s.security_updates = w.get_security_updates();
+                    w.set_setup_message(s.problem().unwrap_or_default().into());
+                }
+                self.save();
+            }
+            Click::NewMachine => self.open_new(),
+            Click::PickedPlace => self.picked_place(),
+            Click::PickedOther => {
+                if let Some((w, p)) = self.place() {
+                    view::place_details(w, p, &self.settings.ssh_user);
+                }
+            }
+            Click::Core(i) => {
+                use slint::Model;
+                if let Some(w) = &self.new {
+                    let cores = w.get_cores();
+                    if let Some(on) = cores.row_data(i as usize) {
+                        cores.set_row_data(i as usize, !on);
+                    }
+                }
+            }
+            Click::CopyMac => {
+                if let Some(w) = &self.new {
+                    match sys::copy_text(&w.get_mac()) {
+                        Ok(()) => {
+                            w.set_copied(true);
+                            self.copied();
+                        }
+                        Err(e) => log::error!("clipboard: {e}"),
+                    }
+                }
+            }
+            Click::Create => self.create(),
+            Click::CloseNew => {
+                if let Some(w) = &self.new {
+                    let _ = w.hide();
+                }
+            }
+            Click::Again => {
+                if let Some(m) = self.making.clone().filter(|m| m.failed.is_some()) {
+                    self.go_on(m);
+                }
+            }
+            Click::StartOver => self.new_form(),
+            Click::OpenMade => self.open_made(),
             Click::Logs => sys::open_url(&sys::data_dir().to_string_lossy()),
         }
     }
@@ -827,7 +1090,39 @@ fn click(c: Click) {
     push(Cmd::Click(c));
 }
 
+/// The demo takes a moment for each step.
+fn demo_step(mut m: Making) {
+    slint::Timer::single_shot(Duration::from_millis(1200), move || {
+        m.done += 1;
+        m.vmid = Some(m.vmid.unwrap_or(104));
+        push(Cmd::Making(Box::new(m.clone())));
+        if !m.finished() {
+            demo_step(m);
+        }
+    });
+}
+
+/// Three bytes that nobody chose.
+fn random() -> [u8; 3] {
+    use std::hash::{BuildHasher, Hasher};
+    let n = std::collections::hash_map::RandomState::new().build_hasher().finish().to_le_bytes();
+    [n[0], n[1], n[2]]
+}
+
+fn wire_new(w: &NewWindow) {
+    w.on_picked_place(|| click(Click::PickedPlace));
+    w.on_picked_other(|| click(Click::PickedOther));
+    w.on_toggled_core(|i| click(Click::Core(i)));
+    w.on_copy_mac(|| click(Click::CopyMac));
+    w.on_create(|| click(Click::Create));
+    w.on_cancel(|| click(Click::CloseNew));
+    w.on_again(|| click(Click::Again));
+    w.on_start_over(|| click(Click::StartOver));
+    w.on_open(|| click(Click::OpenMade));
+}
+
 fn wire_machines(m: &Machines) {
+    m.on_create(|| click(Click::NewMachine));
     m.on_act(|id, vmid, a| click(Click::Act(id.into(), vmid as u32, a)));
     m.on_ssh(|id, vmid| click(Click::Ssh(id.into(), vmid as u32)));
     m.on_console(|id, vmid| click(Click::Console(id.into(), vmid as u32)));
@@ -849,6 +1144,7 @@ fn wire_main(w: &MainWindow) {
     w.on_save_appearance(|| click(Click::Appearance));
     w.on_pick_icon(|i| click(Click::Icon(i)));
     w.on_open_link(|to| click(Click::Link(to.into())));
+    w.on_setup_edited(|| click(Click::SetupEdited));
     w.on_open_logs(|| click(Click::Logs));
 }
 

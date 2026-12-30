@@ -2,6 +2,7 @@
 
 pub mod core {
     pub mod appearance;
+    pub mod create;
     pub mod icon;
     pub mod machines;
     pub mod settings;
@@ -9,6 +10,7 @@ pub mod core {
 }
 
 pub mod net {
+    pub mod create;
     pub mod proxmox;
     pub mod tls;
 }

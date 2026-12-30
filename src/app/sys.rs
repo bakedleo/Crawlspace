@@ -301,6 +301,41 @@ pub fn ssh_quiet(args: &[String]) -> Result<(bool, String)> {
     Ok((out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned()))
 }
 
+/// Windows' ssh, for making a machine.
+pub struct WindowsSsh;
+
+impl crawlspace::net::create::Ssh for WindowsSsh {
+    fn run(&self, args: &[String], input: &str) -> std::io::Result<crawlspace::net::create::Said> {
+        use std::process::Stdio;
+        let mut c = Command::new(openssh("ssh.exe")).args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).creation_flags(CREATE_NO_WINDOW).spawn()?;
+        if let Some(mut i) = c.stdin.take() {
+            // (ssh that ended already says why itself)
+            let _ = i.write_all(input.as_bytes());
+        }
+        let out = c.wait_with_output()?;
+        Ok(crawlspace::net::create::Said { code: out.status.code(), messages: String::from_utf8_lossy(&out.stderr).into_owned() })
+    }
+
+    fn forget(&self, address: &str) {
+        let r = Command::new(openssh("ssh-keygen.exe")).args(["-R", address]).stdin(std::process::Stdio::null()).creation_flags(CREATE_NO_WINDOW).output();
+        if let Err(e) = r {
+            log::warn!("ssh-keygen: {e}");
+        }
+    }
+}
+
+/// The key that may set processor affinity on the Proxmox servers and nothing else: its file, and
+/// the public half as one line. Made at first use.
+pub fn affinity_key() -> Result<(PathBuf, String)> {
+    let file = config_dir().join("affinity_key");
+    let public = file.with_extension("pub");
+    if !file.exists() || !public.exists() {
+        let _ = std::fs::remove_file(&file);
+        new_key(&file, "crawlspace-affinity")?;
+    }
+    Ok((file, std::fs::read_to_string(public)?.trim().to_string()))
+}
+
 /// The public key of this PC that ssh uses by itself, if there is one.
 pub fn public_key() -> Option<PathBuf> {
     let dir = PathBuf::from(std::env::var_os("USERPROFILE")?).join(".ssh");
@@ -316,7 +351,11 @@ pub fn make_key() -> Result<()> {
         // never over a key that is there
         return Err(anyhow!("{} exists, but its .pub file does not", file.display()));
     }
-    let out = Command::new(openssh("ssh-keygen.exe")).args(["-q", "-t", "ed25519", "-N", "", "-C", "crawlspace", "-f"]).arg(&file).stdin(std::process::Stdio::null()).creation_flags(CREATE_NO_WINDOW).output()?;
+    new_key(&file, "crawlspace")
+}
+
+fn new_key(file: &std::path::Path, comment: &str) -> Result<()> {
+    let out = Command::new(openssh("ssh-keygen.exe")).args(["-q", "-t", "ed25519", "-N", "", "-C", comment, "-f"]).arg(file).stdin(std::process::Stdio::null()).creation_flags(CREATE_NO_WINDOW).output()?;
     if out.status.success() {
         Ok(())
     } else {

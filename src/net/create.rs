@@ -1,0 +1,301 @@
+//! Makes a virtual machine, step by step: Proxmox makes and starts it, and over SSH it gets the
+//! standard setup. After a failure the same `Making` goes on where it stopped.
+
+use crate::core::create::{image_file, image_url, ranges, setup_script, Plan, Step, System, NO_PACKAGES, WRONG_MACHINE};
+use crate::core::ssh;
+use crate::net::proxmox::{Client, Error};
+use reqwest::Method;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// How ssh ended and what it said.
+pub struct Said {
+    /// None when it was stopped.
+    pub code: Option<i32>,
+    pub messages: String,
+}
+
+/// Windows' ssh. A test puts something else here.
+pub trait Ssh: Send + Sync {
+    /// Runs ssh with this on its standard input, and waits for its end.
+    fn run(&self, args: &[String], input: &str) -> std::io::Result<Said>;
+    /// Forgets the key of the server that was at this address before.
+    fn forget(&self, address: &str);
+}
+
+/// A machine that is being made.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Making {
+    pub plan: Plan,
+    /// Where a downloaded image goes, and the address of the Proxmox server.
+    pub image_storage: String,
+    pub server: String,
+    /// The file of the key that may set affinity.
+    pub affinity_key: String,
+    /// Its number, once it exists.
+    pub vmid: Option<u32>,
+    /// How many of its steps are done.
+    pub done: usize,
+    /// Why it stopped, for the user.
+    pub failed: Option<String>,
+}
+
+impl Making {
+    pub fn finished(&self) -> bool {
+        self.done == self.plan.steps().len()
+    }
+
+    pub fn running(&self) -> bool {
+        !self.finished() && self.failed.is_none()
+    }
+}
+
+/// Carries out the steps that are left, and reports after each change.
+pub async fn make(mut m: Making, client: Arc<Client>, shell: Arc<dyn Ssh>, report: impl Fn(Making)) {
+    m.failed = None;
+    report(m.clone());
+    let steps = m.plan.steps();
+    // nothing of ours can be there before the machine is started
+    if m.plan.is_ubuntu() && steps[m.done] <= Step::Start && answers(&m.plan.address).await {
+        m.failed = Some(format!("Something at {} answers already. Reserve another address for this machine.", m.plan.address));
+        return report(m);
+    }
+    while m.done < steps.len() {
+        let step = steps[m.done];
+        match run(&mut m, step, &client, &shell).await {
+            Ok(()) => m.done += 1,
+            Err(why) => {
+                m.failed = Some(why);
+                return report(m);
+            }
+        }
+        report(m.clone());
+    }
+}
+
+async fn answers(address: &str) -> bool {
+    matches!(tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect((address, 22))).await, Ok(Ok(_)))
+}
+
+fn told(step: Step, e: Error) -> String {
+    log::warn!("new machine, {step:?}: {e}");
+    match (&e, step) {
+        (Error::NotAllowed, _) => "The token lacks a right. On the Connections page copy the command and run it on this server again, then try again.".into(),
+        (Error::Refused(_), Step::Download) => "The server could not download Ubuntu. The log says why.".into(),
+        (Error::NoAnswer, _) => "The server does not answer.".into(),
+        _ => e.for_people().into(),
+    }
+}
+
+async fn run(m: &mut Making, step: Step, client: &Client, shell: &Arc<dyn Ssh>) -> Result<(), String> {
+    let plan = m.plan.clone();
+    let node = plan.node.as_str();
+    let proxmox = |e: Error| told(step, e);
+    let version = match &plan.system {
+        System::Ubuntu(v) => v.as_str(),
+        System::Iso(_) => "",
+    };
+    let image = format!("{}:import/{}", m.image_storage, image_file(version));
+    match step {
+        Step::Download => {
+            if client.volumes(node, &m.image_storage, "import").await.map_err(proxmox)?.contains(&image) {
+                return Ok(());
+            }
+            let form = [("content", "import".to_string()), ("filename", image_file(version)), ("url", image_url(version))];
+            client.ask(Method::POST, node, &format!("storage/{}/download-url", m.image_storage), &form, 3600).await.map_err(proxmox)
+        }
+        Step::Make => {
+            let vmid = client.free_number().await.map_err(proxmox)?;
+            let config = plan.config(vmid, plan.is_ubuntu().then_some(image.as_str()));
+            client.ask(Method::POST, node, "qemu", &config, 3600).await.map_err(proxmox)?;
+            m.vmid = Some(vmid);
+            log::info!("made machine {vmid} on {node}");
+            Ok(())
+        }
+        Step::Size => {
+            let form = [("disk", "scsi0".to_string()), ("size", format!("{}G", plan.disk_gb))];
+            client.ask(Method::PUT, node, &format!("qemu/{}/resize", number(m)?), &form, 600).await.map_err(proxmox)
+        }
+        Step::Affinity => {
+            let args = ssh::affinity_args(&m.server, &m.affinity_key, number(m)?, &ranges(&plan.affinity)).ok_or("The address of this server can't be used for SSH.")?;
+            let said = talk(shell, args, String::new()).await?;
+            if said.code == Some(0) {
+                return Ok(());
+            }
+            log::warn!("affinity: {:?} {}", said.code, said.messages);
+            Err(match ssh::key_state(false, &said.messages) {
+                ssh::KeyState::NotThere => "The server does not let Crawlspace set the affinity yet. On the Connections page copy the command and run it on this server again, then try again.",
+                ssh::KeyState::HostChanged => "The server has another SSH key than before. Open SSH to it once to see how to forget the old one.",
+                ssh::KeyState::NoAnswer | ssh::KeyState::Works => "The server did not set the affinity. The log says why.",
+            }
+            .into())
+        }
+        Step::Start => client.ask(Method::POST, node, &format!("qemu/{}/status/start", number(m)?), &[], 600).await.map_err(proxmox),
+        Step::Wait => {
+            // it is new, so a key known for this address is of a machine that is gone
+            let (s, address) = (shell.clone(), plan.address.clone());
+            let _ = tokio::task::spawn_blocking(move || s.forget(&address)).await;
+            let target = target(&plan)?;
+            let mut last = String::new();
+            for _ in 0..120 {
+                if answers(&plan.address).await {
+                    let said = talk(shell, ssh::run_args(&target, "exit"), String::new()).await?;
+                    if said.code == Some(0) {
+                        return Ok(());
+                    }
+                    last = said.messages;
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            log::warn!("no way in: {last}");
+            Err(if last.is_empty() {
+                format!("Nothing answers at {}. Check in UniFi that this address is reserved for {}, restart the machine, and try again.", plan.address, plan.mac)
+            } else {
+                "It answers, but does not let this PC in. If your SSH key has a passphrase, the Windows key agent must hold it.".into()
+            })
+        }
+        Step::SetUp => {
+            let said = talk(shell, ssh::run_args(&target(&plan)?, "sudo -n bash -s"), setup_script(&plan)).await?;
+            if said.code == Some(0) {
+                return Ok(());
+            }
+            let end: Vec<&str> = said.messages.lines().rev().take(12).collect();
+            log::warn!("setup ended with {:?}: {}", said.code, end.into_iter().rev().collect::<Vec<_>>().join("\n"));
+            Err(match said.code {
+                Some(WRONG_MACHINE) => format!("Another machine answers at {}, so nothing was changed on it. Check the reservation in UniFi.", plan.address),
+                Some(NO_PACKAGES) => "Ubuntu could not install the packages. Check their names on the Ubuntu Servers page and the machine’s way to the internet.".into(),
+                _ => "The setup did not finish. The log says why.".into(),
+            })
+        }
+    }
+}
+
+fn number(m: &Making) -> Result<u32, String> {
+    m.vmid.ok_or_else(|| "The machine is not there.".into())
+}
+
+fn target(p: &Plan) -> Result<String, String> {
+    ssh::target(&p.user, &p.address).ok_or_else(|| "The user or the address can't be used for SSH.".into())
+}
+
+async fn talk(shell: &Arc<dyn Ssh>, args: Vec<String>, input: String) -> Result<Said, String> {
+    let shell = shell.clone();
+    match tokio::task::spawn_blocking(move || shell.run(&args, &input)).await {
+        Ok(Ok(said)) => Ok(said),
+        other => {
+            log::error!("ssh: {:?}", other.map(|r| r.map(|_| ())));
+            Err("Windows could not start ssh. It is the optional feature called OpenSSH Client.".into())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::create::tests::plan;
+    use crate::net::proxmox::tests::server;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Shell {
+        asked: Mutex<Vec<String>>,
+        code: Mutex<i32>,
+    }
+
+    impl Ssh for Shell {
+        fn run(&self, args: &[String], input: &str) -> std::io::Result<Said> {
+            self.asked.lock().unwrap().push(format!("{} <{}", args[args.len() - 2..].join(" "), input.lines().count()));
+            Ok(Said { code: Some(*self.code.lock().unwrap()), messages: "root@x: Permission denied (publickey).".into() })
+        }
+        fn forget(&self, address: &str) {
+            self.asked.lock().unwrap().push(format!("forget {address}"));
+        }
+    }
+
+    fn making() -> Making {
+        Making { plan: plan(), image_storage: "local".into(), server: "192.168.1.10:8006".into(), affinity_key: "key".into(), vmid: None, done: 0, failed: None }
+    }
+
+    type Asked = Arc<Mutex<Vec<String>>>;
+
+    async fn proxmox(asked: Asked, images: &'static str) -> Arc<Client> {
+        Arc::new(
+            server(move |line, text| {
+                let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
+                if !line.contains("/tasks/") {
+                    asked.lock().unwrap().push(format!("{line} {body}").trim().to_string());
+                }
+                let data = match line {
+                    l if l.contains("/tasks/") => r#"{"status":"stopped","exitstatus":"OK"}"#,
+                    l if l.contains("content=import") => images,
+                    "GET /cluster/nextid" => r#""104""#,
+                    _ => r#""UPID:pve:1:2:3:x:104:y:""#,
+                };
+                (200, format!(r#"{{"data":{data}}}"#))
+            })
+            .await,
+        )
+    }
+
+    /// Does one step, as `make` would.
+    async fn step(m: &mut Making, s: Step, c: &Client, shell: &Arc<Shell>) -> Result<(), String> {
+        let shell: Arc<dyn Ssh> = shell.clone();
+        run(m, s, c, &shell).await
+    }
+
+    #[tokio::test]
+    async fn proxmox_is_asked_in_the_right_order() {
+        let asked = Asked::default();
+        let c = proxmox(asked.clone(), "[]").await;
+        let shell = Arc::new(Shell::default());
+        let mut m = making();
+        for s in [Step::Download, Step::Make, Step::Size, Step::Affinity, Step::Start, Step::SetUp] {
+            assert_eq!(step(&mut m, s, &c, &shell).await, Ok(()));
+        }
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked[0], "GET /nodes/pve/storage/local/content?content=import");
+        assert_eq!(asked[1], "POST /nodes/pve/storage/local/download-url content=import&filename=crawlspace-ubuntu-26.04.qcow2&url=https%3A%2F%2Fcloud-images.ubuntu.com%2Freleases%2F26.04%2Frelease%2Fubuntu-26.04-server-cloudimg-amd64.img");
+        assert_eq!(asked[2], "GET /cluster/nextid");
+        assert!(asked[3].starts_with("POST /nodes/pve/qemu vmid=104&name=photo-server&") && asked[3].contains("&sshkeys=ssh-ed25519%2520AAAA%252B%252F%253D%2520crawlspace"), "{}", asked[3]);
+        assert_eq!(asked[4], "PUT /nodes/pve/qemu/104/resize disk=scsi0&size=60G");
+        assert_eq!(asked[5], "POST /nodes/pve/qemu/104/status/start");
+        let ssh = shell.asked.lock().unwrap();
+        assert_eq!(ssh[0], "root@192.168.1.10 affinity 104 4-7 <0");
+        assert!(ssh[1].starts_with("alex@192.168.1.23 sudo -n bash -s <1"));
+    }
+
+    #[tokio::test]
+    async fn an_image_that_is_there_is_not_downloaded_again() {
+        let asked = Asked::default();
+        let c = proxmox(asked.clone(), r#"[{"volid":"local:import/crawlspace-ubuntu-26.04.qcow2"}]"#).await;
+        assert_eq!(step(&mut making(), Step::Download, &c, &Arc::default()).await, Ok(()));
+        assert_eq!(asked.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failure_stops_it_and_it_goes_on_from_there() {
+        let asked = Asked::default();
+        let c = proxmox(asked.clone(), "[]").await;
+        let shell = Arc::new(Shell::default());
+        *shell.code.lock().unwrap() = 255;
+        let iso = Making { plan: Plan { system: System::Iso("local:iso/x.iso".into()), ..plan() }, ..making() };
+        let last = Mutex::new(iso.clone());
+        make(iso, c.clone(), shell.clone(), |m| *last.lock().unwrap() = m).await;
+        let m = last.lock().unwrap().clone();
+        assert_eq!((m.done, m.vmid), (1, Some(104)));
+        assert!(m.failed.as_ref().unwrap().contains("Connections"));
+        *shell.code.lock().unwrap() = 0;
+        make(m, c, shell, |m| *last.lock().unwrap() = m).await;
+        assert!(last.lock().unwrap().finished());
+        // the machine was made once
+        assert_eq!(asked.lock().unwrap().iter().filter(|a| a.starts_with("POST /nodes/pve/qemu vmid")).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn another_machine_at_the_address_is_left_alone() {
+        let shell = Arc::new(Shell::default());
+        *shell.code.lock().unwrap() = WRONG_MACHINE;
+        let c = proxmox(Asked::default(), "[]").await;
+        assert!(step(&mut making(), Step::SetUp, &c, &shell).await.unwrap_err().contains("Another machine"));
+    }
+}

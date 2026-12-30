@@ -1,10 +1,12 @@
 //! What the windows show, made from what the app knows. No Windows calls here: examples/pictures.rs
 //! draws the same windows into picture files.
 
-use crate::{ConnectionRow, HostRow, IconTile, Look, MachineRow, Machines, MainWindow};
+use crate::{ConnectionRow, HostRow, IconTile, Look, MachineRow, Machines, MainWindow, NewWindow, StepRow};
 use crawlspace::core::appearance::{Appearance, Palette, ThemeMode};
 use crawlspace::core::icon::{icon_style, render_icon, IconStyle, ICONS};
-use crawlspace::core::machines::{overview, Dot, Host, Link, Progress};
+use crawlspace::core::create::{Place, Plan, Setup, System};
+use crawlspace::core::machines::{overview, size, Dot, Host, Link, Progress};
+use crawlspace::net::create::Making;
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedPixelBuffer, SharedString, VecModel};
 
 pub fn rgb(c: u32) -> slint::Color {
@@ -16,8 +18,8 @@ pub fn icon_image(i: &IconStyle, size: u32) -> Image {
     Image::from_rgba8(SharedPixelBuffer::clone_from_slice(&px, size, size))
 }
 
-pub fn strings(v: impl Iterator<Item = &'static str>) -> ModelRc<SharedString> {
-    ModelRc::new(VecModel::from(v.map(SharedString::from).collect::<Vec<_>>()))
+pub fn strings(v: impl Iterator<Item = impl Into<SharedString>>) -> ModelRc<SharedString> {
+    ModelRc::new(VecModel::from(v.map(Into::into).collect::<Vec<_>>()))
 }
 
 /// The colors and the icon of a window.
@@ -137,4 +139,91 @@ pub fn appearance(w: &MainWindow, a: &Appearance) {
     let icon = icon_style(&a.icon);
     w.set_icon_index(ICONS.iter().position(|i| i.id == icon.id).unwrap_or(0) as i32);
     w.set_tray_preview(icon_image(icon, (16.0_f32 * w.window().scale_factor()).round() as u32));
+}
+
+// ---------------------------------------------------------------- the window for a new machine
+
+/// Offers what the picked server has. (Its place in the list is `w.get_place()`.)
+pub fn place(w: &NewWindow, p: &Place, user: &str) {
+    w.set_systems(strings(p.systems().iter().map(|s| s.label())));
+    w.set_system(0);
+    w.set_storages(strings(p.storages.iter().map(|s| format!("{}, {} free", s.name, size(s.free)))));
+    w.set_storage(0);
+    w.set_networks(strings(p.networks.iter().map(|n| n.label())));
+    w.set_network(0);
+    let memory = (p.memory >> 30).max(1) as i32;
+    w.set_memory_max(memory);
+    w.set_memory(w.get_memory().min(memory));
+    w.set_cpus_max(p.cpus as i32);
+    w.set_cpus(w.get_cpus().min(p.cpus as i32));
+    w.set_cpus_hint(format!("{} has {}", p.label, p.cpus).into());
+    w.set_cores(ModelRc::new(VecModel::from(vec![false; p.cpus as usize])));
+    place_details(w, p, user);
+}
+
+/// The lines that depend on the picked system and storage.
+pub fn place_details(w: &NewWindow, p: &Place, user: &str) {
+    let storage = p.storages.get(w.get_storage().max(0) as usize).map_or(0, |s| s.free);
+    w.set_place_free(format!("{} memory and {} storage free", size(p.memory_free), size(storage)).into());
+    let ubuntu = matches!(p.systems().get(w.get_system().max(0) as usize), Some(System::Ubuntu(_)));
+    w.set_ubuntu(ubuntu);
+    w.set_system_hint(match (ubuntu, user) {
+        (true, "") => "With the standard setup".into(),
+        (true, u) => format!("With the standard setup, user {u}").into(),
+        _ => "You install it yourself, in the console".into(),
+    });
+}
+
+/// What the user picked. (`Plan::problem` finds what is missing.)
+pub fn plan(w: &NewWindow, p: &Place, user: &str, key: &str, setup: &Setup) -> Plan {
+    let at = |i: i32| i.max(0) as usize;
+    let cores = w.get_cores();
+    let picked = cores.iter().enumerate().filter(|(_, on)| *on).map(|(i, _)| i as u32);
+    Plan {
+        name: w.get_name().trim().into(),
+        node: p.node.clone(),
+        system: p.systems().swap_remove(at(w.get_system()).min(p.systems().len() - 1)),
+        storage: p.storages.get(at(w.get_storage())).map(|s| s.name.clone()).unwrap_or_default(),
+        disk_gb: w.get_disk().max(1) as u32,
+        memory_gb: w.get_memory().max(1) as u32,
+        cpus: w.get_cpus().max(1) as u32,
+        affinity: if w.get_affinity() { picked.collect() } else { vec![] },
+        network: p.networks.get(at(w.get_network())).cloned().unwrap_or(crawlspace::core::create::Network { bridge: String::new(), vlan: None }),
+        mac: w.get_mac().into(),
+        address: w.get_address().trim().into(),
+        user: user.into(),
+        key: key.into(),
+        setup: setup.clone(),
+    }
+}
+
+/// How far a machine is.
+pub fn making(w: &NewWindow, m: &Making, server: &str) {
+    let name = &m.plan.name;
+    w.set_made_title(match (&m.failed, m.finished()) {
+        (Some(_), _) => format!("{name} Is Not Ready"),
+        (_, true) => format!("{name} Is Ready"),
+        _ => format!("Making {name}"),
+    }.into());
+    w.set_made_text(match (&m.failed, m.finished()) {
+        (Some(_), _) if m.vmid.is_some() => format!("The machine stays on {server} as it is."),
+        (Some(_), _) => "Nothing was made yet.".into(),
+        (_, true) if m.plan.is_ubuntu() => format!("It is at {}. If its updates need a restart, it is back in a minute.", m.plan.address),
+        (_, true) => "Its installer is waiting for you in the console.".into(),
+        _ => "You can close this window, but leave Crawlspace running until this is done.".into(),
+    }.into());
+    let rows = m.plan.steps().into_iter().enumerate().map(|(i, s)| {
+        let now = i == m.done;
+        let (dot, text) = match (i < m.done, now, m.failed.is_some()) {
+            (true, ..) => (Dot::Good, "Done"),
+            (_, true, true) => (Dot::Problem, "Problem"),
+            (_, true, _) => (Dot::Busy, "Working…"),
+            _ => (Dot::Idle, "Waiting"),
+        };
+        StepRow { title: s.title(&m.plan).into(), hint: if now && m.failed.is_none() { s.hint() } else { "" }.into(), state: dot as i32, state_text: text.into() }
+    });
+    w.set_steps(ModelRc::new(VecModel::from(rows.collect::<Vec<_>>())));
+    w.set_failed(m.failed.as_deref().unwrap_or_default().into());
+    w.set_finished(m.finished());
+    w.set_can_ssh(m.plan.is_ubuntu());
 }

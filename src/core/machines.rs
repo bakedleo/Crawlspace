@@ -310,6 +310,20 @@ pub fn demo_done(host: &mut Host, vmid: u32, a: Action) {
     }
 }
 
+/// The demo's new machine, as if it had been made.
+pub fn demo_made(host: &mut Host, p: &crate::core::create::Plan) {
+    let ubuntu = p.is_ubuntu();
+    host.reading.machines.push(Machine {
+        vmid: host.reading.machines.iter().map(|m| m.vmid).max().unwrap_or(100) + 1,
+        node: p.node.clone(),
+        name: p.name.clone(),
+        running: true,
+        cpus: p.cpus,
+        memory: p.memory_gb as u64 * GB as u64,
+        guest: Guest { address: ubuntu.then(|| p.address.clone()), system: ubuntu.then(|| p.system.label()), linux: ubuntu },
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

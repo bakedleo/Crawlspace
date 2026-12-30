@@ -1,0 +1,176 @@
+// The window that makes a new virtual machine: what it should be, then how far it is.
+import { Button, ComboBox, LineEdit, SpinBox, Switch, Palette } from "std-widgets.slint";
+import { Look, Icon, Ic, SettingCard, SectionTitle, Card, Page, Gap, Mid, Hint, RowCard } from "shared.slint";
+
+export struct StepRow { title: string, hint: string, state: int, state-text: string }
+
+// One processor of the server, to pick or not.
+component Core inherits Rectangle {
+    in property <int> number;
+    in property <bool> on;
+    callback toggled();
+    width: 32px;
+    height: 30px;
+    border-radius: 4px;
+    background: root.on ? Look.accent : ta.has-hover ? Look.nav-hover : transparent;
+    border-width: fs.has-focus ? 2px : 1px;
+    border-color: fs.has-focus ? Look.text : root.on ? Look.accent : Look.text-faint;
+    accessible-role: checkbox;
+    accessible-label: "Processor " + root.number;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    accessible-action-default => { root.toggled(); }
+    fs := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") { root.toggled(); return accept; }
+            return reject;
+        }
+    }
+    ta := TouchArea { clicked => { root.toggled(); } }
+    Text { text: root.number; font-size: 12px; color: root.on ? (Look.dark ? black : white) : Look.text; }
+}
+
+component Cores inherits Rectangle {
+    in property <[bool]> picked;
+    callback toggled(int);
+    property <int> columns: max(1, floor((self.width + 4px) / 36px));
+    height: ceil(root.picked.length / root.columns) * 34px - 4px;
+    for on[i] in root.picked: Core {
+        x: mod(i, root.columns) * 36px;
+        y: floor(i / root.columns) * 34px;
+        number: i;
+        on: on;
+        toggled => { root.toggled(i); }
+    }
+}
+
+component Line inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> description;
+    in property <string> icon;
+    spacing: 16px;
+    Icon { text: root.icon; width: 20px; font-size: 18px; }
+    VerticalLayout {
+        horizontal-stretch: 1;
+        alignment: center;
+        spacing: 2px;
+        Text { text: root.title; font-size: 14px; color: Look.text; }
+        if root.description != "": Text { text: root.description; font-size: 12px; color: Look.text-dim; wrap: word-wrap; }
+    }
+    Mid { @children }
+}
+
+export component NewWindow inherits Window {
+    changed width => { Look.window-width = self.width + 210px; }
+    init => { Look.window-width = self.width + 210px; }
+    title: "New Virtual Machine";
+    preferred-width: 700px;
+    preferred-height: 880px;
+    min-width: 560px;
+    min-height: 420px;
+    background: Look.page;
+    public function set-scheme(dark: bool) { Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
+
+    // while the servers are asked what they offer, and when none offers anything
+    in property <string> waiting;
+    in-out property <string> name;
+    in property <[string]> places;
+    in-out property <int> place;
+    in property <string> place-free;
+    in property <[string]> systems;
+    in-out property <int> system;
+    in property <string> system-hint;
+    in property <bool> ubuntu: true;
+    in property <[string]> storages;
+    in-out property <int> storage;
+    in-out property <int> disk: 32;
+    in-out property <int> memory: 4;
+    in property <int> memory-max: 64;
+    in-out property <int> cpus: 2;
+    in property <int> cpus-max: 16;
+    in property <string> cpus-hint;
+    in-out property <bool> affinity;
+    in property <[bool]> cores;
+    in property <[string]> networks;
+    in-out property <int> network;
+    in property <string> mac;
+    in property <bool> copied;
+    in-out property <string> address;
+    in property <string> message;
+    // another server or storage was picked
+    callback picked-place();
+    callback picked-other();
+    callback toggled-core(int);
+    callback copy-mac();
+    callback create();
+    callback cancel();
+
+    // after Create
+    in property <[StepRow]> steps;
+    in property <string> made-title;
+    in property <string> made-text;
+    in property <string> failed;
+    in property <bool> finished;
+    in property <bool> can-ssh;
+    callback again();
+    callback start-over();
+    callback open();
+
+    if root.waiting != "": Page {
+        title: "New Virtual Machine";
+        Hint { text: root.waiting; font-size: 14px; }
+    }
+    if root.waiting == "" && root.steps.length > 0: Page {
+        title: root.made-title;
+        Hint { text: root.made-text; }
+        Gap { }
+        for s in root.steps: RowCard { icon: s.state == 0 ? Ic.check : ""; title: s.title; sub: s.hint; state: s.state; state-text: s.state-text; }
+        if root.failed != "": Text { text: root.failed; color: Look.bad; wrap: word-wrap; }
+        HorizontalLayout {
+            padding-top: 8px;
+            spacing: 8px;
+            alignment: end;
+            if root.failed != "": Button { text: "Start Over"; clicked => { root.start-over(); } }
+            Button { text: "Close"; clicked => { root.cancel(); } }
+            if root.failed != "": Button { text: "Try Again"; primary: true; clicked => { root.again(); } }
+            if root.finished: Button { text: root.can-ssh ? "Open SSH" : "Open Console"; primary: true; clicked => { root.open(); } }
+        }
+    }
+    if root.waiting == "" && root.steps.length == 0: Page {
+        title: "New Virtual Machine";
+        SettingCard { icon: Ic.tag; title: "Name"; description: "Also its name on the network"; fill: true; LineEdit { accessible-label: "Name"; placeholder-text: "photo-server"; text <=> root.name; } }
+        SettingCard { icon: Ic.server; title: "Server"; description: root.place-free; fill: true; ComboBox { accessible-label: "Server"; model: root.places; current-index <=> root.place; selected => { root.picked-place(); } } }
+        SettingCard { icon: Ic.desktop; title: "System"; description: root.system-hint; fill: true; ComboBox { accessible-label: "System"; model: root.systems; current-index <=> root.system; selected => { root.picked-other(); } } }
+        Gap { }
+        SectionTitle { text: "Hardware"; }
+        SettingCard { icon: Ic.storage; title: "Disk Size (GB)"; description: root.ubuntu ? "Ubuntu uses all of it" : ""; control-width: 160px; fill: true; SpinBox { accessible-label: "Disk Size"; minimum: 8; maximum: 64000; value <=> root.disk; } }
+        if root.storages.length > 1: SettingCard { icon: Ic.storage; title: "Storage"; description: "Where the disk is kept"; fill: true; ComboBox { accessible-label: "Storage"; model: root.storages; current-index <=> root.storage; selected => { root.picked-other(); } } }
+        SettingCard { icon: Ic.resize; title: "Memory (GB)"; control-width: 160px; fill: true; SpinBox { accessible-label: "Memory"; minimum: 1; maximum: root.memory-max; value <=> root.memory; } }
+        Card {
+            VerticalLayout {
+                padding-left: 18px;
+                padding-right: 18px;
+                padding-top: 14px;
+                padding-bottom: 14px;
+                spacing: 12px;
+                Line { icon: Ic.wrench; title: "Processors"; description: root.cpus-hint; SpinBox { accessible-label: "Processors"; width: 160px; minimum: 1; maximum: root.cpus-max; value <=> root.cpus; } }
+                Line { title: "Processor Affinity"; description: root.affinity ? "Runs only on the picked ones" : "Runs on any of them"; Switch { accessible-label: "Processor Affinity"; checked <=> root.affinity; } }
+                if root.affinity: HorizontalLayout { padding-left: 36px; Cores { picked: root.cores; toggled(i) => { root.toggled-core(i); } } }
+            }
+        }
+        Gap { }
+        SectionTitle { text: "Network"; }
+        if root.networks.length > 1: SettingCard { icon: Ic.plug; title: "Bridge"; description: "What most machines of this server use comes first"; fill: true; ComboBox { accessible-label: "Bridge"; model: root.networks; current-index <=> root.network; } }
+        SettingCard { icon: Ic.globe; title: "MAC Address"; description: root.mac + ". Reserve an address for it in UniFi"; control-width: 160px; Button { text: root.copied ? "Copied" : "Copy"; accessible-label: "Copy MAC Address"; clicked => { root.copy-mac(); } } }
+        if root.ubuntu: SettingCard { icon: Ic.link; title: "Reserved Address"; description: "Crawlspace looks for the machine here"; fill: true; LineEdit { accessible-label: "Reserved Address"; placeholder-text: "192.168.1.23"; text <=> root.address; } }
+        if root.message != "": Text { text: root.message; color: Look.bad; wrap: word-wrap; }
+        HorizontalLayout {
+            padding-top: 8px;
+            spacing: 8px;
+            alignment: end;
+            Button { text: "Cancel"; clicked => { root.cancel(); } }
+            Button { text: "Create"; primary: true; clicked => { root.create(); } }
+        }
+    }
+}

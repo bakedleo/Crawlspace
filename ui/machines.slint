@@ -14,6 +14,8 @@ export global Machines {
     callback act(string, int, int);
     callback ssh(string, int);
     callback console(string, int);
+    // the window for a new machine
+    callback create();
 }
 
 component PowerButton inherits Rectangle {
@@ -161,6 +163,8 @@ export component MachinesPage inherits Page {
     in-out property <int> ask;
     callback connections();
     title: "Virtual Machines";
+    action: Machines.hosts.length > 0 ? "New Virtual Machine" : "";
+    act => { Machines.create(); }
     if Machines.hosts.length == 0: Card {
         HorizontalLayout {
             padding: 18px;
@@ -219,6 +223,7 @@ export component PanelWindow inherits Window {
                     Text { text: "Crawlspace"; font-size: 15px; font-weight: 600; color: Look.text; }
                     HorizontalLayout { alignment: start; State { state: Machines.state; text: Machines.state-text; } }
                 }
+                if Machines.hosts.length > 0: Mid { IconButton { icon: Ic.add; label: "New Virtual Machine"; clicked => { Machines.create(); } } }
                 Mid { IconButton { icon: Ic.gear; label: "Settings"; clicked => { root.settings(); } } }
                 Mid { IconButton { icon: Ic.power; label: "Quit Crawlspace"; clicked => { root.quit(); } } }
             }

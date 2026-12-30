@@ -1,6 +1,7 @@
 //! The Proxmox VE API, as far as the app uses it: read the machines, change their state.
 //! It signs in with an API token, whose role holds only the rights needed.
 
+use crate::core::create::{Network, Place, Storage};
 use crate::core::machines::{Action, Guest, Machine, Reading};
 use crate::net::tls::{pinned_config, PinState};
 use serde::de::DeserializeOwned;
@@ -64,8 +65,30 @@ struct Resource {
     shared: u8,
     mem: u64,
     maxmem: u64,
+    maxcpu: f64,
     disk: u64,
     maxdisk: u64,
+}
+
+/// One entry of /nodes/{node}/storage.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct StorageInfo {
+    storage: String,
+    content: String,
+    active: u8,
+    enabled: u8,
+    avail: u64,
+}
+
+#[derive(Deserialize)]
+struct Volume {
+    volid: String,
+}
+
+#[derive(Deserialize)]
+struct Bridge {
+    iface: String,
 }
 
 /// One entry of /nodes/{node}/qemu.
@@ -282,9 +305,20 @@ impl Client {
 
     /// Asks for the change and waits until Proxmox is done with it.
     pub async fn act(&self, node: &str, vmid: u32, action: Action) -> Result<(), Error> {
-        let task: String = self.send(self.http.post(format!("{}/nodes/{node}/qemu/{vmid}/status/{}", self.base, action.verb()))).await?;
+        self.ask(reqwest::Method::POST, node, &format!("qemu/{vmid}/status/{}", action.verb()), &[], 600).await
+    }
+
+    /// Starts something that Proxmox does as a task on the node, and waits until it is done, for
+    /// that many seconds at most.
+    pub(crate) async fn ask(&self, method: reqwest::Method, node: &str, path: &str, form: &[(&str, String)], limit: u64) -> Result<(), Error> {
+        let mut req = self.http.request(method, format!("{}/nodes/{node}/{path}", self.base));
+        if !form.is_empty() {
+            req = req.form(form);
+        }
+        let task: String = self.send(req).await?;
+        let end = tokio::time::Instant::now() + Duration::from_secs(limit);
         // (the id of a task has colons, which are fine in a path)
-        for _ in 0..600 {
+        while tokio::time::Instant::now() < end {
             let s: TaskStatus = match self.get(&format!("/nodes/{node}/tasks/{task}/status")).await {
                 Ok(s) => s,
                 Err(Error::NoAnswer) => {
@@ -302,6 +336,79 @@ impl Client {
         }
         Err(Error::NoAnswer)
     }
+
+    /// A number for a new machine.
+    pub(crate) async fn free_number(&self) -> Result<u32, Error> {
+        let n: serde_json::Value = self.get("/cluster/nextid").await?;
+        n.as_u64().or_else(|| n.as_str()?.parse().ok()).map(|n| n as u32).ok_or_else(|| Error::Refused("no free number".into()))
+    }
+
+    pub(crate) async fn volumes(&self, node: &str, storage: &str, content: &str) -> Result<Vec<String>, Error> {
+        let v: Vec<Volume> = self.get(&format!("/nodes/{node}/storage/{storage}/content?content={content}")).await?;
+        Ok(v.into_iter().map(|v| v.volid).collect())
+    }
+
+    /// What each node offers for a new machine. `host` and `name` are those of the connection.
+    pub async fn places(&self, host: &str, name: &str) -> Result<Vec<Place>, Error> {
+        let all: Vec<Resource> = self.get("/cluster/resources").await?;
+        let nodes: Vec<&Resource> = all.iter().filter(|x| x.r#type == "node" && x.status == "online").collect();
+        let mut out = vec![];
+        for n in &nodes {
+            let node = &n.node;
+            let stores: Vec<StorageInfo> = self.get(&format!("/nodes/{node}/storage?enabled=1")).await?;
+            let stores: Vec<&StorageInfo> = stores.iter().filter(|s| s.active == 1 && s.enabled == 1).collect();
+            // (Proxmox 9.2 split "images" into parts; "vm-vol" is the disks)
+            let with = |kinds: &'static [&'static str]| stores.iter().filter(move |s| s.content.split(',').any(|c| kinds.contains(&c.trim())));
+            let mut storages: Vec<Storage> = with(&["images", "vm-vol"]).map(|s| Storage { name: s.storage.clone(), free: s.avail }).collect();
+            storages.sort_by_key(|s| std::cmp::Reverse(s.free));
+            let image_storage = with(&["import"]).max_by_key(|s| (s.storage == "local", s.avail)).map(|s| s.storage.clone());
+            let images = match &image_storage {
+                Some(s) => self.volumes(node, s, "import").await?,
+                None => vec![],
+            };
+            let mut isos = vec![];
+            for s in with(&["iso"]) {
+                // (a storage that does not answer is no reason to offer nothing)
+                isos.extend(self.volumes(node, &s.storage, "iso").await.unwrap_or_default());
+            }
+            isos.retain(|v| v.to_lowercase().ends_with(".iso"));
+            out.push(Place {
+                host: host.into(),
+                label: if nodes.len() == 1 { name.into() } else { format!("{name}, {node}") },
+                node: node.clone(),
+                cpus: n.maxcpu.max(1.0) as u32,
+                memory: n.maxmem,
+                memory_free: n.maxmem.saturating_sub(n.mem),
+                storages,
+                networks: self.networks(node).await?,
+                image_storage,
+                images,
+                isos,
+            });
+        }
+        out.sort_by_cached_key(|p| p.label.to_lowercase());
+        Ok(out)
+    }
+
+    /// The bridges of the node, and the VLANs that its machines use on them; what most machines
+    /// use comes first, as a new one probably belongs beside them.
+    async fn networks(&self, node: &str) -> Result<Vec<Network>, Error> {
+        let bridges: Vec<Bridge> = self.get(&format!("/nodes/{node}/network?type=any_bridge")).await?;
+        let mut used: Vec<(Network, usize)> = bridges.into_iter().map(|b| (Network { bridge: b.iface, vlan: None }, 0)).collect();
+        let bridges: Vec<String> = used.iter().map(|(n, _)| n.bridge.clone()).collect();
+        let vms: Vec<Vm> = self.get(&format!("/nodes/{node}/qemu")).await?;
+        for vm in vms {
+            let Some(vmid) = vm.vmid.as_u64().or_else(|| vm.vmid.as_str()?.parse().ok()) else { continue };
+            let config: HashMap<String, serde_json::Value> = self.get(&format!("/nodes/{node}/qemu/{vmid}/config")).await?;
+            let Some(net) = config.get("net0").and_then(|n| Network::of(n.as_str()?)).filter(|n| bridges.contains(&n.bridge)) else { continue };
+            match used.iter_mut().find(|(n, _)| *n == net) {
+                Some((_, count)) => *count += 1,
+                None => used.push((net, 1)),
+            }
+        }
+        used.sort_by(|(a, m), (b, n)| n.cmp(m).then_with(|| a.label().cmp(&b.label())));
+        Ok(used.into_iter().map(|(n, _)| n).collect())
+    }
 }
 
 /// The address to reach a machine at: the first IPv4 one that is not its own loopback or one of
@@ -315,13 +422,13 @@ fn address_of(all: &[Interface]) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     /// A made-up Proxmox: answers each request with what `answer` returns for "GET /path".
-    async fn server(answer: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static) -> Client {
+    pub async fn server(answer: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static) -> Client {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/api2/json", l.local_addr().unwrap());
         let answer = Arc::new(answer);
@@ -332,6 +439,14 @@ mod tests {
                     let mut got = vec![];
                     let mut buf = [0u8; 4096];
                     while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match s.read(&mut buf).await {
+                            Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                            _ => return,
+                        }
+                    }
+                    let head = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                    let length = String::from_utf8_lossy(&got[..head]).to_lowercase().split("content-length: ").nth(1).and_then(|l| l.split("\r\n").next()?.parse().ok()).unwrap_or(0);
+                    while got.len() < head + length {
                         match s.read(&mut buf).await {
                             Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
                             _ => return,
@@ -388,6 +503,37 @@ mod tests {
         assert_eq!((m.vmid, m.running, m.cpus), (101, true, 4));
         assert_eq!(m.guest, Guest { address: Some("192.168.1.31".into()), system: Some("Ubuntu 26.04 LTS".into()), linux: true });
         assert!(!r.machines[1].running);
+    }
+
+    #[tokio::test]
+    async fn reads_what_a_node_offers() {
+        let c = server(|line, _| {
+            let body = match line {
+                "GET /cluster/resources" => r#"[{"type":"node","node":"a","status":"online","mem":10,"maxmem":100,"maxcpu":16},{"type":"node","node":"b","status":"offline"}]"#,
+                "GET /nodes/a/storage?enabled=1" => {
+                    r#"[{"storage":"local","content":"iso,vztmpl,import","active":1,"enabled":1,"avail":5},
+                    {"storage":"small","content":"images,rootdir","active":1,"enabled":1,"avail":7},
+                    {"storage":"big","content":"rootdir,vm-vol","active":1,"enabled":1,"avail":70},
+                    {"storage":"gone","content":"images","active":0,"enabled":1,"avail":700}]"#
+                }
+                "GET /nodes/a/storage/local/content?content=import" => r#"[{"volid":"local:import/crawlspace-ubuntu-26.04.qcow2","size":1}]"#,
+                "GET /nodes/a/storage/local/content?content=iso" => r#"[{"volid":"local:iso/debian.iso"},{"volid":"local:iso/tool.img"}]"#,
+                "GET /nodes/a/network?type=any_bridge" => r#"[{"iface":"vmbr0"},{"iface":"vmbr1"}]"#,
+                "GET /nodes/a/qemu" => r#"[{"vmid":1,"status":"stopped"},{"vmid":2,"status":"stopped"},{"vmid":3,"status":"stopped"}]"#,
+                "GET /nodes/a/qemu/3/config" => r#"{"net0":"virtio=X,bridge=vmbr1","cores":2}"#,
+                l if l.ends_with("/config") => r#"{"net0":"virtio=X,bridge=vmbr0,tag=2"}"#,
+                other => panic!("{other}"),
+            };
+            (200, format!(r#"{{"data":{body}}}"#))
+        })
+        .await;
+        let p = c.places("proxmox-1", "Attic").await.unwrap();
+        assert_eq!(p.len(), 1);
+        let p = &p[0];
+        assert_eq!((p.label.as_str(), p.cpus, p.memory_free), ("Attic", 16, 90));
+        assert_eq!(p.storages.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["big", "small"]);
+        assert_eq!(p.networks.iter().map(|n| n.label()).collect::<Vec<_>>(), ["vmbr0, VLAN 2", "vmbr1", "vmbr0"]);
+        assert_eq!((p.image_storage.as_deref(), p.images.len(), p.isos.len()), (Some("local"), 1, 1));
     }
 
     #[tokio::test]

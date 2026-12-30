@@ -7,19 +7,23 @@ A Windows tray app that looks after the virtual machines on your Proxmox servers
 - See the machines of one or more Proxmox servers, and start, shut down, restart or force them to stop
 - Open an SSH session in PowerShell with one click
 - Create an SSH key for the PC and put it on a server
+- Create a machine: pick its disk, memory, processors and the ones it runs on. Ubuntu gets your user, your key and the same standard setup every time; other systems start from an installer on the server
 - Light and dark, and 15 icons with matching colors
 
-Planned next: creating Ubuntu machines, updates and mounted shares, TrueNAS shares, and TrueNAS users and groups.
+Planned next: Ubuntu updates and mounted shares, TrueNAS shares, and TrueNAS users and groups.
 
 ## Try it
 
 Every build on the [Actions page](https://github.com/bakedleo/Crawlspace/actions) has a file named Crawlspace with the program in it. `crawlspace.exe --demo` shows it with made-up servers and saves nothing.
 
-To use it with your servers, open Connections and press Copy Command. The command makes a Proxmox user and a token with only the rights the app needs. It is written for Proxmox VE 9.
+To use it with your servers, open Connections and press Copy Command. The command makes a Proxmox user and a token with only the rights the app needs. It is written for Proxmox VE 9. After an update of the app, run it again if the app says that a right is missing.
+
+Creating Ubuntu machines also needs a storage that may hold system images: on the Proxmox web page, Datacenter > Storage, edit `local` and add Import to its content.
 
 ## How it keeps secrets
 
 - The token is encrypted for your Windows account, and never written to the log.
+- Processor affinity is the one thing Proxmox lets only root change. The command therefore also adds an SSH key of the app to the server, which can start one small script that sets affinity and nothing else. The key's file is in `%AppData%\Crawlspace`.
 - A server's certificate is remembered at first contact. If it changes, the app stops and says so.
 - The app never sees the password of a server. When it puts a key there, you type the password into `ssh` itself.
 

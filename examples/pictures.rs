@@ -9,8 +9,10 @@ slint::include_modules!();
 mod view;
 
 use crawlspace::core::appearance::palette;
+use crawlspace::core::create::{demo_places, mac_of};
 use crawlspace::core::icon::{icon_style, ICONS};
 use crawlspace::core::machines::{demo, Action, Link, Progress};
+use crawlspace::net::create::Making;
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, PlatformError, WindowAdapter, WindowEvent};
 use slint::{ComponentHandle, ModelRc, PhysicalSize, Rgb8Pixel, VecModel, Window};
@@ -100,6 +102,7 @@ fn main() {
             ("general", 3, &hosts, "", 0, 1040, 480),
             ("appearance", 4, &hosts, "", 0, 1040, 900),
             ("about", 5, &hosts, "", 0, 1040, 760),
+            ("ubuntu-servers", 6, &hosts, "", 0, 1040, 760),
             ("small", 0, &hosts, "attic/101", 0, 780, 480),
         ] {
             let w = MainWindow::new().unwrap();
@@ -115,6 +118,9 @@ fn main() {
             w.set_has_key(true);
             w.set_key_details("Ed25519, made 30 December 2026".into());
             w.set_ssh_user("alex".into());
+            w.set_time_zone("Europe/Amsterdam".into());
+            w.set_packages("curl htop".into());
+            w.set_security_updates(true);
             w.set_ssh_rows(ModelRc::new(VecModel::from(vec![
                 SshRow { host: "attic".into(), vmid: 101, name: "media-server".into(), details: "alex@192.168.1.21".into(), state: 0, state_text: "Key works".into(), can_put: false },
                 SshRow { host: "basement".into(), vmid: 102, name: "web".into(), details: "alex@192.168.1.32".into(), state: 3, state_text: "No key yet".into(), can_put: true },
@@ -135,6 +141,42 @@ fn main() {
             w.set_opened(opened.into());
             w.show().unwrap();
             shot.take(w.window(), 384, 560, dark, name);
+        }
+        for (name, width, height) in [("new-machine", 700, 1010), ("new-machine-small", 560, 600), ("making", 700, 880), ("making-failed", 700, 880), ("making-done", 700, 880)] {
+            let w = NewWindow::new().unwrap();
+            w.global::<Look>().set_icon_font(icon_font.as_str().into());
+            view::look(&w.global::<Look>(), &shot.palette(dark), &ICONS[0]);
+            w.invoke_set_scheme(dark);
+            let mut place = demo_places().remove(0);
+            if name == "new-machine-small" {
+                place.storages.push(crawlspace::core::create::Storage { name: "tank".into(), free: 900 << 30 });
+                w.set_message("There is a machine called photo-server already.".into());
+            }
+            w.set_places(view::strings(["Attic", "Basement"].into_iter()));
+            view::place(&w, &place, "alex");
+            w.set_name("photo-server".into());
+            w.set_disk(60);
+            w.set_memory(8);
+            w.set_cpus(4);
+            w.set_affinity(true);
+            w.set_cores(ModelRc::new(VecModel::from((0..16).map(|i| (4..8).contains(&i)).collect::<Vec<_>>())));
+            w.set_mac(mac_of([0x5e, 0x0a, 0x73]).into());
+            w.set_address("192.168.1.23".into());
+            if name.starts_with("making") {
+                let plan = view::plan(&w, &place, "alex", "key", &Default::default());
+                let done = plan.steps().len();
+                let mut m = Making { plan, image_storage: "local".into(), server: "192.168.1.10".into(), affinity_key: String::new(), vmid: Some(104), done, failed: None };
+                if name == "making" {
+                    m.done = 0;
+                } else if name == "making-failed" {
+                    m.done = 5;
+                    m.failed = Some("Nothing answers at 192.168.1.23. Check in UniFi that this address is reserved for BC:24:11:5E:0A:73, restart the machine, and try again.".into());
+                }
+                view::making(&w, &m, "Attic");
+            }
+            w.show().unwrap();
+            w.global::<Look>().set_window_width(width as f32 + 210.0);
+            shot.take(w.window(), width, height, dark, name);
         }
     }
 }

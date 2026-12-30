@@ -2,7 +2,8 @@
 import { Button, ComboBox, LineEdit, Switch, Palette } from "std-widgets.slint";
 import { Look, Icon, Ic, NavItem, Hint, PageTitle, SectionTitle, SettingCard, CreditCard, Card, StatusDot, Page, Gap, Mid, State, RowCard } from "shared.slint";
 import { Machines, MachinesPage, PanelWindow } from "machines.slint";
-export { Look, Machines, PanelWindow }
+import { NewWindow, StepRow } from "create.slint";
+export { Look, Machines, PanelWindow, NewWindow, StepRow }
 
 export struct IconTile { name: string, image: image }
 export struct ConnectionRow { id: string, name: string, details: string, state: int, state-text: string, problem: string, new-certificate: bool }
@@ -113,6 +114,35 @@ component KeysPage inherits Page {
         if r.can-put: Mid { Button { text: "Put Key on Server"; clicked => { root.put(r.host, r.vmid); } } }
         Mid { Button { text: "Open SSH"; enabled: root.user != "" && !root.user-bad; clicked => { Machines.ssh(r.host, r.vmid); } } }
     }
+}
+
+// The setup that every new Ubuntu server gets.
+component UbuntuPage inherits Page {
+    in-out property <string> user;
+    in property <bool> user-bad;
+    in property <bool> has-key;
+    in-out property <string> time-zone;
+    in-out property <string> packages;
+    in-out property <bool> security-updates;
+    in property <string> message;
+    callback edited();
+    callback user-edited();
+    callback keys();
+    title: "Ubuntu Servers";
+    SectionTitle { text: "Standard Setup"; }
+    Hint { text: "Every Ubuntu server that Crawlspace makes gets the same. Servers that exist are not changed."; }
+    SettingCard {
+        icon: Ic.person;
+        title: "User";
+        description: root.user-bad ? "Use small letters, digits, - and _ only." : "The same on every server. Signs in with your key, not a password";
+        fill: true;
+        LineEdit { accessible-label: "User"; placeholder-text: "alex"; text <=> root.user; edited => { root.user-edited(); } }
+    }
+    SettingCard { icon: Ic.key; title: "SSH Key"; description: root.has-key ? "The key of this PC" : "This PC has no key yet"; control-width: 120px; Button { text: root.has-key ? "Show" : "Create Key"; clicked => { root.keys(); } } }
+    SettingCard { icon: Ic.globe; title: "Time Zone"; description: "Leave it empty for UTC"; fill: true; LineEdit { accessible-label: "Time Zone"; placeholder-text: "Europe/Amsterdam"; text <=> root.time-zone; edited => { root.edited(); } } }
+    SettingCard { icon: Ic.download; title: "Extra Packages"; description: "The guest agent and NFS support are always there"; fill: true; LineEdit { accessible-label: "Extra Packages"; placeholder-text: "curl htop"; text <=> root.packages; edited => { root.edited(); } } }
+    SettingCard { icon: Ic.shield; title: "Install Security Updates by Itself"; description: "Every day, without a restart"; control-width: 120px; Switch { accessible-label: "Install Security Updates by Itself"; checked <=> root.security-updates; toggled => { root.edited(); } } }
+    if root.message != "": Text { text: root.message; color: Look.bad; wrap: word-wrap; }
 }
 
 component AppearancePage inherits Page {
@@ -247,7 +277,7 @@ export component MainWindow inherits Window {
     min-width: 780px;
     min-height: 480px;
     background: Look.page;
-    // 0 machines, 1 SSH keys, 2 connections, 3 general, 4 appearance, 5 about
+    // 0 machines, 1 SSH keys, 2 connections, 3 general, 4 appearance, 5 about, 6 Ubuntu servers
     in-out property <int> page;
     in property <bool> demo;
     // the machine that is open on the first page
@@ -282,6 +312,12 @@ export component MainWindow inherits Window {
     callback check-keys();
     callback page-shown(int);
     changed page => { root.page-shown(root.page); }
+
+    in-out property <string> time-zone;
+    in-out property <string> packages;
+    in-out property <bool> security-updates;
+    in property <string> setup-message;
+    callback setup-edited();
 
     in-out property <bool> autostart;
     callback set-autostart(bool);
@@ -324,6 +360,7 @@ export component MainWindow inherits Window {
                     }
                 }
                 NavItem { icon: Ic.desktop; text: "Virtual Machines"; selected: root.page == 0; clicked => { root.page = 0; } }
+                NavItem { icon: Ic.server; text: "Ubuntu Servers"; selected: root.page == 6; clicked => { root.page = 6; } }
                 NavItem { icon: Ic.key; text: "SSH Keys"; selected: root.page == 1; clicked => { root.page = 1; } }
                 NavItem { icon: Ic.plug; text: "Connections"; selected: root.page == 2; clicked => { root.page = 2; } }
                 NavItem { icon: Ic.gear; text: "General"; selected: root.page == 3; clicked => { root.page = 3; } }
@@ -383,6 +420,18 @@ export component MainWindow inherits Window {
                 tray-preview: root.tray-preview;
                 save-appearance => { root.save-appearance(); }
                 pick-icon(i) => { root.pick-icon(i); }
+            }
+            if root.page == 6: UbuntuPage {
+                user <=> root.ssh-user;
+                user-bad: root.ssh-user-bad;
+                has-key: root.has-key;
+                time-zone <=> root.time-zone;
+                packages <=> root.packages;
+                security-updates <=> root.security-updates;
+                message: root.setup-message;
+                edited => { root.setup-edited(); }
+                user-edited => { root.ssh-user-edited(); }
+                keys => { root.page = 1; }
             }
             if root.page == 5: AboutPage { version: root.version; open-link(to) => { root.open-link(to); } open-logs => { root.open-logs(); } }
         }

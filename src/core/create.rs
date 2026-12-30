@@ -1,0 +1,444 @@
+//! A new virtual machine: what a Proxmox node offers, what the user picked, and what that means
+//! for Proxmox and for Ubuntu. The steps are carried out in net/create.rs.
+
+use crate::core::ssh::valid_user;
+
+const GB: u64 = 1024 * 1024 * 1024;
+
+/// The Ubuntu versions that can be made: LTS only, newest first.
+pub const UBUNTU: [&str; 2] = ["26.04", "24.04"];
+
+pub fn image_url(version: &str) -> String {
+    format!("https://cloud-images.ubuntu.com/releases/{version}/release/ubuntu-{version}-server-cloudimg-amd64.img")
+}
+
+/// The name of the image on the Proxmox server. (It is a qcow2 file, and Proxmox goes by the ending.)
+pub fn image_file(version: &str) -> String {
+    format!("crawlspace-ubuntu-{version}.qcow2")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Storage {
+    pub name: String,
+    pub free: u64,
+}
+
+/// Where a machine is plugged in: a bridge of the node, with a VLAN or without one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Network {
+    pub bridge: String,
+    pub vlan: Option<u16>,
+}
+
+impl Network {
+    pub fn label(&self) -> String {
+        match self.vlan {
+            Some(v) => format!("{}, VLAN {v}", self.bridge),
+            None => self.bridge.clone(),
+        }
+    }
+
+    /// From a line such as "virtio=BC:24:11:00:00:01,bridge=vmbr0,tag=2".
+    pub fn of(net: &str) -> Option<Network> {
+        let part = |k: &str| net.split(',').find_map(|p| p.split_once('=').filter(|(a, _)| *a == k).map(|(_, v)| v));
+        Some(Network { bridge: part("bridge")?.into(), vlan: part("tag").and_then(|t| t.parse().ok()) })
+    }
+}
+
+/// One Proxmox node that can take a new machine.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Place {
+    /// The id of its connection.
+    pub host: String,
+    pub label: String,
+    pub node: String,
+    pub cpus: u32,
+    pub memory: u64,
+    pub memory_free: u64,
+    /// For the disks of machines; the one with the most room first.
+    pub storages: Vec<Storage>,
+    /// The one most machines use first.
+    pub networks: Vec<Network>,
+    /// Where a downloaded system image can go; none until the user allows it on a storage.
+    pub image_storage: Option<String>,
+    /// The images that are there, as "storage:import/file".
+    pub images: Vec<String>,
+    /// Installers on the server, as "storage:iso/file".
+    pub isos: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum System {
+    /// The version, such as "26.04".
+    Ubuntu(String),
+    /// An installer that is on the server.
+    Iso(String),
+}
+
+impl System {
+    pub fn label(&self) -> String {
+        match self {
+            System::Ubuntu(v) => format!("Ubuntu {v} LTS"),
+            System::Iso(volume) => volume.rsplit('/').next().unwrap_or(volume).to_string(),
+        }
+    }
+}
+
+impl Place {
+    pub fn systems(&self) -> Vec<System> {
+        UBUNTU.iter().map(|v| System::Ubuntu(v.to_string())).chain(self.isos.iter().cloned().map(System::Iso)).collect()
+    }
+}
+
+/// The setup that every new Ubuntu server gets, besides the user and the key.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Setup {
+    /// Such as Europe/Amsterdam; empty leaves the server on UTC.
+    pub time_zone: String,
+    /// As typed: names with spaces between.
+    pub packages: String,
+    pub security_updates: bool,
+}
+
+impl Default for Setup {
+    fn default() -> Setup {
+        // the zone of this PC
+        let time_zone = iana_time_zone::get_timezone().ok().filter(|z| valid_zone(z)).unwrap_or_default();
+        Setup { time_zone, packages: "curl htop".into(), security_updates: true }
+    }
+}
+
+impl Setup {
+    /// What is wrong with it, for the user.
+    pub fn problem(&self) -> Option<&'static str> {
+        if !valid_zone(&self.time_zone) {
+            Some("The time zone does not look right. Use one like Europe/Amsterdam.")
+        } else if !self.packages.split_whitespace().all(valid_package) {
+            Some("A package name does not look right. Put spaces between the names.")
+        } else {
+            None
+        }
+    }
+}
+
+fn valid_zone(z: &str) -> bool {
+    !z.starts_with(['/', '-', '.']) && !z.contains("..") && z.chars().all(|c| c.is_ascii_alphanumeric() || "/_+-".contains(c))
+}
+
+fn valid_package(p: &str) -> bool {
+    p.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit()) && p.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "+-.".contains(c))
+}
+
+/// Everything the user picked for one machine.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Plan {
+    pub name: String,
+    pub node: String,
+    pub system: System,
+    pub storage: String,
+    pub disk_gb: u32,
+    pub memory_gb: u32,
+    pub cpus: u32,
+    /// The processors it may run on; empty for all.
+    pub affinity: Vec<u32>,
+    pub network: Network,
+    pub mac: String,
+    /// For Ubuntu: where it will be.
+    pub address: String,
+    pub user: String,
+    /// The public key of this PC, as one line.
+    pub key: String,
+    pub setup: Setup,
+}
+
+impl Plan {
+    pub fn is_ubuntu(&self) -> bool {
+        matches!(self.system, System::Ubuntu(_))
+    }
+
+    /// What the user has to change before it can be made.
+    pub fn problem(&self, place: &Place, names: &[String]) -> Option<String> {
+        if !valid_name(&self.name) {
+            return Some("Type a name of small letters, digits and -, such as photo-server.".into());
+        }
+        if names.iter().any(|n| n.eq_ignore_ascii_case(&self.name)) {
+            return Some(format!("There is a machine called {} already.", self.name));
+        }
+        if place.networks.is_empty() {
+            return Some("This server has no network bridge that Crawlspace may use. On the Connections page copy the command and run it on this server again.".into());
+        }
+        let Some(storage) = place.storages.iter().find(|s| s.name == self.storage) else {
+            return Some("No storage of this server may hold the disks of machines.".into());
+        };
+        if self.disk_gb as u64 * GB > storage.free {
+            return Some(format!("{} has only {} free.", storage.name, crate::core::machines::size(storage.free)));
+        }
+        if !self.is_ubuntu() {
+            return None;
+        }
+        if place.image_storage.is_none() {
+            return Some("No storage of this server may hold system images yet. On the Proxmox web page open Datacenter > Storage, edit “local” and add Import to its content. Then open this window again.".into());
+        }
+        if !valid_user(&self.user) || self.user == "root" {
+            return Some("Type the user for your servers on the Ubuntu Servers page first.".into());
+        }
+        if self.key.is_empty() {
+            return Some("This PC has no SSH key yet. Create one on the SSH Keys page first.".into());
+        }
+        if self.address.parse::<std::net::Ipv4Addr>().map_or(true, |a| a.is_unspecified() || a.is_loopback() || a.is_multicast() || a.is_broadcast()) {
+            return Some("Type the address you reserved for this machine, such as 192.168.1.23.".into());
+        }
+        self.setup.problem().map(|p| format!("{p} It is on the Ubuntu Servers page."))
+    }
+
+    pub fn steps(&self) -> Vec<Step> {
+        use Step::*;
+        let all = if self.is_ubuntu() { vec![Download, Make, Size, Affinity, Start, Wait, SetUp] } else { vec![Make, Affinity, Start] };
+        all.into_iter().filter(|s| *s != Affinity || !self.affinity.is_empty()).collect()
+    }
+
+    /// The machine as Proxmox takes it. `image` is the volume of the system image, for Ubuntu.
+    pub fn config(&self, vmid: u32, image: Option<&str>) -> Vec<(&'static str, String)> {
+        let storage = &self.storage;
+        let mut c = vec![
+            ("vmid", vmid.to_string()),
+            ("name", self.name.clone()),
+            ("ostype", "l26".into()),
+            ("cores", self.cpus.to_string()),
+            ("cpu", "x86-64-v2-AES".into()),
+            ("memory", (self.memory_gb * 1024).to_string()),
+            ("scsihw", "virtio-scsi-single".into()),
+            ("agent", "enabled=1".into()),
+            // a server comes back by itself after a power cut
+            ("onboot", "1".into()),
+        ];
+        let mut net = format!("virtio={},bridge={}", self.mac, self.network.bridge);
+        if let Some(v) = self.network.vlan {
+            net += &format!(",tag={v}");
+        }
+        c.push(("net0", net));
+        match (&self.system, image) {
+            (System::Ubuntu(_), Some(image)) => c.extend([
+                ("scsi0", format!("{storage}:0,import-from={image},discard=on,iothread=1")),
+                ("ide2", format!("{storage}:cloudinit")),
+                ("boot", "order=scsi0".into()),
+                // (Ubuntu's image writes to it while it starts)
+                ("serial0", "socket".into()),
+                ("ipconfig0", "ip=dhcp".into()),
+                ("ciuser", self.user.clone()),
+                // Proxmox wants this one encoded a second time
+                ("sshkeys", encoded(&self.key)),
+            ]),
+            (System::Iso(iso), _) => c.extend([
+                ("scsi0", format!("{storage}:{},discard=on,iothread=1", self.disk_gb)),
+                ("ide2", format!("{iso},media=cdrom")),
+                ("boot", "order=scsi0;ide2".into()),
+            ]),
+            (System::Ubuntu(_), None) => unreachable!("no image"),
+        }
+        c
+    }
+}
+
+fn encoded(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// A name that Proxmox, Ubuntu and SSH all take.
+pub fn valid_name(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 63 && !n.starts_with('-') && !n.ends_with('-') && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// [4, 5, 6, 7, 9] as "4-7,9".
+pub fn ranges(cpus: &[u32]) -> String {
+    let mut v = cpus.to_vec();
+    v.sort_unstable();
+    v.dedup();
+    let mut out: Vec<(u32, u32)> = vec![];
+    for c in v {
+        match out.last_mut() {
+            Some((_, end)) if *end + 1 == c => *end = c,
+            _ => out.push((c, c)),
+        }
+    }
+    out.iter().map(|(a, b)| if a == b { a.to_string() } else { format!("{a}-{b}") }).collect::<Vec<_>>().join(",")
+}
+
+/// A MAC address with the prefix of Proxmox.
+pub fn mac_of(random: [u8; 3]) -> String {
+    format!("BC:24:11:{:02X}:{:02X}:{:02X}", random[0], random[1], random[2])
+}
+
+/// In the order in which they are done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Step {
+    Download,
+    Make,
+    Size,
+    Affinity,
+    Start,
+    Wait,
+    SetUp,
+}
+
+impl Step {
+    pub fn title(self, p: &Plan) -> String {
+        match self {
+            Step::Download => format!("Get {}", p.system.label()),
+            Step::Make => "Make the machine".into(),
+            Step::Size => format!("Make its disk {} GB", p.disk_gb),
+            Step::Affinity => format!("Keep it on processors {}", ranges(&p.affinity)),
+            Step::Start => "Start it".into(),
+            Step::Wait => format!("Wait for it at {}", p.address),
+            Step::SetUp => "Do the standard setup".into(),
+        }
+    }
+
+    /// What to know while it lasts.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Step::Download => "The server downloads it from ubuntu.com once and keeps it",
+            Step::Wait => "Its first start takes a minute or two",
+            Step::SetUp => "Ubuntu installs its updates first, which can take several minutes",
+            _ => "",
+        }
+    }
+}
+
+/// Exit codes of the setup script that mean something.
+pub const WRONG_MACHINE: i32 = 90;
+pub const NO_PACKAGES: i32 = 91;
+
+/// What runs as root on a new Ubuntu server, over SSH.
+pub fn setup_script(p: &Plan) -> String {
+    let s = &p.setup;
+    let zone = if s.time_zone.is_empty() { String::new() } else { format!("timedatectl set-timezone {}\n", s.time_zone) };
+    let packages = ["qemu-guest-agent", "nfs-common", "unattended-upgrades"].into_iter().chain(s.packages.split_whitespace()).collect::<Vec<_>>().join(" ");
+    let on = s.security_updates as u8;
+    format!(
+        r#"set -u
+{{ # (read whole before it runs, so that no program in it takes the rest as its input)
+# only the machine that was just made
+grep -qixF {mac} /sys/class/net/*/address || exit {WRONG_MACHINE}
+cloud-init status --wait >/dev/null
+export DEBIAN_FRONTEND=noninteractive
+{zone}apt="apt-get -q -y -o DPkg::Lock::Timeout=900"
+$apt update >&2 && $apt install {packages} >&2 || exit {NO_PACKAGES}
+printf 'APT::Periodic::Update-Package-Lists "{on}";\nAPT::Periodic::Unattended-Upgrade "{on}";\n' > /etc/apt/apt.conf.d/20auto-upgrades
+systemctl start qemu-guest-agent
+# the updates may have brought a new kernel
+if [ -e /var/run/reboot-required ]; then systemd-run --quiet --on-active=2 systemctl reboot; fi
+exit 0
+}} </dev/null
+"#,
+        mac = p.mac.to_lowercase(),
+    )
+}
+
+/// What the demo offers.
+pub fn demo_places() -> Vec<Place> {
+    let place = |host: &str, label: &str, cpus, memory: u64, used: u64, free: u64| Place {
+        host: host.into(),
+        label: label.into(),
+        node: "pve".into(),
+        cpus,
+        memory: memory * GB,
+        memory_free: (memory - used) * GB,
+        storages: vec![Storage { name: "local-zfs".into(), free: free * GB }],
+        networks: vec![Network { bridge: "vmbr0".into(), vlan: None }],
+        image_storage: Some("local".into()),
+        images: vec![],
+        isos: vec!["local:iso/debian-13-netinst.iso".into()],
+    };
+    vec![place("attic", "Attic", 16, 64, 18, 1533), place("basement", "Basement", 8, 32, 9, 780)]
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub fn plan() -> Plan {
+        Plan {
+            name: "photo-server".into(),
+            node: "pve".into(),
+            system: System::Ubuntu("26.04".into()),
+            storage: "local-zfs".into(),
+            disk_gb: 60,
+            memory_gb: 8,
+            cpus: 4,
+            affinity: vec![7, 4, 5, 6],
+            network: Network { bridge: "vmbr0".into(), vlan: Some(2) },
+            mac: "BC:24:11:5E:0A:73".into(),
+            address: "192.168.1.23".into(),
+            user: "alex".into(),
+            key: "ssh-ed25519 AAAA+/= crawlspace".into(),
+            setup: Setup { time_zone: "Europe/Amsterdam".into(), ..Default::default() },
+        }
+    }
+
+    #[test]
+    fn a_whole_plan_has_no_problem() {
+        let place = &demo_places()[0];
+        assert_eq!(plan().problem(place, &["files".into()]), None);
+        let bad = |change: fn(&mut Plan)| {
+            let mut p = plan();
+            change(&mut p);
+            p.problem(place, &["files".into()]).unwrap()
+        };
+        assert!(bad(|p| p.name = "Photo Server".into()).contains("small letters"));
+        assert!(bad(|p| p.name = "files".into()).contains("already"));
+        assert!(bad(|p| p.disk_gb = 4000).contains("1.5 TB free"));
+        assert!(bad(|p| p.address = "192.168.1".into()).contains("reserved"));
+        assert!(bad(|p| p.user = "root".into()).contains("user"));
+        assert!(bad(|p| p.key.clear()).contains("SSH key"));
+        assert!(bad(|p| p.setup.packages = "curl; reboot".into()).contains("package"));
+        assert!(bad(|p| p.setup.time_zone = "$(reboot)".into()).contains("time zone"));
+        let none = Place { image_storage: None, ..place.clone() };
+        assert!(plan().problem(&none, &[]).unwrap().contains("Import"));
+        // an installer needs none of what only Ubuntu needs
+        let iso = Plan { system: System::Iso("local:iso/x.iso".into()), address: String::new(), key: String::new(), ..plan() };
+        assert_eq!(iso.problem(&none, &[]), None);
+    }
+
+    #[test]
+    fn what_proxmox_is_asked() {
+        let c = plan().config(104, Some("local:import/crawlspace-ubuntu-26.04.qcow2"));
+        let get = |k: &str| c.iter().find(|(a, _)| *a == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("scsi0"), Some("local-zfs:0,import-from=local:import/crawlspace-ubuntu-26.04.qcow2,discard=on,iothread=1"));
+        assert_eq!(get("net0"), Some("virtio=BC:24:11:5E:0A:73,bridge=vmbr0,tag=2"));
+        assert_eq!(get("memory"), Some("8192"));
+        assert_eq!(get("sshkeys"), Some("ssh-ed25519%20AAAA%2B%2F%3D%20crawlspace"));
+        // only root may set this one, so it is not asked for here
+        assert_eq!(get("affinity"), None);
+        let iso = Plan { system: System::Iso("local:iso/x.iso".into()), ..plan() }.config(104, None);
+        assert!(iso.contains(&("scsi0", "local-zfs:60,discard=on,iothread=1".into())) && iso.contains(&("boot", "order=scsi0;ide2".into())));
+        assert!(!iso.iter().any(|(k, _)| *k == "ciuser"));
+    }
+
+    #[test]
+    fn steps_that_apply() {
+        assert_eq!(plan().steps().len(), 7);
+        let iso = Plan { system: System::Iso("local:iso/x.iso".into()), affinity: vec![], ..plan() };
+        assert_eq!(iso.steps(), [Step::Make, Step::Start]);
+        assert_eq!(Step::Affinity.title(&plan()), "Keep it on processors 4-7");
+    }
+
+    #[test]
+    fn small_things() {
+        assert_eq!(ranges(&[9, 0, 4, 5, 6, 5]), "0,4-6,9");
+        assert_eq!(mac_of([1, 0xab, 0]), "BC:24:11:01:AB:00");
+        assert_eq!(Network::of("virtio=BC:24:11:00:00:01,bridge=vmbr1,firewall=1,tag=20"), Some(Network { bridge: "vmbr1".into(), vlan: Some(20) }));
+        assert_eq!(Network::of("virtio=BC:24:11:00:00:01"), None);
+        assert!(valid_name("a1-b") && !valid_name("a_b") && !valid_name("-a") && !valid_name(""));
+    }
+
+    #[test]
+    fn the_setup_script_is_good_bash() {
+        let s = setup_script(&plan());
+        assert!(s.contains("grep -qixF bc:24:11:5e:0a:73") && s.contains("set-timezone Europe/Amsterdam\napt=") && s.contains("nfs-common unattended-upgrades curl htop"));
+        if cfg!(target_os = "linux") {
+            assert!(std::process::Command::new("bash").args(["-n", "-c", &s]).status().unwrap().success());
+        }
+    }
+}

@@ -53,6 +53,23 @@ pub fn check_args(target: &str) -> Vec<String> {
     ["-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-o", "StrictHostKeyChecking=accept-new", target, "exit"].map(String::from).to_vec()
 }
 
+/// The arguments for ssh.exe that run `command` on a server without asking anything.
+pub fn run_args(target: &str, command: &str) -> Vec<String> {
+    // (a long job may say nothing for minutes: ssh finds out by itself when the server is gone)
+    let mut a = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-o", "ServerAliveInterval=15", "-o", "StrictHostKeyChecking=accept-new", "-T"].map(String::from).to_vec();
+    a.extend([target.into(), command.into()]);
+    a
+}
+
+/// The arguments for ssh.exe that let a machine run only on some processors. `key` is the key
+/// that may do this on the Proxmox server and nothing else (settings::proxmox_command).
+pub fn affinity_args(address: &str, key: &str, vmid: u32, cpus: &str) -> Option<Vec<String>> {
+    let host = address.split(':').next().unwrap_or_default();
+    let mut a: Vec<String> = ["-i", key, "-o", "IdentitiesOnly=yes"].map(String::from).to_vec();
+    a.extend(run_args(&target("root", host)?, &format!("affinity {vmid} {cpus}")));
+    Some(a)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyState {
     Works,
