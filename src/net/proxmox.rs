@@ -522,6 +522,15 @@ impl Client {
         self.ask(reqwest::Method::POST, node, &format!("qemu/{vmid}/status/{}", action.verb()), &[], 600).await
     }
 
+    /// The MAC address of the first network card of a machine.
+    pub async fn mac(&self, node: &str, vmid: u32) -> Result<String, Error> {
+        let config: HashMap<String, serde_json::Value> = self.get(&format!("/nodes/{node}/qemu/{vmid}/config")).await?;
+        let net = config.get("net0").and_then(|n| n.as_str()).unwrap_or_default();
+        let mac = |v: &&str| v.len() == 17 && v.split(':').count() == 6 && v.chars().all(|c| c == ':' || c.is_ascii_hexdigit());
+        let found = net.split(',').filter_map(|p| p.split_once('=')).map(|(_, v)| v).find(mac);
+        found.map(String::from).ok_or_else(|| Error::Refused("The machine has no network card.".into()))
+    }
+
     /// Reads something about the node.
     pub(crate) async fn ask_now<T: DeserializeOwned>(&self, node: &str, path: &str) -> Result<T, Error> {
         self.get(&format!("/nodes/{node}/{path}")).await
@@ -557,7 +566,16 @@ impl Client {
     }
 
     /// A number for a new machine.
-    pub(crate) async fn free_number(&self) -> Result<u32, Error> {
+    /// Whether no machine or container of the server or its whole cluster has this number.
+    pub async fn is_free(&self, vmid: u32) -> Result<bool, Error> {
+        match self.get::<serde_json::Value>(&format!("/cluster/nextid?vmid={vmid}")).await {
+            Ok(_) => Ok(true),
+            Err(Error::Refused(why)) if why.starts_with("400") => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn free_number(&self) -> Result<u32, Error> {
         let n: serde_json::Value = self.get("/cluster/nextid").await?;
         n.as_u64().or_else(|| n.as_str()?.parse().ok()).map(|n| n as u32).ok_or_else(|| Error::Refused("no free number".into()))
     }
@@ -798,7 +816,7 @@ pub(crate) mod tests {
                 "GET /nodes/a/network?type=any_bridge" => r#"[{"iface":"vmbr0","address":"10.0.0.1"},{"iface":"vmbr1"}]"#,
                 "GET /nodes/a/network?type=vlan" => r#"[{"iface":"vmbr0.3","address":"10.0.3.1"},{"iface":"servers","vlan-id":"2","vlan-raw-device":"vmbr0","address":"10.0.2.1"}]"#,
                 "GET /nodes/a/qemu" => r#"[{"vmid":1,"status":"stopped"},{"vmid":2,"status":"stopped"},{"vmid":3,"status":"stopped"}]"#,
-                "GET /nodes/a/qemu/3/config" => r#"{"net0":"virtio=X,bridge=vmbr1","cores":2}"#,
+                "GET /nodes/a/qemu/3/config" => r#"{"net0":"virtio=BC:24:11:00:00:01,bridge=vmbr1","cores":2}"#,
                 l if l.ends_with("/config") => r#"{"net0":"virtio=X,bridge=vmbr0,tag=2"}"#,
                 other => panic!("{other}"),
             };
@@ -814,6 +832,8 @@ pub(crate) mod tests {
         assert_eq!(p.storages.iter().map(|s| s.files).collect::<Vec<_>>(), [true, false]);
         assert_eq!(p.networks.iter().map(|n| n.label()).collect::<Vec<_>>(), ["vmbr0, VLAN 2", "vmbr1", "vmbr0"]);
         assert_eq!((p.image_storages.join(" "), p.isos.len()), ("local big".into(), 1));
+        assert_eq!(c.mac("a", 3).await.unwrap(), "BC:24:11:00:00:01");
+        assert!(c.mac("a", 2).await.is_err());
         assert_eq!(p.own, Some([10, 0, 2, 1].into()));
         assert_eq!(c.own_addresses().await.unwrap(), [("a".to_string(), Ipv4Addr::from([10, 0, 2, 1]))]);
         let own = |bridge: &str| Network { bridge: bridge.into(), vlan: None };

@@ -108,6 +108,9 @@ fn main() {
 
     let mut hosts = demo();
     hosts[1].set_note(101, Some(Progress::Busy(Action::Restart)));
+    let mut nameless = demo();
+    nameless[0].reading.machines[0].dns = None;
+    nameless[0].reading.machines[0].unnamed = Some(("media-1.home.arpa".into(), crawlspace::core::machines::Unnamed::Unknown));
     let mut broken = demo();
     broken[0].set_note(101, Some(Progress::Failed(Action::ShutDown)));
     broken[1].link = Link::Failed("The server's certificate has changed. If you installed it again, press Trust New Certificate.".into());
@@ -115,6 +118,8 @@ fn main() {
     for dark in [false, true] {
         for (name, page, hosts, opened, ask, width, height) in [
             ("virtual-machines", 0, &hosts, "attic/101", 0, 1040, 760),
+            ("reserve-in-unifi", 0, &nameless, "attic/101", 0, 780, 480),
+            ("reserve-in-unifi-question", 0, &nameless, "attic/101", 4, 780, 480),
             ("shut-down", 0, &broken, "attic/101", 1, 1040, 760),
             ("ssh-keys", 1, &hosts, "", 0, 1040, 760),
             ("connections", 2, &broken, "", 0, 1040, 1000),
@@ -169,6 +174,9 @@ fn main() {
             w.set_page(page);
             view::first_ips(&w, hosts, &[("attic/pve".to_string(), [192, 168, 1, 11].into()), ("basement/pve".to_string(), [192, 168, 1, 100].into())].into(), |_| false);
             w.set_opened(opened.into());
+            w.global::<Machines>().set_unifi(name.starts_with("reserve"));
+            w.global::<Machines>().set_fix_ready(true);
+            w.global::<Machines>().set_fix_text("Reserve 192.168.1.23 for media-server in UniFi and give it the DNS name media-1.home.arpa? It restarts to take the address.".into());
             w.set_ask(ask);
             w.show().unwrap();
             w.global::<Look>().set_window_width(width as f32);
@@ -205,6 +213,8 @@ fn main() {
             w.set_cores(ModelRc::new(VecModel::from((0..16).map(|i| (4..8).contains(&i)).collect::<Vec<_>>())));
             w.set_mac(mac_of([0x5e, 0x0a, 0x73]).into());
             w.set_dns("photos-1.home.arpa".into());
+            w.set_vmid("150".into());
+            w.set_vmid_note("150 is free.".into());
             w.set_ip("192.168.1.23".into());
             w.set_ip_note("A suggestion: DNS has no name for it and nothing answers there. A reservation without a name can't be seen.".into());
             w.set_unifi(name == "new-machine" || name.starts_with("making"));

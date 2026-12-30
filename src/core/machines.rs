@@ -430,7 +430,7 @@ pub fn demo_done(host: &mut Host, vmid: u32, a: Action) {
 pub fn demo_made(host: &mut Host, p: &crate::core::create::Plan) {
     let ubuntu = p.is_ubuntu();
     host.reading.machines.push(Machine {
-        vmid: host.reading.machines.iter().map(|m| m.vmid).max().unwrap_or(100) + 1,
+        vmid: p.vmid.unwrap_or_else(|| host.reading.machines.iter().map(|m| m.vmid).max().unwrap_or(100) + 1),
         node: p.node.clone(),
         name: p.name.clone(),
         running: true,

@@ -128,8 +128,13 @@ try {
   Press "Create"                # nothing filled in yet: says what is missing
   Shot "8-new-machine-empty"
   Fill "Name" "photos"
+  Fill "VM ID" "101"
+  [void](Find "The VM ID 101 is taken already.")
+  Fill "VM ID" "150"
+  [void](Find "150 is free.")
+  Scroll "New Virtual Machine" -3
   Press "Processor Affinity"
-  Scroll "New Virtual Machine" -5
+  Scroll "New Virtual Machine" -2
   Press "Processor 4"
   Press "Processor 5"
   Shot "8-new-machine-filled"

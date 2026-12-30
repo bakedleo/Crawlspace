@@ -107,6 +107,12 @@ async fn run(m: &mut Making, step: Step, client: &Client, shell: &Arc<dyn Ssh>, 
         System::Iso(_) => "",
     };
     let image = format!("{}:import/{}", m.image_storage, image_file(version));
+    // (before anything is made or reserved, and once more right before the machine)
+    if let (Some(n), Step::Download | Step::Make) = (plan.vmid, step) {
+        if !client.is_free(n).await.map_err(proxmox)? {
+            return Err(format!("The VM ID {n} is taken by now. Start over with another one."));
+        }
+    }
     match step {
         Step::Download => {
             if client.volumes(node, &m.image_storage, "import").await.map_err(proxmox)?.contains(&image) {
@@ -118,7 +124,7 @@ async fn run(m: &mut Making, step: Step, client: &Client, shell: &Arc<dyn Ssh>, 
         Step::Reserve => {
             let r = Reservation { name: plan.name.clone(), mac: plan.mac.clone(), ip: plan.ip.parse().map_err(|_| "The IP address does not look right.")?, dns: plan.dns.clone() };
             let done = match unifi {
-                Some(u) => u.reserve(&r).await,
+                Some(u) => u.reserve(&r, false).await,
                 None => Err(Fault::Away("There is no connection to UniFi.".into())),
             };
             m.by_hand = None;
@@ -133,7 +139,10 @@ async fn run(m: &mut Making, step: Step, client: &Client, shell: &Arc<dyn Ssh>, 
             }
         }
         Step::Make => {
-            let vmid = client.free_number().await.map_err(proxmox)?;
+            let vmid = match plan.vmid {
+                Some(n) => n,
+                None => client.free_number().await.map_err(proxmox)?,
+            };
             let config = plan.config(vmid, plan.is_ubuntu().then_some(image.as_str()));
             client.ask(Method::POST, node, "qemu", &config, 3600).await.map_err(proxmox)?;
             m.vmid = Some(vmid);
@@ -350,12 +359,37 @@ mod tests {
         assert_eq!(m.plan.steps()[1], Step::Reserve);
         let (u, asked) = crate::net::unifi::tests::gateway(99, true).await;
         assert_eq!(run(&mut m, Step::Reserve, &c, &shell, Some(&u)).await, Ok(()));
-        assert_eq!((&m.by_hand, asked.lock().unwrap().len()), (&None, 2));
+        assert_eq!((&m.by_hand, asked.lock().unwrap().len()), (&None, 3));
         // the address of another device stops it before the machine is made
         m.plan = Plan { mac: "BC:24:11:00:00:0A".into(), ip: "10.0.0.20".into(), ..m.plan };
         assert!(run(&mut m, Step::Reserve, &c, &shell, Some(&u)).await.unwrap_err().contains("belongs to"));
         assert_eq!(run(&mut m, Step::Reserve, &c, &shell, None).await, Ok(()));
         assert!(m.by_hand.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_typed_number_is_never_replaced() {
+        let asked = Asked::default();
+        let log = asked.clone();
+        let c = server(move |line, _| {
+            log.lock().unwrap().push(line.to_string());
+            match line {
+                "GET /cluster/nextid?vmid=150" => (200, r#"{"data":"150"}"#.into()),
+                "GET /cluster/nextid?vmid=151" => (400, r#"{"errors":{"vmid":"VM 151 already exists"}}"#.into()),
+                l if l.starts_with("POST") => (200, r#"{"data":"UPID:pve:1:2:3:qmcreate:150:x:"}"#.into()),
+                _ => (200, r#"{"data":{"status":"stopped","exitstatus":"OK"}}"#.into()),
+            }
+        })
+        .await;
+        let shell = Arc::new(Shell::default());
+        let mut m = making();
+        m.plan.vmid = Some(151);
+        for s in [Step::Download, Step::Make] {
+            assert!(step(&mut m, s, &c, &shell).await.unwrap_err().contains("151 is taken"));
+        }
+        assert!(asked.lock().unwrap().iter().all(|a| a.starts_with("GET /cluster/nextid?")));
+        m.plan.vmid = Some(150);
+        assert_eq!((step(&mut m, Step::Make, &c, &shell).await, m.vmid), (Ok(()), Some(150)));
     }
 
     #[tokio::test]

@@ -6,7 +6,7 @@ use crawlspace::core::appearance::{Appearance, Palette, ThemeMode};
 use crawlspace::core::icon::{icon_style, render_icon, IconStyle, ICONS};
 use crawlspace::core::create::{Place, Plan, Setup, Step, System};
 use crawlspace::core::pattern::Pattern;
-use crawlspace::core::machines::{overview, same_as, shown, size, Part, Dot, Host, Link, Progress};
+use crawlspace::core::machines::{overview, same_as, shown, size, Dot, Host, Link, Part, Progress, Unnamed};
 use crawlspace::net::create::Making;
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedPixelBuffer, SharedString, VecModel};
 
@@ -66,6 +66,7 @@ fn host_row(h: &Host, p: Part) -> HostRow {
             },
             typed: m.typed.as_ref().map(|(t, _)| t.as_str()).unwrap_or_default().into(),
             about_address: m.about_address().into(),
+            nameless: m.running && m.address().is_none() && matches!(m.unnamed, Some((_, Unnamed::Unknown))),
         }
     });
     HostRow {
@@ -256,6 +257,7 @@ pub fn plan(w: &NewWindow, p: &Place, user: &str, key: &str, setup: &Setup) -> P
     let picked = cores.iter().enumerate().filter(|(_, on)| *on).map(|(i, _)| i as u32);
     Plan {
         name: w.get_full_name().into(),
+        vmid: if w.get_vmid_typed() { crawlspace::core::create::valid_number(w.get_vmid().trim()) } else { None },
         node: p.node.clone(),
         system: p.systems().swap_remove(at(w.get_system()).min(p.systems().len() - 1)),
         storage: p.storages.get(at(w.get_storage())).map(|s| s.name.clone()).unwrap_or_default(),

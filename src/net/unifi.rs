@@ -1,7 +1,7 @@
 //! UniFi: which addresses are reserved, and the reservation with the DNS name for a new machine.
 //! Its official API has no reservations, so this uses the one of UniFi's own web page. Nobody
-//! promises that it stays as it is. So every answer is checked, and nothing but new entries is
-//! ever written: no entry is changed or deleted.
+//! promises that it stays as it is. So every answer is checked. No entry is ever deleted, and none
+//! changed but the ones made here, or an empty one of a machine when the user asks for that.
 
 use crate::net::tls::{pinned_config, PinState};
 use reqwest::Method;
@@ -39,6 +39,9 @@ fn away(t: &str) -> Fault {
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
 struct Entry {
+    #[serde(rename = "_id")]
+    id: String,
+    network_id: Option<String>,
     mac: String,
     name: Option<String>,
     hostname: Option<String>,
@@ -71,10 +74,15 @@ struct Network {
     id: String,
     /// The gateway's address in it and its size, such as 10.0.0.1/24.
     ip_subnet: Option<String>,
+    /// Such as corporate, guest, wan or remote-user-vpn.
+    purpose: Option<String>,
 }
 
 impl Network {
     fn holds(&self, ip: Ipv4Addr) -> bool {
+        if !matches!(self.purpose.as_deref(), None | Some("" | "corporate" | "guest")) {
+            return false;
+        }
         let Some((gateway, bits)) = self.ip_subnet.as_ref().and_then(|s| s.split_once('/')) else { return false };
         let (Ok(gateway), Ok(bits @ 8..=30)) = (gateway.parse::<Ipv4Addr>(), bits.parse::<u32>()) else { return false };
         let mask = u32::MAX << (32 - bits);
@@ -126,6 +134,8 @@ pub struct Unifi {
     http: reqwest::Client,
     pins: Arc<Mutex<PinState>>,
     session: tokio::sync::Mutex<Option<Session>>,
+    /// The ids of the entries that this made. Only these are ever written to again.
+    made: Mutex<Vec<String>>,
 }
 
 impl Unifi {
@@ -142,7 +152,7 @@ impl Unifi {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("http client");
-        Unifi { start, user: user.into(), password: password.into(), http, pins, session: tokio::sync::Mutex::new(None) }
+        Unifi { start, user: user.into(), password: password.into(), http, pins, session: tokio::sync::Mutex::new(None), made: Mutex::default() }
     }
 
     async fn send(&self, r: reqwest::RequestBuilder) -> Result<reqwest::Response, Fault> {
@@ -248,24 +258,34 @@ impl Unifi {
         Ok(used)
     }
 
-    /// Adds the entry for a new machine. One that is there already as it should be is fine.
-    pub async fn reserve(&self, new: &Reservation) -> Result<(), Fault> {
+    /// Adds the entry for a machine. One that is there already as it should be is fine. With
+    /// `complete`, which the user is asked for, one that UniFi made by itself is filled in: it
+    /// has no name, no fixed address and no DNS name.
+    pub async fn reserve(&self, new: &Reservation, complete: bool) -> Result<(), Fault> {
         let all = self.read_all().await?;
+        let mut there = None;
         for a in &all {
             if let Some(e) = a.entries.iter().find(|e| e.mac.eq_ignore_ascii_case(&new.mac)) {
                 if e.is(new) {
                     return Ok(());
                 }
-                return Err(Fault::Taken(format!("UniFi has another entry for {} already, called {}. It stays as it is.", new.mac, e.called())));
+                let ours = self.made.lock().unwrap().contains(&e.id) || complete && e.empty();
+                if !ours || !plain(&e.id) {
+                    return Err(Fault::Taken(format!("UniFi has another entry for {} already, called {}. It stays as it is.", new.mac, e.called())));
+                }
+                there = Some(e.id.clone());
             }
-            if let Some(e) = a.entries.iter().find(|e| e.fixed() == Some(new.ip)).or(a.connected.iter().find(|c| c.ip == Some(new.ip.to_string()))) {
+            let other = |e: &&Entry| !e.mac.eq_ignore_ascii_case(&new.mac);
+            if let Some(e) = a.entries.iter().filter(other).find(|e| e.fixed() == Some(new.ip)).or(a.connected.iter().filter(other).find(|c| c.ip == Some(new.ip.to_string()))) {
                 return Err(Fault::Taken(format!("{} belongs to {} in UniFi already. Start over with another address.", new.ip, e.called())));
             }
-            let named = a.entries.iter().any(|e| e.dns().is_some_and(|d| d.eq_ignore_ascii_case(&new.dns)));
-            if named || a.records.iter().any(|r| r.key.eq_ignore_ascii_case(&new.dns)) {
+            let named = a.entries.iter().filter(other).any(|e| e.dns().is_some_and(|d| d.eq_ignore_ascii_case(&new.dns)));
+            // (the page of DNS records may list the one of this entry too)
+            let record = |r: &&Record| !(there.is_some() && r.key.eq_ignore_ascii_case(&new.dns) && r.value == new.ip.to_string());
+            if named || a.records.iter().filter(record).any(|r| r.key.eq_ignore_ascii_case(&new.dns)) {
                 return Err(Fault::Taken(format!("UniFi knows the DNS name {} already. Start over with another name.", new.dns)));
             }
-            if a.records.iter().any(|r| r.value == new.ip.to_string()) {
+            if a.records.iter().filter(record).any(|r| r.value == new.ip.to_string()) {
                 return Err(Fault::Taken(format!("{} has a DNS record in UniFi already. Start over with another address.", new.ip)));
             }
         }
@@ -273,8 +293,10 @@ impl Unifi {
             return Err(away("UniFi knows too many devices to show them all, so Crawlspace can't be sure that the address is free."));
         }
         let fits: Vec<(&All, &Network)> = all.iter().flat_map(|a| a.networks.iter().map(move |n| (a, n))).filter(|(_, n)| n.holds(new.ip)).collect();
-        let [(a, network)] = fits[..] else {
-            return Err(Fault::Taken(format!("{} is in none of the networks of UniFi. Start over with another address.", new.ip)));
+        let (a, network) = match fits[..] {
+            [one] => one,
+            [] => return Err(Fault::Taken(format!("{} is in none of the networks of UniFi. Start over with another address.", new.ip))),
+            _ => return Err(away("More than one network of UniFi has this address.")),
         };
         let body = json!({
             "mac": new.mac.to_lowercase(),
@@ -287,27 +309,76 @@ impl Unifi {
             "local_dns_record": new.dns,
         });
         let path = format!("/api/s/{}/rest/user", a.site);
-        let (code, answer) = self.ask(Method::POST, &path, Some(&body)).await?;
-        let why = answer["meta"]["msg"].as_str().unwrap_or_default();
-        // (this one says yes with an error inside, too)
-        if !(200..=299).contains(&code) || answer["meta"]["rc"] == "error" {
-            log::warn!("UniFi: new entry: {code} {why}");
-            return Err(match code {
-                401 | 403 => away("The user in UniFi may not add devices. Give it the role Site Admin for Network."),
-                _ => Fault::Away(format!("UniFi refused the new entry{}.", if why.is_empty() { String::new() } else { format!(" ({why})") })),
-            });
-        }
+        let id = match there {
+            Some(id) => id,
+            None => {
+                self.write(Method::POST, &path, &body).await?;
+                let kept = self.rows::<Entry>(&path).await?;
+                let id = kept.into_iter().find(|e| e.mac.eq_ignore_ascii_case(&new.mac)).map(|e| e.id).filter(|i| plain(i));
+                let id = id.ok_or_else(|| away("UniFi said yes to the new entry, but it is not in its list."))?;
+                self.made.lock().unwrap().push(id.clone());
+                id
+            }
+        };
+        // some versions keep only a part of a new entry, so the same is written into it once more
+        let again = self.write(Method::PUT, &format!("{path}/{id}"), &body).await;
         // what counts is what it kept
         let kept = self.rows::<Entry>(&path).await?;
-        if !kept.iter().any(|e| e.is(new)) {
-            return Err(Fault::Away(format!("UniFi made an entry for {}, but not with this address and DNS name.", new.mac)));
+        let Some(e) = kept.iter().find(|e| e.id == id) else { return Err(away("The new entry is gone from UniFi's list.")) };
+        log::info!("UniFi: kept {:?} {:?} fixed {} {:?} in {:?}, DNS {} {:?}", e.mac, e.name, e.use_fixedip, e.fixed_ip, e.network_id, e.local_dns_record_enabled, e.local_dns_record);
+        let wrong = e.differs(new, &network.id);
+        if wrong.is_empty() {
+            return Ok(());
         }
-        log::info!("UniFi: added an entry for {}", new.name);
-        Ok(())
+        again?;
+        Err(Fault::Away(format!("UniFi made an entry for {}, but {}.", new.mac, wrong.join(" and "))))
+    }
+
+    async fn write(&self, method: Method, path: &str, body: &Value) -> Result<(), Fault> {
+        let (code, answer) = self.ask(method.clone(), path, Some(body)).await?;
+        let why = answer["meta"]["msg"].as_str().unwrap_or_default();
+        log::info!("UniFi: {method} of an entry: {code} {} {why}, {} back", answer["meta"]["rc"], answer["data"].as_array().map_or(0, |d| d.len()));
+        // (this one says yes with an error inside, too)
+        if (200..=299).contains(&code) && answer["meta"]["rc"] != "error" {
+            return Ok(());
+        }
+        Err(match code {
+            401 | 403 => away("The user in UniFi may not add devices. Give it the role Site Admin for Network."),
+            _ => Fault::Away(format!("UniFi refused the entry{}.", if why.is_empty() { format!(" with error {code}") } else { format!(" ({why})") })),
+        })
     }
 }
 
+/// Fit for a path.
+fn plain(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
 impl Entry {
+    /// As UniFi makes it when a device asks for an address.
+    fn empty(&self) -> bool {
+        self.name.as_deref().unwrap_or_default().is_empty() && !self.use_fixedip && self.dns().is_none()
+    }
+
+    /// What UniFi did not keep, for the user.
+    fn differs(&self, r: &Reservation, network: &str) -> Vec<String> {
+        let mut all = vec![];
+        match self.fixed() {
+            Some(ip) if ip == r.ip => {}
+            Some(ip) => all.push(format!("with {ip} in place of {}", r.ip)),
+            None => all.push(format!("without the fixed IP address {}", r.ip)),
+        }
+        if self.network_id.as_ref().is_some_and(|n| !n.is_empty() && n != network) {
+            all.push("in another network".into());
+        }
+        match self.dns() {
+            Some(d) if d.eq_ignore_ascii_case(&r.dns) => {}
+            Some(d) => all.push(format!("with the DNS name {d} in place of {}", r.dns)),
+            None => all.push(format!("without the DNS name {}", r.dns)),
+        }
+        all
+    }
+
     fn is(&self, r: &Reservation) -> bool {
         self.mac.eq_ignore_ascii_case(&r.mac) && self.fixed() == Some(r.ip) && self.dns().is_some_and(|d| d.eq_ignore_ascii_case(&r.dns))
     }
@@ -346,7 +417,7 @@ pub mod tests {
     /// A made-up gateway with two devices, one of them off. Sessions end after `lasts` requests.
     pub async fn gateway(lasts: usize, keeps_dns: bool) -> (Unifi, Arc<Mutex<Vec<String>>>) {
         let asked: Arc<Mutex<Vec<String>>> = Arc::default();
-        let (log, left, added) = (asked.clone(), Mutex::new(0usize), Mutex::new(vec![]));
+        let (log, left, added) = (asked.clone(), Mutex::new(0usize), Mutex::new(Vec::<String>::new()));
         let start = serve_with(move |line, text| {
             let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
             let none = String::new;
@@ -365,18 +436,31 @@ pub mod tests {
             }
             *left -= 1;
             let data = |d: String| (200, none(), format!(r#"{{"meta":{{"rc":"ok"}},"data":[{d}]}}"#));
-            match line.trim_start_matches("GET /proxy/network").trim_start_matches("POST /proxy/network") {
+            match line.trim_start_matches("GET /proxy/network").trim_start_matches("POST /proxy/network").trim_start_matches("PUT /proxy/network") {
                 "/api/self/sites" => data(r#"{"name":"default","desc":"Default"}"#.into()),
                 "/api/s/default/rest/user" if line.starts_with("GET") => {
-                    let mut all = vec![r#"{"mac":"bc:24:11:00:00:01","name":"files","use_fixedip":true,"fixed_ip":"10.0.0.20","local_dns_record_enabled":true,"local_dns_record":"files-1.lan"}"#.to_string(), r#"{"mac":"bc:24:11:00:00:02","hostname":"tv","use_fixedip":false,"fixed_ip":"10.0.0.30"}"#.into()];
-                    all.extend(added.lock().unwrap().iter().cloned());
+                    let mut all = vec![r#"{"mac":"bc:24:11:00:00:01","name":"files","use_fixedip":true,"fixed_ip":"10.0.0.20","local_dns_record_enabled":true,"local_dns_record":"files-1.lan"}"#.to_string(), r#"{"_id":"tv-1","mac":"bc:24:11:00:00:02","hostname":"tv","use_fixedip":false,"fixed_ip":"10.0.0.30"}"#.into()];
+                    let added = added.lock().unwrap();
+                    if added.iter().any(|a| a.contains("tv-1")) {
+                        all.pop();
+                    }
+                    all.extend(added.iter().cloned());
                     data(all.join(","))
                 }
                 "/api/s/default/rest/user" => {
                     assert!(head.contains("x-csrf-token: tok"));
                     log.lock().unwrap().push(body.clone());
-                    added.lock().unwrap().push(if keeps_dns { body.clone() } else { body.replace("local_dns", "x") });
+                    // (a version that keeps the address and the DNS name only of an entry that is there)
+                    let part = body.replace("use_fixedip", "x").replace("local_dns", "x");
+                    added.lock().unwrap().push(part.replacen('{', r#"{"_id":"new-1","#, 1));
                     data(body)
+                }
+                "/api/s/default/rest/user/new-1" | "/api/s/default/rest/user/tv-1" => {
+                    log.lock().unwrap().push(format!("PUT {body}"));
+                    let part = if keeps_dns { body.clone() } else { body.replace("local_dns", "x") };
+                    let id = if line.ends_with("tv-1") { r#"{"_id":"tv-1","# } else { r#"{"_id":"new-1","# };
+                    *added.lock().unwrap() = vec![part.replacen('{', id, 1)];
+                    data(String::new())
                 }
                 "/api/s/default/stat/sta" => data(r#"{"mac":"bc:24:11:00:00:02","hostname":"tv","ip":"10.0.0.21"}"#.into()),
                 "/api/s/default/rest/networkconf" => data(r#"{"_id":"wan","purpose":"wan"},{"_id":"lan","ip_subnet":"10.0.0.1/24"},{"_id":"other","ip_subnet":"10.0.1.1/24"}"#.into()),
@@ -402,12 +486,14 @@ pub mod tests {
     #[tokio::test]
     async fn adds_an_entry_once() {
         // the session ends in between
-        let (u, asked) = gateway(7, true).await;
-        assert_eq!(u.reserve(&new()).await, Ok(()));
-        assert_eq!(u.reserve(&new()).await, Ok(()));
+        let (u, asked) = gateway(8, true).await;
+        assert_eq!(u.reserve(&new(), false).await, Ok(()));
+        assert_eq!(u.reserve(&new(), false).await, Ok(()));
         let asked = asked.lock().unwrap();
-        let written: Vec<Value> = asked.iter().filter(|a| *a != "sign in").map(|a| serde_json::from_str(a).unwrap()).collect();
-        assert_eq!(written, [json!({"mac":"bc:24:11:00:00:09","name":"vm-photos-1","noted":true,"use_fixedip":true,"fixed_ip":"10.0.0.23","network_id":"lan","local_dns_record_enabled":true,"local_dns_record":"photos-1.lan"})]);
+        let written: Vec<Value> = asked.iter().filter(|a| *a != "sign in").map(|a| serde_json::from_str(a.trim_start_matches("PUT ")).unwrap()).collect();
+        assert_eq!(written.len(), 2);
+        assert_eq!(written[0], written[1]);
+        assert_eq!(written[..1], [json!({"mac":"bc:24:11:00:00:09","name":"vm-photos-1","noted":true,"use_fixedip":true,"fixed_ip":"10.0.0.23","network_id":"lan","local_dns_record_enabled":true,"local_dns_record":"photos-1.lan"})]);
         assert_eq!(asked.iter().filter(|a| *a == "sign in").count(), 2);
     }
 
@@ -427,7 +513,7 @@ pub mod tests {
         for (change, why) in bad {
             let mut r = new();
             change(&mut r);
-            match u.reserve(&r).await {
+            match u.reserve(&r, true).await {
                 Err(Fault::Taken(t)) => assert!(t.contains(why), "{t}"),
                 other => panic!("{why}: {other:?}"),
             }
@@ -435,13 +521,32 @@ pub mod tests {
         assert_eq!(*asked.lock().unwrap(), ["sign in"]);
     }
 
+    #[test]
+    fn what_is_empty_and_what_differs() {
+        let e = Entry { mac: "BC:24:11:00:00:09".into(), hostname: Some("pve-test-1".into()), fixed_ip: Some("10.0.0.9".into()), ..Default::default() };
+        assert!(e.empty() && !Entry { name: Some("tv".into()), ..e.clone() }.empty());
+        assert_eq!(e.differs(&new(), "lan"), ["without the fixed IP address 10.0.0.23", "without the DNS name photos-1.lan"]);
+        let e = Entry { use_fixedip: true, network_id: Some("other".into()), local_dns_record: Some("x.lan".into()), local_dns_record_enabled: true, ..e };
+        assert_eq!(e.differs(&new(), "lan"), ["with 10.0.0.9 in place of 10.0.0.23", "in another network", "with the DNS name x.lan in place of photos-1.lan"]);
+    }
+
+    #[tokio::test]
+    async fn an_empty_entry_is_filled_in_only_when_asked() {
+        let (u, asked) = gateway(99, true).await;
+        let tv = Reservation { mac: "BC:24:11:00:00:02".into(), ip: [10, 0, 0, 21].into(), ..new() };
+        assert!(matches!(u.reserve(&tv, false).await, Err(Fault::Taken(t)) if t.contains("called tv")));
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        assert_eq!(u.reserve(&tv, true).await, Ok(()));
+        assert!(asked.lock().unwrap()[1].starts_with("PUT "));
+    }
+
     #[tokio::test]
     async fn trouble_leaves_it_to_the_user() {
         let (u, _) = gateway(99, false).await;
-        assert!(matches!(u.reserve(&new()).await, Err(Fault::Away(t)) if t.contains("but not with")));
+        assert!(matches!(u.reserve(&new(), false).await, Err(Fault::Away(t)) if t.ends_with("but without the DNS name photos-1.lan.")));
         let (mut u, asked) = gateway(99, true).await;
         u.password = "wrong".into();
-        assert!(matches!(u.reserve(&new()).await, Err(Fault::Away(t)) if t.contains("user name")));
+        assert!(matches!(u.reserve(&new(), false).await, Err(Fault::Away(t)) if t.contains("user name")));
         // (a wrong password is tried once, as UniFi locks the user out after a few)
         assert_eq!(asked.lock().unwrap().len(), 1);
         let u = Unifi::at("http://127.0.0.1:1".into(), "a", "b", Arc::default());

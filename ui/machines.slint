@@ -2,7 +2,7 @@
 import { Button, LineEdit, ScrollView, Palette } from "std-widgets.slint";
 import { Look, Icon, Ic, IconButton, Page, Gap, Mid, State, Card, Hint, SectionTitle, StatusDot } from "shared.slint";
 
-export struct MachineRow { vmid: int, name: string, details: string, state: int, state-text: string, running: bool, usable: bool, ssh: bool, problem: string, typed: string, about-address: string }
+export struct MachineRow { vmid: int, name: string, details: string, state: int, state-text: string, running: bool, usable: bool, ssh: bool, problem: string, typed: string, about-address: string, nameless: bool }
 export struct HostRow { id: string, name: string, summary: string, memory: string, failed: bool, machines: [MachineRow] }
 
 // What both windows show, and what a click asks for.
@@ -16,6 +16,12 @@ export global Machines {
     callback console(string, int);
     // the DNS name typed for a machine
     callback address(string, int, string);
+    // UniFi is connected, so a machine without a name in DNS can get one: the question about it
+    in property <bool> unifi;
+    in property <string> fix-text;
+    in property <bool> fix-ready;
+    callback fix(string, int);
+    callback fix-now();
     // the window for a new machine
     callback create();
 }
@@ -64,13 +70,27 @@ component MachineMore inherits VerticalLayout {
         if !root.m.running: Button { text: "Start"; enabled: root.m.usable; clicked => { Machines.act(root.host, root.m.vmid, 0); } }
         Button { text: root.small ? "Console" : "Open Console"; clicked => { Machines.console(root.host, root.m.vmid); } }
     }
+    if root.ask == 0 && Machines.unifi && root.m.nameless: HorizontalLayout {
+        alignment: start;
+        Button { text: "Reserve in UniFi"; enabled: root.m.usable; clicked => { root.ask = 4; Machines.fix(root.host, root.m.vmid); } }
+    }
+    if root.ask == 4: VerticalLayout {
+        spacing: 8px;
+        Text { text: Machines.fix-text; font-size: 14px; color: Look.text; wrap: word-wrap; }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Button { text: "Reserve and Restart"; primary: true; enabled: Machines.fix-ready && root.m.usable; clicked => { Machines.fix-now(); } }
+            Button { text: "Cancel"; clicked => { root.ask = 0; } }
+        }
+    }
     if root.ask == 0 && !root.small: HorizontalLayout {
         padding-top: 4px;
         spacing: 12px;
         LineEdit { width: 240px; accessible-label: "DNS Name of " + root.m.name; placeholder-text: "Another DNS name"; text: root.m.typed; edited(t) => { Machines.address(root.host, root.m.vmid, t); } }
         Text { horizontal-stretch: 1; text: root.m.about-address; font-size: 12px; color: Look.text-dim; vertical-alignment: center; wrap: word-wrap; }
     }
-    if root.ask != 0: VerticalLayout {
+    if root.ask != 0 && root.ask != 4: VerticalLayout {
         spacing: 8px;
         Text {
             text: root.ask == 1 ? "Shut down " + root.m.name + "?" : root.ask == 2 ? "Restart " + root.m.name + "?" : "Force " + root.m.name + " to stop? Work that is not saved is lost.";

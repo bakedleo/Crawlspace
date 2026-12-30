@@ -144,10 +144,17 @@ fn valid_package(p: &str) -> bool {
     p.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit()) && p.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "+-.".contains(c))
 }
 
+/// A number for a machine, as Proxmox takes it.
+pub fn valid_number(typed: &str) -> Option<u32> {
+    typed.parse().ok().filter(|n| (100..=999_999_999).contains(n))
+}
+
 /// Everything the user picked for one machine.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plan {
     pub name: String,
+    /// The number that the user typed. None: the next free one when it is made.
+    pub vmid: Option<u32>,
     pub node: String,
     pub system: System,
     pub storage: String,
@@ -209,6 +216,9 @@ impl Plan {
         }
         if !valid_host(&self.dns) || self.dns == "localhost" || crate::core::settings::is_ip(&self.dns) {
             return Some("Type the name that this machine gets in DNS, such as photo-server.lan.".into());
+        }
+        if self.ip.is_empty() && self.unifi {
+            return Some("The IP address is empty, and UniFi takes no DNS name without one. Type a free address.".into());
         }
         if !self.ip.is_empty() && !self.ip.parse::<std::net::Ipv4Addr>().is_ok_and(|i| i.is_private()) {
             return Some("The IP address does not look right. Leave it empty if your network gives out addresses and DNS names by itself.".into());
@@ -393,6 +403,7 @@ pub(crate) mod tests {
     pub fn plan() -> Plan {
         Plan {
             name: "photo-server".into(),
+            vmid: None,
             node: "pve".into(),
             system: System::Ubuntu("26.04".into()),
             storage: "local-zfs".into(),
@@ -413,6 +424,14 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn numbers() {
+        assert_eq!(["100", "999999999"].map(valid_number), [Some(100), Some(999_999_999)]);
+        for bad in ["99", "1000000000", "", "1a", "-5"] {
+            assert_eq!(valid_number(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn a_whole_plan_has_no_problem() {
         let place = &demo_places()[0];
         assert_eq!(plan().problem(place, &["files".into()]), None);
@@ -424,6 +443,8 @@ pub(crate) mod tests {
         assert!(bad(|p| p.name = "Photo Server".into()).contains("small letters"));
         assert!(bad(|p| p.name = "files".into()).contains("already"));
         assert!(bad(|p| p.disk_gb = 4000).contains("1.5 TB free"));
+        let u = Plan { unifi: true, ip: String::new(), ..plan() };
+        assert!(u.problem(place, &[]).unwrap().contains("UniFi"));
         for dns in ["192.168.1", "192.168.1.23", "-oX", "", "localhost"] {
             assert!(Plan { dns: dns.into(), ..plan() }.problem(place, &[]).unwrap().contains("in DNS"), "{dns}");
         }

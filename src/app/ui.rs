@@ -12,7 +12,7 @@ use crawlspace::core::settings::{clean_address, proxmox_command, split_token, Co
 use crawlspace::core::ssh::{self, KeyState};
 use crawlspace::net::create::{make, Making};
 use crawlspace::net::names::{self, Dns, Names};
-use crawlspace::net::unifi::Unifi;
+use crawlspace::net::unifi::{Reservation, Unifi};
 use crawlspace::net::proxmox::{Client, Error};
 use crawlspace::net::tls::PinState;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
@@ -44,7 +44,13 @@ pub enum Cmd {
     /// Whether UniFi lets the app in.
     Unifi(String, Result<(), String>),
     /// For a new machine on this host: the suggested address, and whether UniFi was asked too.
-    Suggested(String, Option<std::net::Ipv4Addr>, bool),
+    Suggested(String, Option<std::net::Ipv4Addr>, Option<Result<(), String>>),
+    /// The next free number of the server with this id, and whether a typed one is free there.
+    Number(String, u32),
+    NumberChecked(String, String, bool),
+    /// What UniFi would get for a machine that is there already, and what came of it.
+    Fix(String, u32, Result<Reservation, String>),
+    Fixed(String, u32, Result<(), String>),
     /// What an address that was typed for it belongs to.
     /// The addresses of hosts, by Place::key.
     Own(Vec<(String, std::net::Ipv4Addr)>),
@@ -62,6 +68,9 @@ pub enum Cmd {
 
 pub enum Click {
     Act(String, u32, i32),
+    /// The question about the entry in UniFi for a machine, and the yes to it.
+    Fix(String, u32),
+    FixNow,
     Ssh(String, u32),
     Console(String, u32),
     Address(String, u32, String),
@@ -71,6 +80,7 @@ pub enum Click {
     Patterns,
     FirstIp(String, String),
     NameEdited,
+    NumberEdited,
     IpEdited,
     ClosePanel,
     OpenMain(i32),
@@ -180,6 +190,8 @@ struct App {
     /// The addresses of the hosts, by Place::key, and the hosts that were on when they were read.
     own: HashMap<String, std::net::Ipv4Addr>,
     own_asked: HashMap<String, Vec<String>>,
+    /// The machine that the user is asked about, and its entry for UniFi.
+    fix: Option<(String, u32, Option<Reservation>)>,
     /// By connection: whether the server lets the app set processor affinity.
     affinity: HashMap<String, bool>,
     /// The connections whose token the server refuses.
@@ -235,6 +247,7 @@ impl App {
             pattern,
             own: if demo { [("attic/pve".into(), [192, 168, 1, 10].into()), ("basement/pve".into(), [192, 168, 1, 99].into())].into() } else { HashMap::new() },
             own_asked: HashMap::new(),
+            fix: None,
             affinity: HashMap::new(),
             bad_token: vec![],
             care: HashMap::new(),
@@ -473,8 +486,10 @@ impl App {
         tray::set_status(dot, &text);
         if let Some(w) = &self.panel {
             view::machines(&w.global::<Machines>(), &self.hosts);
+            w.global::<Machines>().set_unifi(self.unifi.is_some());
         }
         if let Some(w) = &self.main {
+            w.global::<Machines>().set_unifi(self.unifi.is_some());
             view::machines(&w.global::<Machines>(), &self.hosts);
             let more = |id: &str| {
                 let c = self.settings.connections.iter().find(|c| c.id == id);
@@ -624,7 +639,9 @@ impl App {
         w.set_dns(SharedString::new());
         w.set_ip(SharedString::new());
         w.set_ip_note(SharedString::new());
-        w.set_unifi(self.unifi.is_some());
+        w.set_vmid(SharedString::new());
+        w.set_vmid_typed(false);
+        w.set_unifi(self.settings.unifi.is_some());
         w.set_message(SharedString::new());
         w.set_affinity(false);
         w.set_mac(create::mac_of(random()).into());
@@ -673,34 +690,123 @@ impl App {
     fn picked_place(&self) {
         let Some((w, p)) = self.place() else { return };
         view::place(w, p, &self.settings.ssh_user, self.settings.storages.get(&p.key()));
+        self.check_number();
         w.set_ip(SharedString::new());
         w.set_ip_bad(false);
         w.set_ip_note(SharedString::new());
-        let Some(first) = self.first_ip(&p.key()) else { return };
+        let Some(first) = self.first_ip(&p.key()) else {
+            w.set_ip_bad(w.get_unifi());
+            return w.set_ip_note("No address is suggested, because this host has no first IP address on the General page.".into());
+        };
         if self.demo {
-            return push(Cmd::Suggested(p.key(), Some(first), false));
+            return push(Cmd::Suggested(p.key(), Some(first), None));
         }
         w.set_ip_note("Looking for a free address…".into());
+        let place = p.key();
+        self.suggest(first, move |ip, unifi| push(Cmd::Suggested(place, ip, unifi)));
+    }
+
+    /// Fills in the next free number, or checks the one that the user typed.
+    fn check_number(&self) {
+        let Some((w, p)) = self.place() else { return };
+        w.set_vmid_note(SharedString::new());
+        w.set_vmid_bad(false);
+        let (host, typed) = (p.host.clone(), w.get_vmid_typed().then(|| w.get_vmid().trim().to_string()));
+        let number = typed.as_deref().map(create::valid_number);
+        if number == Some(None) {
+            w.set_vmid_bad(true);
+            return w.set_vmid_note("Type a number from 100 to 999999999, or leave it empty for the next free one.".into());
+        }
+        if self.demo {
+            let used: Vec<u32> = self.hosts.iter().filter(|h| h.id == host).flat_map(|h| h.reading.machines.iter().map(|m| m.vmid)).collect();
+            return push(match (typed, number.flatten()) {
+                (Some(t), Some(n)) => Cmd::NumberChecked(host, t, !used.contains(&n)),
+                _ => Cmd::Number(host, (100..).find(|n| !used.contains(n)).unwrap()),
+            });
+        }
+        let Some(client) = self.runs.get(&host).map(|r| r.client.clone()) else { return };
+        self.rt.spawn(async move {
+            match (typed, number.flatten()) {
+                (Some(t), Some(n)) => {
+                    // (Proxmox knows the containers and the machines that this token can't see, too)
+                    if let Ok(free) = client.is_free(n).await {
+                        push(Cmd::NumberChecked(host, t, free));
+                    }
+                }
+                _ => {
+                    if let Ok(n) = client.free_number().await {
+                        push(Cmd::Number(host, n));
+                    }
+                }
+            }
+        });
+    }
+
+    /// Looks for a free address. `done` gets it, and what UniFi said if it is connected.
+    fn suggest(&self, first: std::net::Ipv4Addr, done: impl FnOnce(Option<std::net::Ipv4Addr>, Option<Result<(), String>>) + Send + 'static) {
         let starts: Vec<_> = self.first_ips().into_values().collect();
         let all = || self.hosts.iter().flat_map(|h| h.reading.machines.iter());
         let names: Vec<String> = all().flat_map(|m| self.settings.names.dns_names(&m.name).into_iter().chain(m.typed.as_ref().map(|(t, _)| t.clone()))).collect();
         let mut known: Vec<std::net::Ipv4Addr> = all().filter_map(|m| m.guest.address.as_ref()?.parse().ok()).chain(self.hosts.iter().flat_map(|h| h.reading.nodes.iter()).filter_map(|n| n.address.as_ref()?.parse().ok())).chain(self.own.values().copied()).collect();
-        let place = p.key();
         let unifi = self.unifi.as_ref().map(|(_, u)| u.clone());
         self.rt.spawn(async move {
-            let mut asked = false;
+            let mut asked = None;
             if let Some(u) = unifi {
                 match u.used().await {
                     Ok(used) => {
                         known.extend(used);
-                        asked = true;
+                        asked = Some(Ok(()));
                     }
-                    Err(e) => log::warn!("UniFi: {}", e.text()),
+                    Err(e) => {
+                        log::warn!("UniFi: {}", e.text());
+                        asked = Some(Err(e.text().to_string()));
+                    }
                 }
             }
             let ip = tokio::task::spawn_blocking(move || names::suggest(&sys::WindowsDns, first, &starts, &names, &known)).await;
-            push(Cmd::Suggested(place, ip.unwrap_or(None), asked));
+            done(ip.unwrap_or(None), asked);
         });
+    }
+
+    /// Asks the user about the entry in UniFi for a machine that has no name in DNS.
+    fn ask_fix(&mut self, id: String, vmid: u32) {
+        let found = self.hosts.iter().find(|h| h.id == id).and_then(|h| h.machine(vmid)).map(|m| (m.node.clone(), m.name.clone(), m.unnamed.as_ref().map(|(n, _)| n.clone())));
+        let (Some((node, name, Some(dns))), Some(run)) = (found, self.runs.get(&id)) else { return };
+        self.fix = Some((id.clone(), vmid, None));
+        self.show_fix("Looking for a free address…");
+        let Some(first) = self.first_ip(&format!("{id}/{node}")) else {
+            return self.show_fix("Crawlspace does not know where the addresses for this host start. Type its first IP address on the General page.");
+        };
+        let (client, rt) = (run.client.clone(), self.rt.clone());
+        self.suggest(first, move |ip, unifi| {
+            rt.spawn(async move {
+                let r = match (ip, unifi) {
+                    (_, Some(Err(why))) => Err(why),
+                    (None, _) => Err("No free address was found in the range of this host.".to_string()),
+                    (Some(ip), _) => client.mac(&node, vmid).await.map(|mac| Reservation { name, mac, ip, dns }).map_err(|e| e.for_people().to_string()),
+                };
+                push(Cmd::Fix(id, vmid, r));
+            });
+        });
+    }
+
+    fn fix_now(&mut self) {
+        let Some((id, vmid, Some(r))) = self.fix.clone() else { return };
+        let Some(u) = self.unifi.as_ref().map(|(_, u)| u.clone()) else { return };
+        self.fix = Some((id.clone(), vmid, None));
+        self.show_fix("Writing it into UniFi…");
+        self.rt.spawn(async move {
+            let done = u.reserve(&r, true).await.map_err(|f| f.text().to_string());
+            push(Cmd::Fixed(id, vmid, done));
+        });
+    }
+
+    fn show_fix(&self, text: &str) {
+        let ready = matches!(&self.fix, Some((_, _, Some(_))));
+        for m in self.main.iter().map(|w| w.global::<Machines>()).chain(self.panel.iter().map(|w| w.global::<Machines>())) {
+            m.set_fix_text(text.into());
+            m.set_fix_ready(ready);
+        }
     }
 
     /// Makes both names of the new machine from what is typed.
@@ -718,9 +824,13 @@ impl App {
             _ if self.demo => "ssh-ed25519 AAAA crawlspace".to_string(),
             k => k.unwrap_or_default().trim().to_string(),
         };
+        w.set_unifi(self.settings.unifi.is_some());
         let plan = view::plan(w, p, &self.settings.ssh_user, &key, &self.settings.setup);
         let names: Vec<String> = self.hosts.iter().filter(|h| h.id == p.host).flat_map(|h| h.reading.machines.iter().map(|m| m.name.clone())).collect();
         let mut problem = plan.problem(p, &names);
+        if w.get_vmid_bad() {
+            problem = problem.or(Some(w.get_vmid_note().into()));
+        }
         if w.get_affinity() && plan.affinity.is_empty() {
             problem = problem.or(Some("Pick the processors it may run on, or turn Processor Affinity off.".into()));
         }
@@ -1217,13 +1327,55 @@ impl App {
                 if let Some((w, _)) = self.place().filter(|(w, p)| p.key() == place && w.get_ip().is_empty()) {
                     w.set_ip(ip.map(|i| i.to_string()).unwrap_or_default().into());
                     w.set_ip_bad(ip.is_none());
-                    w.set_ip_note(match ip {
-                        Some(_) if unifi => "A suggestion: it is free in UniFi, and nothing answers there.",
-                        Some(_) => "A suggestion: DNS has no name for it and nothing answers there. A reservation without a name can't be seen.",
-                        None => "No free address was found in the range of this host.",
-                    }.into());
+                    let note = match (ip, unifi) {
+                        (Some(_), Some(Ok(()))) => "A suggestion: it is free in UniFi, and nothing answers there.".to_string(),
+                        (Some(_), Some(Err(why))) => format!("A suggestion, but without a look into UniFi. {why}"),
+                        (Some(_), None) => "A suggestion: DNS has no name for it and nothing answers there. A reservation without a name can't be seen.".into(),
+                        (None, _) => "No free address was found in the range of this host. Type one, or change where the range starts on the General page.".into(),
+                    };
+                    w.set_ip_note(note.into());
                 }
             }
+            Cmd::Number(host, n) => {
+                // (an emptied field stays empty while the user is about to type)
+                if let Some((w, _)) = self.place().filter(|(w, p)| p.host == host && !w.get_vmid_typed()) {
+                    w.set_vmid(n.to_string().into());
+                }
+            }
+            Cmd::NumberChecked(host, typed, free) => {
+                if let Some((w, _)) = self.place().filter(|(w, p)| p.host == host && w.get_vmid_typed() && w.get_vmid().trim() == typed) {
+                    w.set_vmid_bad(!free);
+                    w.set_vmid_note(if free { format!("{typed} is free.") } else { format!("The VM ID {typed} is taken already.") }.into());
+                }
+            }
+            Cmd::Fix(id, vmid, r) => {
+                if !matches!(&self.fix, Some((i, v, None)) if *i == id && *v == vmid) {
+                    return;
+                }
+                let text = match &r {
+                    Ok(r) => format!("Reserve {} for {} in UniFi and give it the DNS name {}? It restarts to take the address.", r.ip, r.name, r.dns),
+                    Err(why) => why.clone(),
+                };
+                self.fix = Some((id, vmid, r.ok()));
+                self.show_fix(&text);
+            }
+            Cmd::Fixed(id, vmid, r) => match r {
+                Ok(()) => {
+                    self.fix = None;
+                    self.show_fix("");
+                    if let Some(w) = &self.main {
+                        w.set_ask(0);
+                    }
+                    if let Some(w) = &self.panel {
+                        w.set_ask(0);
+                    }
+                    self.act(id, vmid, 2);
+                }
+                Err(why) => {
+                    log::warn!("UniFi: machine {vmid}: {why}");
+                    self.show_fix(&why);
+                }
+            },
             Cmd::IpChecked(ip, taken) => {
                 if let Some(w) = self.new.as_ref().filter(|w| w.get_ip().trim() == ip) {
                     w.set_ip_bad(taken.is_some());
@@ -1268,6 +1420,8 @@ impl App {
     fn on_click(&mut self, c: Click) {
         match c {
             Click::Act(id, vmid, a) => self.act(id, vmid, a),
+            Click::Fix(id, vmid) => self.ask_fix(id, vmid),
+            Click::FixNow => self.fix_now(),
             Click::Ssh(id, vmid) => self.open_ssh(&id, vmid),
             Click::Console(id, vmid) => {
                 if let Some(h) = self.hosts.iter().find(|h| h.id == id) {
@@ -1392,6 +1546,15 @@ impl App {
                 self.save();
             }
             Click::NameEdited => self.name_edited(),
+            Click::NumberEdited => {
+                let Some(w) = &self.new else { return };
+                if w.get_vmid_typed() {
+                    self.check_number();
+                } else {
+                    w.set_vmid_bad(false);
+                    w.set_vmid_note("It gets the next free number.".into());
+                }
+            }
             Click::IpEdited => {
                 let Some(w) = &self.new else { return };
                 let ip = w.get_ip().trim().to_string();
@@ -1569,6 +1732,7 @@ fn wire_new(w: &NewWindow) {
     w.on_picked_other(|| click(Click::PickedOther));
     w.on_toggled_core(|i| click(Click::Core(i)));
     w.on_copy_line(|i| click(Click::CopyLine(i)));
+    w.on_vmid_edited(|| click(Click::NumberEdited));
     w.on_name_edited(|| click(Click::NameEdited));
     w.on_ip_edited(|| click(Click::IpEdited));
     w.on_create(|| click(Click::Create));
@@ -1581,6 +1745,8 @@ fn wire_new(w: &NewWindow) {
 fn wire_machines(m: &Machines) {
     m.on_create(|| click(Click::NewMachine));
     m.on_act(|id, vmid, a| click(Click::Act(id.into(), vmid as u32, a)));
+    m.on_fix(|id, vmid| click(Click::Fix(id.into(), vmid as u32)));
+    m.on_fix_now(|| click(Click::FixNow));
     m.on_ssh(|id, vmid| click(Click::Ssh(id.into(), vmid as u32)));
     m.on_address(|id, vmid, t| click(Click::Address(id.into(), vmid as u32, t.into())));
     m.on_console(|id, vmid| click(Click::Console(id.into(), vmid as u32)));
