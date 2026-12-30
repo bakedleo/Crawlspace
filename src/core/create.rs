@@ -163,6 +163,8 @@ pub struct Plan {
     /// The address that the user reserves for it, or "" when DHCP and DNS do it all by themselves.
     /// Only shown; nothing connects to it.
     pub ip: String,
+    /// UniFi gets the reservation and the DNS name from the app.
+    pub unifi: bool,
     pub user: String,
     /// The public key of this PC, as one line.
     pub key: String,
@@ -214,8 +216,8 @@ impl Plan {
 
     pub fn steps(&self) -> Vec<Step> {
         use Step::*;
-        let all = if self.is_ubuntu() { vec![Download, Make, Size, Affinity, Name, Start, Wait, SetUp] } else { vec![Make, Affinity, Start] };
-        all.into_iter().filter(|s| (*s != Affinity || !self.affinity.is_empty()) && (*s != Name || !self.ip.is_empty())).collect()
+        let all = if self.is_ubuntu() { vec![Download, Reserve, Make, Size, Affinity, Name, Start, Wait, SetUp] } else { vec![Make, Affinity, Start] };
+        all.into_iter().filter(|s| (*s != Affinity || !self.affinity.is_empty()) && (*s != Name || !self.ip.is_empty()) && (*s != Reserve || self.unifi && !self.ip.is_empty())).collect()
     }
 
     /// The machine as Proxmox takes it. `image` is the volume of the system image, for Ubuntu.
@@ -295,6 +297,8 @@ pub fn mac_of(random: [u8; 3]) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Step {
     Download,
+    /// Adds it to UniFi.
+    Reserve,
     Make,
     Size,
     Affinity,
@@ -309,6 +313,7 @@ impl Step {
     pub fn title(self, p: &Plan) -> String {
         match self {
             Step::Download => format!("Get {}", p.system.label()),
+            Step::Reserve => format!("Reserve {} in UniFi", p.ip),
             Step::Make => "Make the machine".into(),
             Step::Size => format!("Make its disk {} GB", p.disk_gb),
             Step::Affinity => format!("Keep it on processors {}", ranges(&p.affinity)),
@@ -323,7 +328,7 @@ impl Step {
     pub fn hint(self) -> &'static str {
         match self {
             Step::Download => "The server downloads it from ubuntu.com once and keeps it",
-            Step::Name => "Make the reservation and the DNS record now, with the lines above",
+            Step::Name => "This can take a moment after the record was made",
             Step::Wait => "Its first start takes a minute or two",
             Step::SetUp => "Ubuntu installs its updates first, which can take several minutes",
             _ => "",
@@ -397,6 +402,7 @@ pub(crate) mod tests {
             mac: "BC:24:11:5E:0A:73".into(),
             dns: "photo-server.home.arpa".into(),
             ip: "192.168.1.23".into(),
+            unifi: false,
             user: "alex".into(),
             key: "ssh-ed25519 AAAA+/= crawlspace".into(),
             setup: Setup { time_zone: "Europe/Amsterdam".into(), ..Default::default() },

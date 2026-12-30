@@ -642,6 +642,15 @@ pub(crate) mod tests {
 
     /// The same for any server. Returns the start of its URLs.
     pub async fn serve(answer: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static) -> String {
+        serve_with(move |line, text| {
+            let (code, body) = answer(line, text);
+            (code, String::new(), body)
+        })
+        .await
+    }
+
+    /// With lines for the head of the answer.
+    pub async fn serve_with(answer: impl Fn(&str, &str) -> (u16, String, String) + Send + Sync + 'static) -> String {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", l.local_addr().unwrap());
         let answer = Arc::new(answer);
@@ -667,8 +676,8 @@ pub(crate) mod tests {
                     }
                     let text = String::from_utf8_lossy(&got).to_string();
                     let line = text.lines().next().unwrap().replace("/api2/json", "").replace(" HTTP/1.1", "");
-                    let (code, body) = answer(&line, &text);
-                    let _ = s.write_all(format!("HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                    let (code, more, body) = answer(&line, &text);
+                    let _ = s.write_all(format!("HTTP/1.1 {code} X\r\n{more}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
                 });
             }
         });

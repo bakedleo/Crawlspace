@@ -119,6 +119,7 @@ fn main() {
             ("ssh-keys", 1, &hosts, "", 0, 1040, 760),
             ("connections", 2, &broken, "", 0, 1040, 1000),
             ("connections-add", 2, &hosts, "", 0, 1040, 800),
+            ("connections-small", 2, &hosts, "", 0, 780, 1000),
             ("connections-edit", 2, &hosts, "", 0, 1040, 760),
             ("connections-replace", 2, &hosts, "", 0, 780, 760),
             ("general", 3, &hosts, "", 0, 1040, 760),
@@ -135,7 +136,7 @@ fn main() {
             view::machines(&w.global::<Machines>(), hosts);
             let token = "crawlspace@pve!app-1a2b".to_string();
             w.set_connections(view::connections(hosts, |id| id == "basement" && matches!(hosts[1].link, Link::Failed(_)), |id| (token.clone(), false, id == "attic")));
-            if name.starts_with("connections-") {
+            if name.starts_with("connections-") && name != "connections-small" {
                 w.set_c_form(if name == "connections-add" { 1 } else { 2 });
                 if name != "connections-add" {
                     w.set_c_row(w.get_connections().row_data(0).unwrap());
@@ -148,6 +149,7 @@ fn main() {
             w.set_proxmox_pattern(pattern.proxmox.as_str().into());
             w.set_dns_pattern(pattern.dns.as_str().into());
             w.set_pattern_hint(view::pattern_hint(&pattern).into());
+            view::unifi(&w, (name == "connections").then_some("unifi.home.arpa"), Some(&Ok(())));
             servers(&w.global::<Servers>());
             view::appearance_lists(&w);
             view::appearance(&w, &Default::default());
@@ -205,14 +207,16 @@ fn main() {
             w.set_dns("photos-1.home.arpa".into());
             w.set_ip("192.168.1.23".into());
             w.set_ip_note("A suggestion: DNS has no name for it and nothing answers there. A reservation without a name can't be seen.".into());
+            w.set_unifi(name == "new-machine" || name.starts_with("making"));
             if name.starts_with("making") {
                 let plan = view::plan(&w, &place, "alex", "key", &Default::default());
                 let done = plan.steps().len();
-                let mut m = Making { plan, image_storage: "local".into(), server: "pve1.home.arpa".into(), affinity_key: String::new(), vmid: Some(104), done, failed: None };
+                let mut m = Making { plan, image_storage: "local".into(), server: "pve1.home.arpa".into(), affinity_key: String::new(), by_hand: None, vmid: Some(104), done, failed: None };
                 if name == "making" {
-                    m.done = 4;
+                    m.done = 5;
                 } else if name == "making-failed" {
-                    m.done = 6;
+                    m.done = 7;
+                    m.by_hand = Some("UniFi does not answer.".into());
                     m.failed = Some("Nothing answers at photos-1.home.arpa. Check in your router that the name and its address belong to BC:24:11:5E:0A:73, restart the machine, and try again.".into());
                 }
                 view::making(&w, &m, "Attic");

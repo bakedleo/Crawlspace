@@ -21,7 +21,7 @@ component EditLine inherits SettingCard {
     HorizontalLayout {
         spacing: 8px;
         LineEdit { horizontal-stretch: 1; min-width: 60px; accessible-label: root.title; placeholder-text: root.example; text <=> root.text; edited => { root.edited(); } }
-        Button { width: 90px; text: root.copied ? "Copied" : "Copy"; accessible-label: "Copy " + root.title; clicked => { root.copy(); } }
+        Button { width: 70px; text: root.copied ? "Copied" : "Copy"; accessible-label: "Copy " + root.title; clicked => { root.copy(); } }
     }
 }
 
@@ -126,6 +126,10 @@ export component NewWindow inherits Window {
     in-out property <string> ip;
     in property <string> ip-note;
     in property <bool> ip-bad;
+    // UniFi gets these from the app
+    in property <bool> unifi;
+    // why it did not, so that the user has to do it
+    in property <string> by-hand;
     callback name-edited();
     callback ip-edited();
     in property <string> message;
@@ -155,8 +159,9 @@ export component NewWindow inherits Window {
     if root.waiting == "" && root.steps.length > 0: Page {
         title: root.made-title;
         Hint { text: root.made-text; }
-        if root.ubuntu && root.ip != "" && !root.finished: VerticalLayout {
+        if root.ubuntu && root.ip != "" && !root.finished && (!root.unifi || root.by-hand != ""): VerticalLayout {
             spacing: 3px;
+            Hint { text: (root.by-hand == "" ? "" : "Crawlspace could not add this machine to UniFi. " + root.by-hand + " ") + "Reserve the IP address for this MAC address in your router and give it the DNS name. The machine starts once DNS knows the name."; }
             CopyLine { icon: Ic.plug; title: "MAC Address"; description: root.mac; copied: root.copied == 1; copy => { root.copy-line(1); } }
             CopyLine { icon: Ic.globe; title: "IP Address"; description: root.ip; copied: root.copied == 2; copy => { root.copy-line(2); } }
             CopyLine { icon: Ic.link; title: "DNS Name"; description: root.dns; copied: root.copied == 3; copy => { root.copy-line(3); } }
@@ -200,10 +205,10 @@ export component NewWindow inherits Window {
         SectionTitle { text: "Network"; }
         if root.networks.length > 1: SettingCard { icon: Ic.plug; title: "Bridge"; description: "What most machines of this server use comes first"; fill: true; ComboBox { accessible-label: "Bridge"; model: root.networks; current-index <=> root.network; } }
         if root.ubuntu: EditLine { icon: Ic.link; title: "DNS Name"; description: "Crawlspace connects to it by this name"; example: "photos.lan"; text <=> root.dns; copied: root.copied == 3; copy => { root.copy-line(3); } }
-        if root.ubuntu: EditLine { icon: Ic.globe; title: "IP Address"; description: "To reserve in your router"; example: "By itself (DHCP)"; text <=> root.ip; edited => { root.ip-edited(); } copied: root.copied == 2; copy => { root.copy-line(2); } }
+        if root.ubuntu: EditLine { icon: Ic.globe; title: "IP Address"; description: root.unifi ? "Reserved in UniFi" : "To reserve in your router"; example: "By itself (DHCP)"; text <=> root.ip; edited => { root.ip-edited(); } copied: root.copied == 2; copy => { root.copy-line(2); } }
         if root.ubuntu && root.ip-note != "": Text { text: root.ip-note; font-size: 12px; color: root.ip-bad ? Look.bad : Look.text-dim; wrap: word-wrap; }
         CopyLine { icon: Ic.plug; title: "MAC Address"; description: root.mac; copied: root.copied == 1; copy => { root.copy-line(1); } }
-        if root.ubuntu && root.ip != "": Hint { text: "Reserve the IP address for this MAC address in your router and give it the DNS name, now or after pressing Create. The machine starts once DNS knows the name."; }
+        if root.ubuntu && root.ip != "": Hint { text: root.unifi ? "After Create, Crawlspace reserves this address in UniFi and adds the DNS name." : "Reserve the IP address for this MAC address in your router and give it the DNS name, now or after pressing Create. The machine starts once DNS knows the name."; }
         if root.message != "": Text { text: root.message; color: Look.bad; wrap: word-wrap; }
         HorizontalLayout {
             padding-top: 8px;

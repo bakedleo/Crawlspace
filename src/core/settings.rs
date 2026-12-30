@@ -35,6 +35,16 @@ pub struct Peer {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
+pub struct Unifi {
+    pub address: String,
+    pub user: String,
+    /// Encrypted, base64.
+    pub password_enc: String,
+    pub fingerprint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Server {
     pub name: String,
     pub address: String,
@@ -60,6 +70,8 @@ pub struct Settings {
     pub names: Pattern,
     /// Where the addresses for new machines start, by Place::key.
     pub first_ips: std::collections::BTreeMap<String, std::net::Ipv4Addr>,
+    /// Optional, for the reservations and DNS names of new machines.
+    pub unifi: Option<Unifi>,
     /// What every new Ubuntu server gets.
     pub setup: Setup,
     pub appearance: Appearance,

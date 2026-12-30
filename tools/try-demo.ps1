@@ -98,6 +98,16 @@ try {
   Press "Ubuntu Servers"
   Start-Sleep 2
   Shot "6-ubuntu-servers"
+  Press "Update Now media-server"
+  [void](Find "Restart media-server" 80)
+  Press "More options for media-server"
+  Press "Mount a Share"
+  Fill "NAS" "truenas.home.arpa"
+  Fill "Path on the NAS" "/mnt/tank/photos"
+  Fill "Name on the Server" "photos"
+  Press "Mount"
+  [void](Find "/mnt/photos" 40)
+  Shot "6-ubuntu-server-open"
   Press "Virtual Machines"
   Press "New Virtual Machine"
   Start-Sleep 1

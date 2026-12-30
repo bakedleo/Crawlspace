@@ -4,6 +4,7 @@
 use crate::core::create::{image_file, image_url, ranges, setup_script, Plan, Step, System, NO_PACKAGES, WRONG_MACHINE};
 use crate::core::ssh;
 use crate::net::proxmox::{Client, Error};
+use crate::net::unifi::{Fault, Reservation, Unifi};
 use reqwest::Method;
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,6 +36,8 @@ pub struct Making {
     pub server: String,
     /// The file of the key that may set affinity.
     pub affinity_key: String,
+    /// Why the app could not add it to UniFi, so that the user has to do it.
+    pub by_hand: Option<String>,
     /// Its number, once it exists.
     pub vmid: Option<u32>,
     /// How many of its steps are done.
@@ -54,7 +57,7 @@ impl Making {
 }
 
 /// Carries out the steps that are left, and reports after each change.
-pub async fn make(mut m: Making, client: Arc<Client>, shell: Arc<dyn Ssh>, report: impl Fn(Making)) {
+pub async fn make(mut m: Making, client: Arc<Client>, shell: Arc<dyn Ssh>, unifi: Option<Arc<Unifi>>, report: impl Fn(Making)) {
     m.failed = None;
     report(m.clone());
     let steps = m.plan.steps();
@@ -65,7 +68,7 @@ pub async fn make(mut m: Making, client: Arc<Client>, shell: Arc<dyn Ssh>, repor
     }
     while m.done < steps.len() {
         let step = steps[m.done];
-        match run(&mut m, step, &client, &shell).await {
+        match run(&mut m, step, &client, &shell, unifi.as_deref()).await {
             Ok(()) => m.done += 1,
             Err(why) => {
                 m.failed = Some(why);
@@ -95,7 +98,7 @@ fn told(step: Step, e: Error) -> String {
     }
 }
 
-async fn run(m: &mut Making, step: Step, client: &Client, shell: &Arc<dyn Ssh>) -> Result<(), String> {
+async fn run(m: &mut Making, step: Step, client: &Client, shell: &Arc<dyn Ssh>, unifi: Option<&Unifi>) -> Result<(), String> {
     let plan = m.plan.clone();
     let node = plan.node.as_str();
     let proxmox = |e: Error| told(step, e);
@@ -111,6 +114,23 @@ async fn run(m: &mut Making, step: Step, client: &Client, shell: &Arc<dyn Ssh>) 
             }
             let form = [("content", "import".to_string()), ("filename", image_file(version)), ("url", image_url(version))];
             client.ask(Method::POST, node, &format!("storage/{}/download-url", m.image_storage), &form, 3600).await.map_err(proxmox)
+        }
+        Step::Reserve => {
+            let r = Reservation { name: plan.name.clone(), mac: plan.mac.clone(), ip: plan.ip.parse().map_err(|_| "The IP address does not look right.")?, dns: plan.dns.clone() };
+            let done = match unifi {
+                Some(u) => u.reserve(&r).await,
+                None => Err(Fault::Away("There is no connection to UniFi.".into())),
+            };
+            m.by_hand = None;
+            match done {
+                Ok(()) => Ok(()),
+                Err(Fault::Taken(why)) => Err(why),
+                Err(Fault::Away(why)) => {
+                    log::warn!("UniFi: {why}");
+                    m.by_hand = Some(why);
+                    Ok(())
+                }
+            }
         }
         Step::Make => {
             let vmid = client.free_number().await.map_err(proxmox)?;
@@ -243,7 +263,7 @@ mod tests {
     }
 
     fn making() -> Making {
-        Making { plan: plan(), image_storage: "local".into(), server: "pve1.home.arpa:8006".into(), affinity_key: "key".into(), vmid: None, done: 0, failed: None }
+        Making { plan: plan(), image_storage: "local".into(), server: "pve1.home.arpa:8006".into(), affinity_key: "key".into(), by_hand: None, vmid: None, done: 0, failed: None }
     }
 
     type Asked = Arc<Mutex<Vec<String>>>;
@@ -270,7 +290,7 @@ mod tests {
     /// Does one step, as `make` would.
     async fn step(m: &mut Making, s: Step, c: &Client, shell: &Arc<Shell>) -> Result<(), String> {
         let shell: Arc<dyn Ssh> = shell.clone();
-        run(m, s, c, &shell).await
+        run(m, s, c, &shell, None).await
     }
 
     #[tokio::test]
@@ -310,15 +330,32 @@ mod tests {
         *shell.code.lock().unwrap() = 255;
         let iso = Making { plan: Plan { system: System::Iso("local:iso/x.iso".into()), ..plan() }, ..making() };
         let last = Mutex::new(iso.clone());
-        make(iso, c.clone(), shell.clone(), |m| *last.lock().unwrap() = m).await;
+        make(iso, c.clone(), shell.clone(), None, |m| *last.lock().unwrap() = m).await;
         let m = last.lock().unwrap().clone();
         assert_eq!((m.done, m.vmid), (1, Some(104)));
         assert!(m.failed.as_ref().unwrap().contains("Connections"));
         *shell.code.lock().unwrap() = 0;
-        make(m, c, shell, |m| *last.lock().unwrap() = m).await;
+        make(m, c, shell, None, |m| *last.lock().unwrap() = m).await;
         assert!(last.lock().unwrap().finished());
         // the machine was made once
         assert_eq!(asked.lock().unwrap().iter().filter(|a| a.starts_with("POST /nodes/pve/qemu vmid")).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn unifi_first_and_the_user_if_that_fails() {
+        let c = proxmox(Asked::default(), "[]").await;
+        let shell: Arc<dyn Ssh> = Arc::new(Shell::default());
+        let mut m = making();
+        m.plan = Plan { unifi: true, ip: "10.0.0.23".into(), ..plan() };
+        assert_eq!(m.plan.steps()[1], Step::Reserve);
+        let (u, asked) = crate::net::unifi::tests::gateway(99, true).await;
+        assert_eq!(run(&mut m, Step::Reserve, &c, &shell, Some(&u)).await, Ok(()));
+        assert_eq!((&m.by_hand, asked.lock().unwrap().len()), (&None, 2));
+        // the address of another device stops it before the machine is made
+        m.plan = Plan { mac: "BC:24:11:00:00:0A".into(), ip: "10.0.0.20".into(), ..m.plan };
+        assert!(run(&mut m, Step::Reserve, &c, &shell, Some(&u)).await.unwrap_err().contains("belongs to"));
+        assert_eq!(run(&mut m, Step::Reserve, &c, &shell, None).await, Ok(()));
+        assert!(m.by_hand.is_some());
     }
 
     #[tokio::test]

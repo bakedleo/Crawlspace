@@ -40,6 +40,15 @@ export component ConnectionsPage inherits Page {
     // asked before a server is taken off the list
     property <bool> removing;
     property <bool> new-token: root.replacing || root.current.bad-token;
+    // details is "" without a connection to UniFi
+    in property <ConnectionRow> unifi;
+    in-out property <string> u-address;
+    in-out property <string> u-user;
+    in-out property <string> u-password;
+    in property <string> u-message;
+    property <bool> removing-unifi;
+    callback save-unifi();
+    callback remove-unifi();
     callback add();
     callback edit(string);
     callback back();
@@ -135,5 +144,32 @@ export component ConnectionsPage inherits Page {
         if root.form == 2 && root.removing: Text { text: "Take it off this list?"; color: Look.text; vertical-alignment: center; }
         if root.form == 2: Button { text: root.removing ? "Yes, Remove" : "Remove"; clicked => { if (root.removing) { root.remove(root.current.id); } else { root.removing = true; } } }
         if root.form == 2 && root.removing: Button { text: "Keep"; clicked => { root.removing = false; } }
+    }
+
+    // ---- UniFi
+    if root.form == 0: Gap { }
+    if root.form == 0: SectionTitle { text: "UniFi (Optional)"; }
+    if root.form == 0: Hint { text: "For each new machine Crawlspace reserves the IP address and adds the DNS name in UniFi. It never changes or deletes what is there. Ubiquiti does not support this way in, so an update of UniFi can end it. Then you do those two steps yourself."; }
+    if root.form == 0 && root.unifi.details != "": RowCard {
+        icon: Ic.globe;
+        title: "UniFi";
+        sub: root.unifi.details;
+        state: root.unifi.state;
+        state-text: root.unifi.state-text;
+        state-width: 116px;
+        if !root.removing-unifi: Mid { Button { text: "Remove"; accessible-label: "Remove UniFi"; clicked => { root.removing-unifi = true; } } }
+        if root.removing-unifi: Text { text: "Forget the sign-in?"; color: Look.text; vertical-alignment: center; }
+        if root.removing-unifi: Mid { Button { text: "Yes, Remove"; clicked => { root.removing-unifi = false; root.remove-unifi(); } } }
+        if root.removing-unifi: Mid { Button { text: "Keep"; clicked => { root.removing-unifi = false; } } }
+    }
+    if root.form == 0 && root.unifi.problem != "": Text { text: root.unifi.problem; font-size: 12px; color: Look.bad; wrap: word-wrap; }
+    if root.form == 0 && root.unifi.details == "": SettingCard { icon: Ic.globe; title: "Gateway"; description: "Its DNS name"; control-width: 300px; fill: true; LineEdit { accessible-label: "UniFi Gateway"; placeholder-text: "unifi.lan"; text <=> root.u-address; } }
+    if root.form == 0 && root.unifi.details == "": SettingCard { icon: Ic.tag; title: "User"; description: "A local admin made for Crawlspace, with Site Admin for Network and nothing else"; control-width: 300px; fill: true; LineEdit { accessible-label: "UniFi User"; placeholder-text: "crawlspace"; text <=> root.u-user; } }
+    if root.form == 0 && root.unifi.details == "": SettingCard { icon: Ic.key; title: "Password"; description: "Kept encrypted on this PC"; control-width: 300px; fill: true; LineEdit { accessible-label: "UniFi Password"; input-type: password; text <=> root.u-password; } }
+    if root.form == 0 && root.u-message != "": Text { text: root.u-message; color: Look.bad; wrap: word-wrap; }
+    if root.form == 0 && root.unifi.details == "": HorizontalLayout {
+        padding-top: 4px;
+        alignment: start;
+        Button { text: "Connect UniFi"; clicked => { root.save-unifi(); } }
     }
 }

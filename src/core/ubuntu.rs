@@ -381,11 +381,9 @@ fi"#,
         ),
         Change::Remove => (
             r#"lazy=; timeout -k 1 8 stat -t "$t/." >/dev/null 2>&1; [ $? -ge 124 ] && lazy=-l
-had=0; systemctl is-active -q "$auto" && { had=1; systemctl stop "$auto"; }
-if findmnt -rn -t nfs,nfs4,cifs --mountpoint "$t" >/dev/null && ! timeout -k 2 30 umount $lazy "$t" >&2; then
-  [ $had = 1 ] && systemctl start "$auto"
-  exit 35
-fi"#,
+# (first the share: stopping the automount would take it away also from a program that uses it)
+if findmnt -rn -t nfs,nfs4,cifs --mountpoint "$t" >/dev/null && ! timeout -k 2 30 umount $lazy "$t" >&2; then exit 35; fi
+systemctl is-active -q "$auto" && systemctl stop "$auto""#,
             r#"rmdir "$t" 2>/dev/null"#,
         ),
         Change::TakeOver => ("", ""),

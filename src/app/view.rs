@@ -4,7 +4,7 @@
 use crate::{ConnectionRow, FirstIp, HostRow, IconTile, Look, MachineRow, Machines, MainWindow, NewWindow, StepRow};
 use crawlspace::core::appearance::{Appearance, Palette, ThemeMode};
 use crawlspace::core::icon::{icon_style, render_icon, IconStyle, ICONS};
-use crawlspace::core::create::{Place, Plan, Setup, System};
+use crawlspace::core::create::{Place, Plan, Setup, Step, System};
 use crawlspace::core::pattern::Pattern;
 use crawlspace::core::machines::{overview, same_as, shown, size, Part, Dot, Host, Link, Progress};
 use crawlspace::net::create::Making;
@@ -154,6 +154,17 @@ pub fn connections(hosts: &[Host], new_certificate: impl Fn(&str) -> bool, more:
     ModelRc::new(VecModel::from(rows.collect::<Vec<_>>()))
 }
 
+/// The row of UniFi on the Connections page. Without a connection the form is there instead.
+pub fn unifi(w: &MainWindow, address: Option<&str>, state: Option<&Result<(), String>>) {
+    let (dot, text, problem) = match state {
+        None => (Dot::Busy, "Connecting…", ""),
+        Some(Ok(())) => (Dot::Good, "Connected", ""),
+        Some(Err(why)) => (Dot::Problem, "Not connected", why.as_str()),
+    };
+    let details = address.map(|a| format!("Gateway {a}")).unwrap_or_default();
+    w.set_unifi(ConnectionRow { problem: if address.is_some() { problem } else { "" }.into(), details: details.into(), state: dot as i32, state_text: text.into(), ..Default::default() });
+}
+
 /// Shows what the names look like.
 pub fn pattern_hint(p: &Pattern) -> String {
     let name = p.new_name("photos", &[]);
@@ -249,6 +260,7 @@ pub fn plan(w: &NewWindow, p: &Place, user: &str, key: &str, setup: &Setup) -> P
         mac: w.get_mac().into(),
         dns: w.get_dns().trim().to_lowercase(),
         ip: w.get_ip().trim().into(),
+        unifi: w.get_unifi(),
         user: user.into(),
         key: key.into(),
         setup: setup.clone(),
@@ -278,10 +290,13 @@ pub fn making(w: &NewWindow, m: &Making, server: &str) {
             (_, true, _) => (Dot::Busy, "Working…"),
             _ => (Dot::Idle, "Waiting"),
         };
+        // (this one was left to the user)
+        let (dot, text) = if s == Step::Reserve && i < m.done && m.by_hand.is_some() { (Dot::Problem, "By hand") } else { (dot, text) };
         StepRow { title: s.title(&m.plan).into(), hint: if now && m.failed.is_none() { s.hint() } else { "" }.into(), state: dot as i32, state_text: text.into() }
     });
     w.set_steps(ModelRc::new(VecModel::from(rows.collect::<Vec<_>>())));
     w.set_failed(m.failed.as_deref().unwrap_or_default().into());
+    w.set_by_hand(m.by_hand.as_deref().unwrap_or_default().into());
     w.set_finished(m.finished());
     w.set_can_ssh(m.plan.is_ubuntu());
 }

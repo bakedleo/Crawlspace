@@ -219,6 +219,13 @@ export component MainWindow inherits Window {
     in property <ConnectionRow> c-row;
     in-out property <bool> c-replacing;
     callback add-connection();
+    in property <ConnectionRow> unifi;
+    in-out property <string> u-address;
+    in-out property <string> u-user;
+    in-out property <string> u-password;
+    in property <string> u-message;
+    callback save-unifi();
+    callback remove-unifi();
     in-out property <string> c-name;
     in-out property <string> c-address;
     in-out property <string> c-token;
@@ -339,6 +346,13 @@ export component MainWindow inherits Window {
             if root.page == 2: ConnectionsPage {
                 rows: root.connections;
                 form: root.c-form;
+                unifi: root.unifi;
+                u-address <=> root.u-address;
+                u-user <=> root.u-user;
+                u-password <=> root.u-password;
+                u-message: root.u-message;
+                save-unifi => { root.save-unifi(); }
+                remove-unifi => { root.remove-unifi(); }
                 current: root.c-row;
                 replacing <=> root.c-replacing;
                 add => { root.add-connection(); }
