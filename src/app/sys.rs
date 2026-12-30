@@ -398,7 +398,7 @@ pub struct WindowsSsh;
 impl crawlspace::net::create::Ssh for WindowsSsh {
     fn run(&self, args: &[String], input: &str) -> std::io::Result<crawlspace::net::create::Said> {
         use std::process::Stdio;
-        let mut c = Command::new(openssh("ssh.exe")).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(CREATE_NO_WINDOW).spawn()?;
+        let mut c = Command::new(openssh("ssh.exe")).args(crawlspace::core::ssh::with_keys(args, &key_files())).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(CREATE_NO_WINDOW).spawn()?;
         if let Some(mut i) = c.stdin.take() {
             // (ssh that ended already says why itself)
             let _ = i.write_all(input.as_bytes());
@@ -434,6 +434,127 @@ pub fn affinity_key() -> Result<(PathBuf, String)> {
 
 /// The public key of this PC that ssh uses by itself, if there is one.
 pub fn public_key() -> Option<PathBuf> {
+    if let Some(k) = imported() {
+        return Some(PathBuf::from(format!("{}.pub", k.display())));
+    }
+    own_key()
+}
+
+static IMPORTED: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+/// The private key that the user imported, while it is the one to use.
+pub fn imported() -> Option<PathBuf> {
+    IMPORTED.read().unwrap().clone()
+}
+
+fn ssh_dir() -> Result<PathBuf> {
+    Ok(PathBuf::from(std::env::var_os("USERPROFILE").ok_or_else(|| anyhow!("no user folder"))?).join(".ssh"))
+}
+
+/// Uses the key with this file name in .ssh, or with "" the PC's own. False when it is gone.
+pub fn use_key(name: &str) -> bool {
+    let file = ssh_dir().ok().map(|d| d.join(name)).filter(|f| !name.is_empty() && f.exists() && f.with_file_name(format!("{name}.pub")).exists());
+    let there = file.is_some() || name.is_empty();
+    *IMPORTED.write().unwrap() = file;
+    there
+}
+
+/// The keys to offer: the imported one, and then the PC's own, for servers that only have that
+/// one. Empty without an imported one, as ssh finds its own by itself.
+pub fn key_files() -> Vec<String> {
+    let Some(k) = imported() else { return vec![] };
+    let own = own_key().map(|p| p.with_extension(""));
+    [Some(k), own].into_iter().flatten().map(|p| p.to_string_lossy().into_owned()).collect()
+}
+
+/// Keeps an imported key in .ssh under a name that is not there yet, for this Windows account
+/// only, and returns the name. `older` is one whose public half ssh-keygen has to tell.
+pub fn keep_key(private: &str, public: Option<&str>) -> Result<String> {
+    use std::io::Write;
+    let dir = ssh_dir()?;
+    std::fs::create_dir_all(&dir)?;
+    let taken = |n: &String| dir.join(n).exists() || dir.join(format!("{n}.pub")).exists();
+    let name = (1..).map(|i| if i == 1 { "crawlspace_imported".to_string() } else { format!("crawlspace_imported_{i}") }).find(|n| !taken(n)).unwrap();
+    let file = dir.join(&name);
+    let kept = (|| {
+        // (empty until nobody else can read it)
+        std::fs::OpenOptions::new().write(true).create_new(true).open(&file)?;
+        let user = std::env::var("USERNAME")?;
+        let domain = std::env::var("USERDOMAIN").map(|d| format!("{d}\\{user}")).unwrap_or(user);
+        let out = Command::new(system("icacls.exe")).arg(&file).args(["/inheritance:r", "/grant:r", &format!("{domain}:F")]).creation_flags(CREATE_NO_WINDOW).output()?;
+        if !out.status.success() {
+            return Err(anyhow!("icacls: {:?}", out.status.code()));
+        }
+        std::fs::OpenOptions::new().write(true).open(&file)?.write_all(private.as_bytes())?;
+        let public = match public {
+            Some(p) => p.to_string(),
+            None => {
+                let out = Command::new(openssh("ssh-keygen.exe")).args(["-y", "-P", "", "-f"]).arg(&file).stdin(std::process::Stdio::null()).creation_flags(CREATE_NO_WINDOW).output()?;
+                if !out.status.success() {
+                    return Err(anyhow!("ssh-keygen can't read the key: {:?}", out.status.code()));
+                }
+                String::from_utf8(out.stdout)?
+            }
+        };
+        std::fs::write(dir.join(format!("{name}.pub")), format!("{}\n", public.trim()))?;
+        Ok(())
+    })();
+    if let Err(e) = kept {
+        let _ = std::fs::remove_file(&file);
+        return Err(e);
+    }
+    Ok(name)
+}
+
+/// A program of Windows itself.
+fn system(name: &str) -> PathBuf {
+    PathBuf::from(std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into())).join("System32").join(name)
+}
+
+/// The text in the clipboard.
+pub fn clipboard() -> Option<String> {
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    use windows::Win32::System::Ole::CF_UNICODETEXT;
+    unsafe {
+        OpenClipboard(None).ok()?;
+        let text = GetClipboardData(CF_UNICODETEXT.0 as u32).ok().and_then(|h| {
+            let mem = windows::Win32::Foundation::HGLOBAL(h.0);
+            let p = GlobalLock(mem) as *const u16;
+            if p.is_null() {
+                return None;
+            }
+            let all = std::slice::from_raw_parts(p, GlobalSize(mem) / 2);
+            let text = String::from_utf16_lossy(&all[..all.iter().position(|c| *c == 0).unwrap_or(all.len())]);
+            let _ = GlobalUnlock(mem);
+            Some(text)
+        });
+        let _ = CloseClipboard();
+        text
+    }
+}
+
+/// Lets the user pick a file. Waits for that, so not on the UI thread.
+pub fn pick_file(title: &str) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OPENFILENAMEW};
+    let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
+    let filter: Vec<u16> = "All Files\0*.*\0\0".encode_utf16().collect();
+    let mut name = [0u16; 1024];
+    let mut o = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        lpstrFilter: windows::core::PCWSTR(filter.as_ptr()),
+        lpstrFile: windows::core::PWSTR(name.as_mut_ptr()),
+        nMaxFile: name.len() as u32,
+        lpstrTitle: windows::core::PCWSTR(title.as_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    unsafe { GetOpenFileNameW(&mut o) }.as_bool().then(|| std::ffi::OsString::from_wide(&name[..name.iter().position(|c| *c == 0).unwrap_or(0)]).into())
+}
+
+/// The key that ssh uses by itself.
+fn own_key() -> Option<PathBuf> {
     let dir = PathBuf::from(std::env::var_os("USERPROFILE")?).join(".ssh");
     // (the order in which ssh tries them)
     ["id_rsa", "id_ecdsa", "id_ed25519"].iter().rev().filter(|n| dir.join(n).exists()).map(|n| dir.join(format!("{n}.pub"))).find(|p| p.exists())
@@ -456,5 +577,34 @@ fn new_key(file: &std::path::Path, comment: &str) -> Result<()> {
         Ok(())
     } else {
         Err(anyhow!("ssh-keygen: {}", String::from_utf8_lossy(&out.stderr)))
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    #[test]
+    fn an_imported_key_is_kept_beside_the_others() {
+        let home = std::env::temp_dir().join(format!("crawlspace-keys-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("USERPROFILE", &home);
+        make_key().unwrap();
+        let own = home.join(".ssh").join("id_ed25519");
+        let before = std::fs::read_to_string(&own).unwrap();
+        let known = std::fs::read_to_string(own.with_extension("pub")).unwrap();
+        // ssh-keygen tells the public half only if nobody else can read the file
+        for name in ["crawlspace_imported", "crawlspace_imported_2"] {
+            assert_eq!(keep_key(&before, None).unwrap(), name);
+            let public = std::fs::read_to_string(home.join(".ssh").join(format!("{name}.pub"))).unwrap();
+            assert!(crawlspace::core::keys::same(&public, &known));
+        }
+        assert!(keep_key("no key", None).is_err() && !home.join(".ssh").join("crawlspace_imported_3").exists());
+        assert!(key_files().is_empty() && use_key("crawlspace_imported"));
+        assert_eq!(key_files().len(), 2);
+        assert!(public_key().unwrap().ends_with("crawlspace_imported.pub"));
+        assert!(!use_key("gone") && public_key().unwrap().ends_with("id_ed25519.pub"));
+        assert_eq!(std::fs::read_to_string(&own).unwrap(), before);
+        let _ = std::fs::remove_dir_all(home);
     }
 }

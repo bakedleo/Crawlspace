@@ -26,6 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 mod care;
 mod entry;
+mod import;
 mod tidy;
 
 /// Everything that can happen.
@@ -59,6 +60,7 @@ pub enum Cmd {
     TakeBack(u32),
     /// Whether DNS knows an address that was typed.
     Known(String, bool),
+    Import(import::Done),
     KeyMade(Result<(), String>),
     /// What the servers offer for a new machine, or why there is nothing.
     Places(Result<Vec<Place>, String>),
@@ -99,6 +101,7 @@ pub enum Click {
     Add,
     Save,
     MakeKey,
+    Import(import::Click),
     CopyKey,
     CopyPrivateKey,
     UserEdited,
@@ -212,6 +215,8 @@ struct App {
     updating: Vec<(String, u32)>,
     /// The private key is in the clipboard under this number.
     secret: Option<u32>,
+    /// A key that waits for its passphrase.
+    locked_key: Option<import::Secret>,
     typed_known: HashMap<String, (bool, Instant)>,
     key_error: String,
     main: Option<MainWindow>,
@@ -268,6 +273,7 @@ impl App {
             care: HashMap::new(),
             updating: vec![],
             secret: None,
+            locked_key: None,
             typed_known: HashMap::new(),
             key_error: String::new(),
             main: None,
@@ -283,6 +289,9 @@ impl App {
             styled: Cell::new(true),
         };
         if !demo {
+            if !sys::use_key(&app.settings.key) {
+                log::warn!("the imported key is gone, so the PC's own is used");
+            }
             for c in app.settings.connections.clone() {
                 app.hosts.push(Host::new(&c.id, &c.name, &c.address));
                 app.connect(&c);
@@ -923,7 +932,7 @@ impl App {
             return self.on_click(Click::Console(self.making_on.clone(), vmid));
         }
         if let Some(t) = ssh::target(&m.plan.user, &m.plan.dns).filter(|_| !self.demo) {
-            if let Err(e) = sys::powershell(&ssh::open_script(&t)) {
+            if let Err(e) = sys::powershell(&ssh::open_script(&t, &sys::key_files())) {
                 log::error!("PowerShell: {e}");
             }
         }
@@ -1171,7 +1180,7 @@ impl App {
         if self.demo {
             return;
         }
-        if let Err(e) = sys::powershell(&ssh::open_script(&t)) {
+        if let Err(e) = sys::powershell(&ssh::open_script(&t, &sys::key_files())) {
             log::error!("PowerShell: {e}");
         }
     }
@@ -1181,7 +1190,7 @@ impl App {
     fn open_host(&mut self, name: &str) {
         self.hide_panel();
         let Some(t) = ssh::target("root", name).filter(|_| !self.demo) else { return };
-        if let Err(e) = sys::powershell(&ssh::open_script(&t)) {
+        if let Err(e) = sys::powershell(&ssh::open_script(&t, &sys::key_files())) {
             log::error!("PowerShell: {e}");
         }
     }
@@ -1193,7 +1202,7 @@ impl App {
             return self.show_keys();
         }
         let text = std::fs::read_to_string(&key).unwrap_or_default();
-        let Some(script) = ssh::put_key_script(&self.settings.ssh_user, &t, &text) else {
+        let Some(script) = ssh::put_key_script(&self.settings.ssh_user, &t, &text, &sys::key_files()) else {
             log::error!("the .pub file holds no key");
             self.key_error = "The file of the public key can't be used. The log says why.".into();
             return self.show_keys();
@@ -1226,7 +1235,7 @@ impl App {
             }
             self.checking.push(t.clone());
             self.rt.spawn_blocking(move || {
-                let state = match sys::ssh_quiet(&ssh::check_args(&t)) {
+                let state = match sys::ssh_quiet(&ssh::check_args(&t, sys::imported().map(|k| k.to_string_lossy().into_owned()).as_deref())) {
                     Ok((code, messages)) => ssh::key_state(code, &messages),
                     Err(e) => {
                         log::error!("ssh: {e}");
@@ -1246,7 +1255,8 @@ impl App {
         if self.demo {
             w.set_key_details("Ed25519, made 30 December 2026".into());
         } else if let Some(k) = &key {
-            let kind = if k.ends_with("id_ed25519.pub") { "Ed25519" } else if k.ends_with("id_rsa.pub") { "RSA" } else { "ECDSA" };
+            w.set_key_imported(sys::imported().is_some());
+            let kind = if sys::imported().is_some() { "Imported" } else if k.ends_with("id_ed25519.pub") { "Ed25519" } else if k.ends_with("id_rsa.pub") { "RSA" } else { "ECDSA" };
             let made = std::fs::metadata(k).and_then(|m| m.modified()).ok().map(|t| chrono::DateTime::<chrono::Local>::from(t).format(", made %-d %B %Y").to_string());
             w.set_key_details(format!("{kind}{}", made.unwrap_or_default()).into());
         }
@@ -1413,6 +1423,7 @@ impl App {
                 self.keys.insert(t, state);
                 self.show_keys();
             }
+            Cmd::Import(d) => self.on_import(d),
             Cmd::KeyMade(r) => {
                 self.key_error = match r {
                     Ok(()) => String::new(),
@@ -1598,6 +1609,7 @@ impl App {
                 }
                 self.show_state();
             }
+            Click::Import(c) => self.on_import_click(c),
             Click::MakeKey => {
                 self.rt.spawn_blocking(|| push(Cmd::KeyMade(sys::make_key().map_err(|e| e.to_string()))));
             }
@@ -1815,6 +1827,7 @@ fn wire_main(w: &MainWindow) {
     w.on_patterns_edited(|| click(Click::Patterns));
     w.on_first_ip(|host, ip| click(Click::FirstIp(host.into(), ip.into())));
     w.on_save_connection(|| click(Click::Save));
+    import::wire(w);
     w.on_make_key(|| click(Click::MakeKey));
     w.on_copy_private_key(|| click(Click::CopyPrivateKey));
     w.on_copy_key(|| click(Click::CopyKey));

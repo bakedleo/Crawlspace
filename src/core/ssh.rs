@@ -23,8 +23,19 @@ fn quoted(s: &str) -> String {
 }
 
 /// Opens a session and stays open afterwards.
-pub fn open_script(target: &str) -> String {
-    format!("$Host.UI.RawUI.WindowTitle = {}; ssh {target}", quoted(target))
+pub fn open_script(target: &str, keys: &[String]) -> String {
+    format!("$Host.UI.RawUI.WindowTitle = {}; ssh {}{target}", quoted(target), offered(keys))
+}
+
+/// For PowerShell: the key files that ssh offers to the server, or nothing for its own choice.
+fn offered(keys: &[String]) -> String {
+    keys.iter().map(|k| format!("-i {} ", quoted(k))).collect()
+}
+
+/// The same for ssh.exe itself. A call that names its key already stays as it is.
+pub fn with_keys(args: &[String], keys: &[String]) -> Vec<String> {
+    let own = args.iter().any(|a| a == "-i");
+    keys.iter().filter(|_| !own).flat_map(|k| ["-i".to_string(), k.clone()]).chain(args.iter().cloned()).collect()
 }
 
 /// Runs on the server as the user, in a terminal: puts the key there, and then lets this one user
@@ -60,7 +71,7 @@ exit 3
 /// Puts the public key on the server and allows sudo without a password. The passwords are typed
 /// in that window, into ssh and sudo themselves; the app never sees them. None if the key's file
 /// holds something else than a key.
-pub fn put_key_script(user: &str, target: &str, public_key: &str) -> Option<String> {
+pub fn put_key_script(user: &str, target: &str, public_key: &str, keys: &[String]) -> Option<String> {
     // (its comment is left out: it can hold anything)
     let mut parts = public_key.split_whitespace();
     let (kind, key) = (parts.next()?, parts.next()?);
@@ -72,10 +83,11 @@ pub fn put_key_script(user: &str, target: &str, public_key: &str) -> Option<Stri
     // (Windows PowerShell loses double quotes on their way to a program, so there are none)
     let remote = format!("echo {} | base64 -d | sh", base64::engine::general_purpose::STANDARD.encode(script));
     Some(format!(
-        "$Host.UI.RawUI.WindowTitle = {}; Write-Host {}; ssh -t -o StrictHostKeyChecking=accept-new {target} {}; \
+        "$Host.UI.RawUI.WindowTitle = {}; Write-Host {}; ssh {}-t -o StrictHostKeyChecking=accept-new {target} {}; \
          if ($LASTEXITCODE -eq 0) {{ Write-Host 'Done. You can close this window.' }} elseif ($LASTEXITCODE -ne 3 -and $LASTEXITCODE -ne 4) {{ Write-Host 'The key is not on the server yet. Close this window and try again.' }}",
         quoted(target),
         quoted(&format!("This puts the PC's key on {target} and lets {user} use sudo there without a password. If ssh asks for a password, type the one of {user}.")),
+        offered(keys),
         quoted(&remote)
     ))
 }
@@ -90,9 +102,10 @@ pub fn powershell_args(script: &str) -> Vec<String> {
 const CHECK: &str = "sudo -k -n true 2>/dev/null || exit 42";
 
 /// The arguments for ssh.exe that find out, without asking anything, whether the key works, and
-/// whether sudo works without a password.
-pub fn check_args(target: &str) -> Vec<String> {
-    ["-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-o", "StrictHostKeyChecking=accept-new", target, CHECK].map(String::from).to_vec()
+/// whether sudo works without a password. `key` is the only one that counts, if it is given.
+pub fn check_args(target: &str, key: Option<&str>) -> Vec<String> {
+    let only = key.map(|k| ["-i", k, "-o", "IdentitiesOnly=yes"].map(String::from)).into_iter().flatten();
+    only.chain(["-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-o", "StrictHostKeyChecking=accept-new", target, CHECK].map(String::from)).collect()
 }
 
 /// The arguments for ssh.exe that run `command` on a server without asking anything.
@@ -162,6 +175,16 @@ mod tests {
     }
 
     #[test]
+    fn an_imported_key_comes_first() {
+        let keys = [r"C:\Users\O'Neil\.ssh\new".to_string(), r"C:\old".into()];
+        assert!(open_script("alex@x", &keys).ends_with(r"ssh -i 'C:\Users\O''Neil\.ssh\new' -i 'C:\old' alex@x"));
+        assert_eq!(with_keys(&["alex@x".into()], &keys)[..2], ["-i".to_string(), keys[0].clone()]);
+        let own = affinity_args("a", "k", 1, "0").unwrap();
+        assert_eq!(with_keys(&own, &keys), own);
+        assert_eq!(check_args("alex@x", Some("k"))[..4], ["-i", "k", "-o", "IdentitiesOnly=yes"].map(String::from));
+    }
+
+    #[test]
     fn scripts_travel_as_utf16() {
         let a = powershell_args("ssh é");
         let raw = base64::engine::general_purpose::STANDARD.decode(&a[3]).unwrap();
@@ -172,14 +195,14 @@ mod tests {
 
     #[test]
     fn the_command_for_the_server() {
-        let s = put_key_script("alex", "alex@x", KEY).unwrap();
+        let s = put_key_script("alex", "alex@x", KEY, &[]).unwrap();
         assert!(!s.contains('"') && s.len() < 12_000, "{}", s.len());
         let packed = s.split("'echo ").nth(1).unwrap().split(' ').next().unwrap();
         let script = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(packed).unwrap()).unwrap();
         // (nothing of the comment travels)
         assert!(script.contains("0000 crawlspace'") && !script.contains("Neil") && !script.contains('@'), "{script}");
         for (user, key) in [("a;b", KEY), ("alex", "-----BEGIN OPENSSH PRIVATE KEY-----"), ("alex", ""), ("alex", "ssh-ed25519 AAAA'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")] {
-            assert_eq!(put_key_script(user, "alex@x", key), None);
+            assert_eq!(put_key_script(user, "alex@x", key, &[]), None);
         }
     }
 

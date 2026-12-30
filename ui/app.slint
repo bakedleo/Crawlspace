@@ -28,6 +28,17 @@ component KeysPage inherits Page {
     in property <string> message;
     in property <bool> private-copied;
     callback make-key();
+    // an imported key is in use; and one that was just picked wants its passphrase
+    in property <bool> imported;
+    in property <bool> locked;
+    in property <string> import-message;
+    in property <bool> import-bad;
+    property <string> passphrase;
+    callback import-file();
+    callback import-paste();
+    callback unlock(string);
+    callback cancel-import();
+    callback use-own-key();
     callback copy-key();
     callback copy-private-key();
     callback user-edited();
@@ -37,7 +48,7 @@ component KeysPage inherits Page {
     SectionTitle { text: "This PC"; }
     RowCard {
         icon: Ic.key;
-        title: root.has-key ? "Key for This PC" : "No Key Yet";
+        title: root.imported ? "Your Imported Key" : root.has-key ? "Key for This PC" : "No Key Yet";
         sub: root.has-key ? root.key-details : "With a key, servers let this PC in without a password";
         if root.has-key: Mid { Button { text: root.copied ? "Copied" : "Copy Public Key"; clicked => { root.copy-key(); } } }
         if !root.has-key: Mid { Button { text: "Create Key"; primary: true; clicked => { root.make-key(); } } }
@@ -48,6 +59,28 @@ component KeysPage inherits Page {
         sub: root.private-copied ? "Paste it in your password manager now. It leaves the clipboard after a minute" : "Whoever has it can sign in to all your servers. Copy it only to keep it in a password manager";
         Mid { Button { text: root.private-copied ? "Copied" : "Copy Private Key"; clicked => { root.copy-private-key(); } } }
     }
+    RowCard {
+        icon: Ic.key;
+        title: "Import a Key";
+        sub: "A private key of your own, such as one from your password manager. The PC’s present key stays";
+        if root.imported: Mid { Button { text: "Use the PC’s Own Key"; clicked => { root.use-own-key(); } } }
+        Mid { Button { text: "Choose File"; clicked => { root.import-file(); } } }
+        Mid { Button { text: "Paste"; accessible-label: "Paste Key"; clicked => { root.import-paste(); } } }
+    }
+    if root.locked: SettingCard {
+        icon: Ic.lock;
+        title: "Passphrase of the Key";
+        description: "Crawlspace signs in by itself, so it keeps its copy without the passphrase. Only your Windows account can read it";
+        control-width: 340px;
+        fill: true;
+        HorizontalLayout {
+            spacing: 8px;
+            LineEdit { horizontal-stretch: 1; min-width: 60px; accessible-label: "Passphrase"; input-type: password; text <=> root.passphrase; }
+            Button { text: "Import"; primary: true; clicked => { root.unlock(root.passphrase); root.passphrase = ""; } }
+            Button { text: "Cancel"; clicked => { root.passphrase = ""; root.cancel-import(); } }
+        }
+    }
+    if root.import-message != "": Text { text: root.import-message; font-size: 12px; color: root.import-bad ? Look.bad : Look.text-dim; wrap: word-wrap; }
     SettingCard {
         icon: Ic.person;
         title: "User on the Servers";
@@ -218,6 +251,15 @@ export component MainWindow inherits Window {
     in-out property <int> ask;
     public function set-scheme(dark: bool) { Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
 
+    in property <bool> key-imported;
+    in property <bool> key-locked;
+    in property <string> import-message;
+    in property <bool> import-bad;
+    callback import-file();
+    callback import-paste();
+    callback unlock-key(string);
+    callback cancel-import();
+    callback use-own-key();
     in property <[ConnectionRow]> connections;
     // machines that are not on the page of the keys, and why
     in property <string> left-out;
@@ -350,6 +392,15 @@ export component MainWindow inherits Window {
                 private-copied: root.private-copied;
                 copy-private-key => { root.copy-private-key(); }
                 make-key => { root.make-key(); }
+                imported: root.key-imported;
+                locked: root.key-locked;
+                import-message: root.import-message;
+                import-bad: root.import-bad;
+                import-file => { root.import-file(); }
+                import-paste => { root.import-paste(); }
+                unlock(p) => { root.unlock-key(p); }
+                cancel-import => { root.cancel-import(); }
+                use-own-key => { root.use-own-key(); }
                 copy-key => { root.copy-key(); }
                 user-edited => { root.ssh-user-edited(); }
                 put(h, m) => { root.put-key(h, m); }

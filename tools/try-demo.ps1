@@ -87,6 +87,9 @@ try {
   Start-Sleep 4
   Press "SSH Keys"
   Shot "5-ssh-keys"
+  [System.Windows.Forms.Clipboard]::SetText("PuTTY-User-Key-File-3: ssh-ed25519")
+  Press "Paste Key"
+  [void](Find "This is a key of PuTTY (.ppk), which Windows' own ssh can't read. Open it in PuTTYgen, pick Conversions > Export OpenSSH key, and import that file.")
   Press "Copy Private Key"      # only text, not for the clipboard history, and gone after a while
   $held = [System.Windows.Forms.Clipboard]::GetDataObject()
   if ($held.GetData("UnicodeText") -notlike "a made-up private key*") { throw "the private key was not copied" }

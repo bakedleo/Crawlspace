@@ -78,6 +78,8 @@ pub struct Settings {
     pub connections: Vec<Connection>,
     /// The user of the Ubuntu servers, for SSH.
     pub ssh_user: String,
+    /// The file name in .ssh of the key that the user imported, while it is the one to use.
+    pub key: String,
     /// Names in DNS typed by hand, by "id of the server or cluster/number of the machine".
     pub addresses: std::collections::BTreeMap<String, String>,
     /// The storage picked last for a new machine, by Place::key.

@@ -4,6 +4,7 @@ pub mod core {
     pub mod appearance;
     pub mod create;
     pub mod icon;
+    pub mod keys;
     pub mod machines;
     pub mod pattern;
     pub mod settings;

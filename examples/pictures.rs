@@ -122,7 +122,7 @@ fn main() {
             ("reserve-in-unifi-question", 0, &nameless, "attic/101", 4, 780, 480),
             ("remove", 0, &hosts, "attic/103", 5, 1040, 900),
             ("shut-down", 0, &broken, "attic/101", 1, 1040, 760),
-            ("ssh-keys", 1, &hosts, "", 0, 1040, 760),
+            ("ssh-keys", 1, &hosts, "", 0, 1040, 1000),
             ("connections", 2, &broken, "", 0, 1040, 1000),
             ("connections-add", 2, &hosts, "", 0, 1040, 800),
             ("connections-small", 2, &hosts, "", 0, 780, 1000),
@@ -162,6 +162,8 @@ fn main() {
             w.set_demo(true);
             w.set_version(crawlspace::VERSION.into());
             w.set_has_key(true);
+            w.set_key_locked(name == "ssh-keys");
+            w.set_key_imported(name == "ssh-keys");
             w.set_key_details("Ed25519, made 30 December 2026".into());
             w.set_ssh_user("alex".into());
             w.set_time_zone("Europe/Amsterdam".into());
