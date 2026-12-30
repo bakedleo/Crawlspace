@@ -59,7 +59,7 @@ try {
   Press "Connections"
   Shot "6-connections"
   # a click on the tray icon, as Windows reports it
-  $tray = [W]::FindWindowW("CrawlspaceTray", $null)
+  $tray = [W]::FindWindowW("CrawlspaceTray", "CrawlspaceTray")
   if ($tray -eq [IntPtr]::Zero) { throw "no tray window" }
   [void][W]::PostMessageW($tray, 0x800A, [IntPtr]::Zero, [IntPtr]0x400)
   Start-Sleep 2
