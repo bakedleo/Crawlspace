@@ -2,7 +2,7 @@
 import { Button, LineEdit, ScrollView, Palette } from "std-widgets.slint";
 import { Look, Icon, Ic, IconButton, Page, Gap, Mid, State, Card, Hint, SectionTitle, StatusDot, RowCard } from "shared.slint";
 
-export struct MachineRow { vmid: int, name: string, details: string, state: int, state-text: string, running: bool, usable: bool, ssh: bool, problem: string, typed: string, about-address: string, nameless: bool }
+export struct MachineRow { vmid: int, name: string, details: string, state: int, state-text: string, running: bool, usable: bool, ssh: bool, problem: string, typed: string, about-address: string }
 // a new machine that was not finished
 export struct UnfinishedRow { mac: string, name: string, details: string, busy: bool }
 export struct HostRow { id: string, name: string, summary: string, memory: string, failed: bool, ssh: string, machines: [MachineRow] }
@@ -20,12 +20,19 @@ export global Machines {
     callback console(string, int);
     // the DNS name typed for a machine
     callback address(string, int, string);
-    // UniFi is connected, so a machine without a name in DNS can get one: the question about it
+    // UniFi is connected, so the address and the DNS name of a machine can be set there. Held: the
+    // name belongs to another device now
     in property <bool> unifi;
     in property <string> fix-text;
     in property <bool> fix-ready;
     callback fix(string, int);
-    callback fix-now();
+    in-out property <bool> fix-held;
+    in-out property <string> fix-dns;
+    in-out property <string> fix-ip;
+    // the name, the address, whether to restart, whether to take the name from the other
+    callback fix-now(string, string, bool, bool);
+    // asks DNS and UniFi again
+    callback refresh();
     // removing a machine: what goes, and the name to type (empty until the button may work)
     in property <string> remove-text;
     in property <string> remove-name;
@@ -99,17 +106,25 @@ component MachineMore inherits VerticalLayout {
             Button { text: "Cancel"; clicked => { root.confirm = ""; root.ask = 0; } }
         }
     }
-    if root.ask == 0 && Machines.unifi && root.m.nameless: HorizontalLayout {
+    if root.ask == 0 && Machines.unifi && !root.small: HorizontalLayout {
         alignment: start;
-        Button { text: "Reserve in UniFi"; enabled: root.m.usable; clicked => { root.ask = 4; Machines.fix(root.host, root.m.vmid); } }
+        Button { text: "Set IP and DNS Name"; enabled: root.m.usable; clicked => { root.ask = 4; Machines.fix(root.host, root.m.vmid); } }
     }
     if root.ask == 4: VerticalLayout {
         spacing: 8px;
         Text { text: Machines.fix-text; font-size: 14px; color: Look.text; wrap: word-wrap; }
+        if Machines.fix-ready: HorizontalLayout {
+            spacing: 8px;
+            LineEdit { horizontal-stretch: 1; accessible-label: "DNS Name in UniFi"; placeholder-text: "files.lan"; text <=> Machines.fix-dns; edited => { Machines.fix-held = false; } }
+            LineEdit { horizontal-stretch: 1; accessible-label: "IP Address in UniFi"; placeholder-text: "Address"; text <=> Machines.fix-ip; edited => { Machines.fix-held = false; } }
+        }
+        if Machines.fix-ready && root.m.running: Text { text: "A new address counts from the next restart of the machine, if it gets its address from the network (DHCP)."; font-size: 12px; color: Look.text-dim; wrap: word-wrap; }
         HorizontalLayout {
             spacing: 8px;
             alignment: start;
-            Button { text: "Reserve and Restart"; primary: true; enabled: Machines.fix-ready && root.m.usable; clicked => { Machines.fix-now(); } }
+            if Machines.fix-ready && Machines.fix-held: Button { text: "Move the Name Here"; primary: true; enabled: root.m.usable; clicked => { Machines.fix-now(Machines.fix-dns, Machines.fix-ip, false, true); } }
+            if Machines.fix-ready && !Machines.fix-held: Button { text: "Save"; accessible-label: "Save in UniFi"; primary: true; enabled: root.m.usable; clicked => { Machines.fix-now(Machines.fix-dns, Machines.fix-ip, false, false); } }
+            if Machines.fix-ready && !Machines.fix-held && root.m.running: Button { text: "Save and Restart"; enabled: root.m.usable; clicked => { Machines.fix-now(Machines.fix-dns, Machines.fix-ip, true, false); } }
             Button { text: "Cancel"; clicked => { root.ask = 0; } }
         }
     }
@@ -263,7 +278,9 @@ export component MachinesPage inherits Page {
         spacing: 6px;
         if i > 0: Gap { }
         HorizontalLayout {
+            spacing: 8px;
             SectionTitle { text: h.name; horizontal-stretch: 1; vertical-alignment: center; }
+            if i == 0: Button { text: "Refresh"; clicked => { Machines.refresh(); } }
             if h.ssh != "": Button { text: "Open SSH"; accessible-label: "Open SSH to " + h.name; clicked => { Machines.host-ssh(h.ssh); } }
         }
         Hint { text: h.summary; color: h.failed ? Look.bad : Look.text-dim; }

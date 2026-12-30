@@ -5,7 +5,7 @@ use crate::core::create::{image_file, image_url, ranges, setup_script, Plan, Ste
 use crate::core::ubuntu::{add, fstab_script, why, Change, Share};
 use crate::core::ssh;
 use crate::net::proxmox::{Client, Error};
-use crate::net::unifi::{Fault, Reservation, Unifi};
+use crate::net::unifi::{Fault, How, Reservation, Unifi};
 use reqwest::Method;
 use std::sync::Arc;
 use std::time::Duration;
@@ -129,13 +129,13 @@ async fn run(m: &mut Making, step: Step, client: &Client, shell: &Arc<dyn Ssh>, 
         Step::Reserve => {
             let r = Reservation { name: plan.name.clone(), mac: plan.mac.clone(), ip: plan.ip.parse().map_err(|_| "The IP address does not look right.")?, dns: plan.dns.clone() };
             let done = match unifi {
-                Some(u) => u.reserve(&r, false).await,
+                Some(u) => u.reserve(&r, How::New).await,
                 None => Err(Fault::Away("There is no connection to UniFi.".into())),
             };
             m.by_hand = None;
             match done {
                 Ok(()) => Ok(()),
-                Err(Fault::Taken(why)) => Err(why),
+                Err(Fault::Taken(why) | Fault::Held(why)) => Err(why),
                 Err(Fault::Away(why)) => {
                     log::warn!("UniFi: {why}");
                     m.by_hand = Some(why);

@@ -22,12 +22,25 @@ pub enum Fault {
     Away(String),
     /// Something has the address or the name already.
     Taken(String),
+    /// Another device has the DNS name. It can be moved, if the user says so.
+    Held(String),
+}
+
+/// How far an entry may be changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum How {
+    /// For a new machine: nothing that is there.
+    New,
+    /// The user changes the entry of this machine.
+    Edit,
+    /// And takes the DNS name away from the device that has it.
+    Move,
 }
 
 impl Fault {
     pub fn text(&self) -> &str {
         match self {
-            Fault::Away(t) | Fault::Taken(t) => t,
+            Fault::Away(t) | Fault::Taken(t) | Fault::Held(t) => t,
         }
     }
 }
@@ -269,35 +282,52 @@ impl Unifi {
         Ok(used)
     }
 
-    /// Adds the entry for a machine. One that is there already as it should be is fine. With
-    /// `complete`, which the user is asked for, one that UniFi made by itself is filled in: it
-    /// has no name, no fixed address and no DNS name.
-    pub async fn reserve(&self, new: &Reservation, complete: bool) -> Result<(), Fault> {
+    /// Adds the entry for a machine, or changes it. One that is there already as it should be is
+    /// fine. A name that the user gave the device in UniFi stays.
+    pub async fn reserve(&self, new: &Reservation, how: How) -> Result<(), Fault> {
         let all = self.read_all().await?;
         let mut there = None;
+        let mut holder: Option<(&All, &Entry)> = None;
+        let mut called = new.name.clone();
         for a in &all {
             if let Some(e) = a.entries.iter().find(|e| e.mac.eq_ignore_ascii_case(&new.mac)) {
                 if e.is(new) {
                     return Ok(());
                 }
-                let ours = self.made.lock().unwrap().contains(&e.id) || complete && e.empty();
+                let ours = self.made.lock().unwrap().contains(&e.id) || how != How::New;
                 if !ours || !plain(&e.id) {
                     return Err(Fault::Taken(format!("UniFi has another entry for {} already, called {}. It stays as it is.", new.mac, e.called())));
                 }
                 there = Some(e.id.clone());
+                if let Some(n) = e.name.as_ref().filter(|n| how != How::New && !n.is_empty()) {
+                    called = n.clone();
+                }
             }
             let other = |e: &&Entry| !e.mac.eq_ignore_ascii_case(&new.mac);
             if let Some(e) = a.entries.iter().filter(other).find(|e| e.fixed() == Some(new.ip)).or(a.connected.iter().filter(other).find(|c| c.ip == Some(new.ip.to_string()))) {
-                return Err(Fault::Taken(format!("{} belongs to {} in UniFi already. Start over with another address.", new.ip, e.called())));
+                return Err(Fault::Taken(format!("{} belongs to {} in UniFi already. {}", new.ip, e.called(), another(how, "address"))));
             }
-            let named = a.entries.iter().filter(other).any(|e| e.dns().is_some_and(|d| d.eq_ignore_ascii_case(&new.dns)));
-            // (the page of DNS records may list the one of this entry too)
-            let record = |r: &&Record| !(there.is_some() && r.key.eq_ignore_ascii_case(&new.dns) && r.value == new.ip.to_string());
-            if named || a.records.iter().filter(record).any(|r| r.key.eq_ignore_ascii_case(&new.dns)) {
-                return Err(Fault::Taken(format!("UniFi knows the DNS name {} already. Start over with another name.", new.dns)));
+            let named = a.entries.iter().filter(other).find(|e| e.dns().is_some_and(|d| d.eq_ignore_ascii_case(&new.dns)));
+            if let Some(e) = named {
+                match how {
+                    How::Edit => return Err(Fault::Held(format!("{} is the DNS name of {} in UniFi now. A name can only lead to one of them.", new.dns, e.called()))),
+                    How::Move if plain(&e.id) && holder.is_none() => holder = Some((a, e)),
+                    _ => return Err(Fault::Taken(format!("UniFi knows the DNS name {} already. {}", new.dns, another(how, "name")))),
+                }
+            }
+            // (the page of DNS records may list the ones of these entries too)
+            let from = |ip: Option<Ipv4Addr>| ip.map(|i| i.to_string());
+            let ours = a.entries.iter().find(|e| e.mac.eq_ignore_ascii_case(&new.mac));
+            let own = |r: &Record, e: &Entry| e.dns().is_some_and(|d| d.eq_ignore_ascii_case(&r.key)) && from(e.fixed()).as_ref() == Some(&r.value);
+            let record = |r: &&Record| {
+                let same = there.is_some() && r.key.eq_ignore_ascii_case(&new.dns) && r.value == new.ip.to_string();
+                !same && !ours.is_some_and(|e| own(r, e)) && !holder.is_some_and(|(_, e)| own(r, e))
+            };
+            if a.records.iter().filter(record).any(|r| r.key.eq_ignore_ascii_case(&new.dns)) {
+                return Err(Fault::Taken(format!("UniFi knows the DNS name {} already. {}", new.dns, another(how, "name"))));
             }
             if a.records.iter().filter(record).any(|r| r.value == new.ip.to_string()) {
-                return Err(Fault::Taken(format!("{} has a DNS record in UniFi already. Start over with another address.", new.ip)));
+                return Err(Fault::Taken(format!("{} has a DNS record in UniFi already. {}", new.ip, another(how, "address"))));
             }
         }
         if all.iter().any(|a| a.entries.len() >= LIST_ENDS) {
@@ -306,12 +336,12 @@ impl Unifi {
         let fits: Vec<(&All, &Network)> = all.iter().flat_map(|a| a.networks.iter().map(move |n| (a, n))).filter(|(_, n)| n.holds(new.ip)).collect();
         let (a, network) = match fits[..] {
             [one] => one,
-            [] => return Err(Fault::Taken(format!("{} is in none of the networks of UniFi. Start over with another address.", new.ip))),
+            [] => return Err(Fault::Taken(format!("{} is in none of the networks of UniFi. {}", new.ip, another(how, "address")))),
             _ => return Err(away("More than one network of UniFi has this address.")),
         };
         let body = json!({
             "mac": new.mac.to_lowercase(),
-            "name": new.name,
+            "name": called,
             "noted": true,
             "use_fixedip": true,
             "fixed_ip": new.ip,
@@ -320,11 +350,47 @@ impl Unifi {
             "local_dns_record": new.dns,
         });
         let path = format!("/api/s/{}/rest/user", a.site);
+        if let Some((s, e)) = holder {
+            self.name_of(s, e, false).await?;
+            log::info!("UniFi: the DNS name {} moves from {} to {}", new.dns, e.mac, new.mac);
+        }
+        let done = self.put(&path, there, new, &network.id, &body).await;
+        if let (Err(_), Some((s, e))) = (&done, holder) {
+            // it goes back
+            if let Err(e) = self.name_of(s, e, true).await {
+                log::warn!("UniFi: the DNS name could not be given back: {}", e.text());
+            }
+        }
+        done
+    }
+
+    /// Takes the DNS name from an entry or gives it back, and leaves the rest as it is.
+    async fn name_of(&self, a: &All, e: &Entry, on: bool) -> Result<(), Fault> {
+        let mut body = json!({ "mac": e.mac, "noted": true, "use_fixedip": e.use_fixedip, "local_dns_record_enabled": on });
+        let also = [("name", &e.name), ("fixed_ip", &e.fixed_ip), ("network_id", &e.network_id), ("local_dns_record", if on { &e.local_dns_record } else { &None })];
+        for (k, v) in also {
+            if let Some(v) = v.as_ref().filter(|v| !v.is_empty()) {
+                body[k] = json!(v);
+            }
+        }
+        let path = format!("/api/s/{}/rest/user", a.site);
+        let said = self.write(Method::PUT, &format!("{path}/{}", e.id), &body).await;
+        let kept = self.rows::<Entry>(&path).await?;
+        match kept.iter().find(|k| k.id == e.id) {
+            Some(k) if k.dns().is_some() == on && k.fixed() == e.fixed() => Ok(()),
+            _ => {
+                said?;
+                Err(Fault::Away(format!("UniFi did not change the DNS name of {}. Look at its entry there.", e.called())))
+            }
+        }
+    }
+
+    async fn put(&self, path: &str, there: Option<String>, new: &Reservation, network: &str, body: &Value) -> Result<(), Fault> {
         let id = match there {
             Some(id) => id,
             None => {
-                self.write(Method::POST, &path, &body).await?;
-                let kept = self.rows::<Entry>(&path).await?;
+                self.write(Method::POST, path, body).await?;
+                let kept = self.rows::<Entry>(path).await?;
                 let id = kept.into_iter().find(|e| e.mac.eq_ignore_ascii_case(&new.mac)).map(|e| e.id).filter(|i| plain(i));
                 let id = id.ok_or_else(|| away("UniFi said yes to the new entry, but it is not in its list."))?;
                 self.made.lock().unwrap().push(id.clone());
@@ -332,12 +398,12 @@ impl Unifi {
             }
         };
         // some versions keep only a part of a new entry, so the same is written into it once more
-        let again = self.write(Method::PUT, &format!("{path}/{id}"), &body).await;
+        let again = self.write(Method::PUT, &format!("{path}/{id}"), body).await;
         // what counts is what it kept
-        let kept = self.rows::<Entry>(&path).await?;
+        let kept = self.rows::<Entry>(path).await?;
         let Some(e) = kept.iter().find(|e| e.id == id) else { return Err(away("The new entry is gone from UniFi's list.")) };
         log::info!("UniFi: kept {:?} {:?} fixed {} {:?} in {:?}, DNS {} {:?}", e.mac, e.name, e.use_fixedip, e.fixed_ip, e.network_id, e.local_dns_record_enabled, e.local_dns_record);
-        let wrong = e.differs(new, &network.id);
+        let wrong = e.differs(new, network);
         if wrong.is_empty() {
             return Ok(());
         }
@@ -403,6 +469,13 @@ impl Unifi {
             401 | 403 => away("The user in UniFi may not change devices. Give it the role Site Admin for Network."),
             _ => Fault::Away(format!("UniFi refused the entry{}.", if why.is_empty() { format!(" with error {code}") } else { format!(" ({why})") })),
         })
+    }
+}
+
+fn another(how: How, what: &str) -> String {
+    match how {
+        How::New => format!("Start over with another {what}."),
+        _ => format!("Type another {what}."),
     }
 }
 
@@ -522,7 +595,9 @@ pub mod tests {
                     log.lock().unwrap().push(format!("PUT {body}"));
                     let part = if keeps_dns { body.clone() } else { body.replace("local_dns", "x") };
                     let id = if line.ends_with("tv-1") { r#"{"_id":"tv-1","# } else { r#"{"_id":"new-1","# };
-                    *added.lock().unwrap() = vec![part.replacen('{', id, 1)];
+                    let mut added = added.lock().unwrap();
+                    added.retain(|a| !a.contains(&id[..12]));
+                    added.push(part.replacen('{', id, 1));
                     data(String::new())
                 }
                 "/api/s/default/cmd/stamgr" => {
@@ -555,8 +630,8 @@ pub mod tests {
     async fn adds_an_entry_once() {
         // the session ends in between
         let (u, asked) = gateway(8, true).await;
-        assert_eq!(u.reserve(&new(), false).await, Ok(()));
-        assert_eq!(u.reserve(&new(), false).await, Ok(()));
+        assert_eq!(u.reserve(&new(), How::New).await, Ok(()));
+        assert_eq!(u.reserve(&new(), How::New).await, Ok(()));
         let asked = asked.lock().unwrap();
         let written: Vec<Value> = asked.iter().filter(|a| *a != "sign in").map(|a| serde_json::from_str(a.trim_start_matches("PUT ")).unwrap()).collect();
         assert_eq!(written.len(), 2);
@@ -581,7 +656,7 @@ pub mod tests {
         for (change, why) in bad {
             let mut r = new();
             change(&mut r);
-            match u.reserve(&r, true).await {
+            match u.reserve(&r, How::New).await {
                 Err(Fault::Taken(t)) => assert!(t.contains(why), "{t}"),
                 other => panic!("{why}: {other:?}"),
             }
@@ -602,19 +677,34 @@ pub mod tests {
     async fn an_empty_entry_is_filled_in_only_when_asked() {
         let (u, asked) = gateway(99, true).await;
         let tv = Reservation { mac: "BC:24:11:00:00:02".into(), ip: [10, 0, 0, 21].into(), ..new() };
-        assert!(matches!(u.reserve(&tv, false).await, Err(Fault::Taken(t)) if t.contains("called tv")));
+        assert!(matches!(u.reserve(&tv, How::New).await, Err(Fault::Taken(t)) if t.contains("called tv")));
         assert_eq!(asked.lock().unwrap().len(), 1);
-        assert_eq!(u.reserve(&tv, true).await, Ok(()));
+        assert_eq!(u.reserve(&tv, How::Edit).await, Ok(()));
         assert!(asked.lock().unwrap()[1].starts_with("PUT "));
+    }
+
+    #[tokio::test]
+    async fn a_name_moves_only_when_asked() {
+        let (u, asked) = gateway(99, true).await;
+        assert_eq!(u.reserve(&new(), How::New).await, Ok(()));
+        // the replacement, which has an entry without anything
+        let tv = Reservation { mac: "BC:24:11:00:00:02".into(), ip: [10, 0, 0, 21].into(), ..new() };
+        assert!(matches!(u.reserve(&tv, How::Edit).await, Err(Fault::Held(t)) if t.contains("of vm-photos-1")));
+        let before = asked.lock().unwrap().len();
+        assert_eq!(u.reserve(&tv, How::Move).await, Ok(()));
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), before + 2);
+        assert!(asked[before].contains(r#""local_dns_record_enabled":false"#) && asked[before].contains(r#""fixed_ip":"10.0.0.23""#) && asked[before].contains("00:09"));
+        assert!(asked[before + 1].contains(r#""local_dns_record":"photos-1.lan""#) && asked[before + 1].contains("00:02"));
     }
 
     #[tokio::test]
     async fn trouble_leaves_it_to_the_user() {
         let (u, _) = gateway(99, false).await;
-        assert!(matches!(u.reserve(&new(), false).await, Err(Fault::Away(t)) if t.ends_with("but without the DNS name photos-1.lan.")));
+        assert!(matches!(u.reserve(&new(), How::New).await, Err(Fault::Away(t)) if t.ends_with("but without the DNS name photos-1.lan.")));
         let (mut u, asked) = gateway(99, true).await;
         u.password = "wrong".into();
-        assert!(matches!(u.reserve(&new(), false).await, Err(Fault::Away(t)) if t.contains("user name")));
+        assert!(matches!(u.reserve(&new(), How::New).await, Err(Fault::Away(t)) if t.contains("user name")));
         // (a wrong password is tried once, as UniFi locks the user out after a few)
         assert_eq!(asked.lock().unwrap().len(), 1);
         let u = Unifi::at("http://127.0.0.1:1".into(), "a", "b", Arc::default());

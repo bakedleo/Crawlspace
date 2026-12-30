@@ -25,6 +25,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 mod care;
+mod entry;
 mod tidy;
 
 /// Everything that can happen.
@@ -49,12 +50,10 @@ pub enum Cmd {
     /// The next free number of the server with this id, and whether a typed one is free there.
     Number(String, u32),
     NumberChecked(String, String, bool),
-    /// What UniFi would get for a machine that is there already, and what came of it.
-    Fix(String, u32, Result<Reservation, String>),
-    Fixed(String, u32, Result<(), String>),
-    /// What an address that was typed for it belongs to.
+    Entry(entry::Done),
     /// The addresses of hosts, by Place::key.
     Own(Vec<(String, std::net::Ipv4Addr)>),
+    /// What an address that was typed for a new machine belongs to.
     IpChecked(String, Option<names::Taken>),
     /// The private key has been in the clipboard long enough.
     TakeBack(u32),
@@ -72,9 +71,7 @@ pub enum Cmd {
 
 pub enum Click {
     Act(String, u32, i32),
-    /// The question about the entry in UniFi for a machine, and the yes to it.
-    Fix(String, u32),
-    FixNow,
+    Entry(entry::Click),
     HostSsh(String),
     Ssh(String, u32),
     Console(String, u32),
@@ -170,6 +167,8 @@ struct Run {
     client: Arc<Client>,
     pins: Arc<Mutex<PinState>>,
     wake: Arc<tokio::sync::Notify>,
+    /// Set to forget what DNS and UniFi said before.
+    fresh: Arc<std::sync::atomic::AtomicBool>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -201,7 +200,7 @@ struct App {
     own: HashMap<String, std::net::Ipv4Addr>,
     own_asked: HashMap<String, Vec<String>>,
     /// The machine that the user is asked about, and its entry for UniFi.
-    fix: Option<(String, u32, Option<Reservation>)>,
+    fix: Option<(String, u32, Option<entry::Before>)>,
     tidy: tidy::Tidy,
     /// By connection: whether the server lets the app set processor affinity.
     affinity: HashMap<String, bool>,
@@ -334,14 +333,19 @@ impl App {
         let wake = Arc::new(tokio::sync::Notify::new());
         self.next_run += 1;
         let number = self.next_run;
+        let fresh = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let task = self.rt.spawn({
             let (id, client, wake, pattern) = (c.id.clone(), client.clone(), wake.clone(), self.pattern.clone());
-            let unifi = self.unifi_now.clone();
+            let (unifi, fresh) = (self.unifi_now.clone(), fresh.clone());
             async move {
                 let mut failures = 0;
-                let names = Arc::new(Names::default());
+                let mut names = Arc::new(Names::default());
                 let mut located = Located::default();
                 loop {
+                    if fresh.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                        names = Arc::new(Names::default());
+                        located = Located::default();
+                    }
                     let mut r = client.read().await;
                     if let Ok(reading) = &mut r {
                         let unifi = unifi.lock().unwrap().clone();
@@ -367,7 +371,7 @@ impl App {
                 }
             }
         });
-        self.runs.insert(c.id.clone(), Run { number, client, pins, wake, task });
+        self.runs.insert(c.id.clone(), Run { number, client, pins, wake, fresh, task });
     }
 
     fn on_read(&mut self, id: String, number: u64, r: Result<Reading, Error>) {
@@ -785,10 +789,7 @@ impl App {
 
     /// Looks for a free address. `done` gets it, and what UniFi said if it is connected.
     fn suggest(&self, first: std::net::Ipv4Addr, done: impl FnOnce(Option<std::net::Ipv4Addr>, Option<Result<(), String>>) + Send + 'static) {
-        let starts: Vec<_> = self.first_ips().into_values().collect();
-        let all = || self.hosts.iter().flat_map(|h| h.reading.machines.iter());
-        let names: Vec<String> = all().flat_map(|m| self.settings.names.dns_names(&m.name).into_iter().chain(m.typed.as_ref().map(|(t, _)| t.clone()))).collect();
-        let mut known: Vec<std::net::Ipv4Addr> = all().filter_map(|m| m.guest.address.as_ref()?.parse().ok()).chain(self.hosts.iter().flat_map(|h| h.reading.nodes.iter()).filter_map(|n| n.address.as_ref()?.parse().ok())).chain(self.own.values().copied()).collect();
+        let (names, starts, mut known) = self.for_suggestion();
         let unifi = self.unifi.as_ref().map(|(_, u)| u.clone());
         self.rt.spawn(async move {
             let mut asked = None;
@@ -809,45 +810,13 @@ impl App {
         });
     }
 
-    /// Asks the user about the entry in UniFi for a machine that has no name in DNS.
-    fn ask_fix(&mut self, id: String, vmid: u32) {
-        let found = self.hosts.iter().find(|h| h.id == id).and_then(|h| h.machine(vmid)).map(|m| (m.node.clone(), m.name.clone(), m.unnamed.as_ref().map(|(n, _)| n.clone())));
-        let (Some((node, name, Some(dns))), Some(run)) = (found, self.runs.get(&id)) else { return };
-        self.fix = Some((id.clone(), vmid, None));
-        self.show_fix("Looking for a free address…");
-        let Some(first) = self.first_ip(&format!("{id}/{node}")) else {
-            return self.show_fix("Crawlspace does not know where the addresses for this host start. Type its first IP address on the General page.");
-        };
-        let (client, rt) = (run.client.clone(), self.rt.clone());
-        self.suggest(first, move |ip, unifi| {
-            rt.spawn(async move {
-                let r = match (ip, unifi) {
-                    (_, Some(Err(why))) => Err(why),
-                    (None, _) => Err("No free address was found in the range of this host.".to_string()),
-                    (Some(ip), _) => client.mac(&node, vmid).await.map(|mac| Reservation { name, mac, ip, dns }).map_err(|e| e.for_people().to_string()),
-                };
-                push(Cmd::Fix(id, vmid, r));
-            });
-        });
-    }
-
-    fn fix_now(&mut self) {
-        let Some((id, vmid, Some(r))) = self.fix.clone() else { return };
-        let Some(u) = self.unifi.as_ref().map(|(_, u)| u.clone()) else { return };
-        self.fix = Some((id.clone(), vmid, None));
-        self.show_fix("Writing it into UniFi…");
-        self.rt.spawn(async move {
-            let done = u.reserve(&r, true).await.map_err(|f| f.text().to_string());
-            push(Cmd::Fixed(id, vmid, done));
-        });
-    }
-
-    fn show_fix(&self, text: &str) {
-        let ready = matches!(&self.fix, Some((_, _, Some(_))));
-        for m in self.main.iter().map(|w| w.global::<Machines>()).chain(self.panel.iter().map(|w| w.global::<Machines>())) {
-            m.set_fix_text(text.into());
-            m.set_fix_ready(ready);
-        }
+    /// The names of all machines, where the addresses of the hosts start, and the known addresses.
+    fn for_suggestion(&self) -> (Vec<String>, Vec<std::net::Ipv4Addr>, Vec<std::net::Ipv4Addr>) {
+        let starts: Vec<_> = self.first_ips().into_values().collect();
+        let all = || self.hosts.iter().flat_map(|h| h.reading.machines.iter());
+        let names: Vec<String> = all().flat_map(|m| self.settings.names.dns_names(&m.name).into_iter().chain(m.typed.as_ref().map(|(t, _)| t.clone()))).collect();
+        let known: Vec<std::net::Ipv4Addr> = all().filter_map(|m| m.guest.address.as_ref()?.parse().ok()).chain(self.hosts.iter().flat_map(|h| h.reading.nodes.iter()).filter_map(|n| n.address.as_ref()?.parse().ok())).chain(self.own.values().copied()).collect();
+        (names, starts, known)
     }
 
     /// Makes both names of the new machine from what is typed.
@@ -1418,34 +1387,7 @@ impl App {
                     w.set_vmid_note(if free { format!("{typed} is free.") } else { format!("The VM ID {typed} is taken already.") }.into());
                 }
             }
-            Cmd::Fix(id, vmid, r) => {
-                if !matches!(&self.fix, Some((i, v, None)) if *i == id && *v == vmid) {
-                    return;
-                }
-                let text = match &r {
-                    Ok(r) => format!("Reserve {} for {} in UniFi and give it the DNS name {}? It restarts to take the address.", r.ip, r.name, r.dns),
-                    Err(why) => why.clone(),
-                };
-                self.fix = Some((id, vmid, r.ok()));
-                self.show_fix(&text);
-            }
-            Cmd::Fixed(id, vmid, r) => match r {
-                Ok(()) => {
-                    self.fix = None;
-                    self.show_fix("");
-                    if let Some(w) = &self.main {
-                        w.set_ask(0);
-                    }
-                    if let Some(w) = &self.panel {
-                        w.set_ask(0);
-                    }
-                    self.act(id, vmid, 2);
-                }
-                Err(why) => {
-                    log::warn!("UniFi: machine {vmid}: {why}");
-                    self.show_fix(&why);
-                }
-            },
+            Cmd::Entry(d) => self.on_entry(d),
             Cmd::IpChecked(ip, taken) => {
                 if let Some(w) = self.new.as_ref().filter(|w| w.get_ip().trim() == ip) {
                     w.set_ip_bad(taken.is_some());
@@ -1500,8 +1442,7 @@ impl App {
     fn on_click(&mut self, c: Click) {
         match c {
             Click::Act(id, vmid, a) => self.act(id, vmid, a),
-            Click::Fix(id, vmid) => self.ask_fix(id, vmid),
-            Click::FixNow => self.fix_now(),
+            Click::Entry(c) => self.on_entry_click(c),
             Click::HostSsh(name) => self.open_host(&name),
             Click::Ssh(id, vmid) => self.open_ssh(&id, vmid),
             Click::Console(id, vmid) => {
@@ -1853,8 +1794,7 @@ fn wire_machines(m: &Machines) {
     m.on_create(|| click(Click::NewMachine));
     tidy::wire_machines(m);
     m.on_act(|id, vmid, a| click(Click::Act(id.into(), vmid as u32, a)));
-    m.on_fix(|id, vmid| click(Click::Fix(id.into(), vmid as u32)));
-    m.on_fix_now(|| click(Click::FixNow));
+    entry::wire(m);
     m.on_host_ssh(|name| click(Click::HostSsh(name.into())));
     m.on_ssh(|id, vmid| click(Click::Ssh(id.into(), vmid as u32)));
     m.on_address(|id, vmid, t| click(Click::Address(id.into(), vmid as u32, t.into())));

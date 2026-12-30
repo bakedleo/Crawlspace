@@ -177,7 +177,10 @@ fn main() {
             w.set_opened(opened.into());
             w.global::<Machines>().set_unifi(name.starts_with("reserve"));
             w.global::<Machines>().set_fix_ready(true);
-            w.global::<Machines>().set_fix_text("Reserve 192.168.1.23 for media-server in UniFi and give it the DNS name media-1.home.arpa? It restarts to take the address.".into());
+            w.global::<Machines>().set_fix_held(true);
+            w.global::<Machines>().set_fix_dns("media-1.home.arpa".into());
+            w.global::<Machines>().set_fix_ip("192.168.1.23".into());
+            w.global::<Machines>().set_fix_text("media-1.home.arpa is the DNS name of media-server-old in UniFi now. A name can only lead to one of them.".into());
             w.set_ask(ask);
             if name == "remove" {
                 let g = w.global::<Machines>();
