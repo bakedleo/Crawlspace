@@ -37,15 +37,24 @@ function Find($name, $tries = 20) {
   throw "not found: $name"
 }
 function Press($name) {
-  $e = Find $name
-  $pattern = $null
-  if ($e.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) { $pattern.Invoke() }
-  elseif ($e.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) { $pattern.Toggle() }
-  elseif ($e.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern)) { $pattern.Select() }
-  else { throw "cannot press: $name" }
-  Start-Sleep -Milliseconds 700
+  [void](Find $name)
+  $of = New-Object System.Windows.Automation.PropertyCondition($auto::ProcessIdProperty, $p.Id)
+  $is = New-Object System.Windows.Automation.PropertyCondition($auto::NameProperty, $name)
+  # (a card can have a text with the name of its button)
+  foreach ($w in $auto::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, $of)) {
+    foreach ($e in $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $is)) {
+      $pattern = $null
+      if ($e.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) { $pattern.Invoke() }
+      elseif ($e.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) { $pattern.Toggle() }
+      elseif ($e.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern)) { $pattern.Select() }
+      else { continue }
+      Start-Sleep -Milliseconds 700
+      return
+    }
+  }
+  throw "cannot press: $name"
 }
-function Type($name, $text) {
+function Fill($name, $text) {
   $is = New-Object System.Windows.Automation.AndCondition(
     (New-Object System.Windows.Automation.PropertyCondition($auto::ProcessIdProperty, $p.Id)),
     (New-Object System.Windows.Automation.PropertyCondition($auto::NameProperty, $name)),
@@ -76,8 +85,8 @@ try {
   Shot "8-new-machine"
   Press "Create"                # nothing filled in yet: says what is missing
   Shot "8-new-machine-empty"
-  Type "Name" "photo-server"
-  Type "Reserved Address" "192.168.1.23"
+  Fill "Name" "photo-server"
+  Fill "Reserved Address" "192.168.1.23"
   Press "Processor Affinity"
   Press "Processor 4"
   Press "Processor 5"
