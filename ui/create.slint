@@ -179,43 +179,53 @@ export component NewWindow inherits Window {
             if root.finished: Button { text: root.can-ssh ? "Open SSH" : "Open Console"; primary: true; clicked => { root.open(); } }
         }
     }
-    if root.waiting == "" && root.steps.length == 0: Page {
-        title: "New Virtual Machine";
-        SettingCard { icon: Ic.tag; title: "Name"; description: root.full-name == "" || root.full-name == root.name ? "What runs on it" : root.full-name + " in Proxmox"; fill: true; LineEdit { accessible-label: "Name"; placeholder-text: "photos"; text <=> root.name; edited => { root.name-edited(); } } }
-        SettingCard { icon: Ic.server; title: "Server"; description: root.place-free; fill: true; ComboBox { accessible-label: "Server"; model: root.places; current-index <=> root.place; selected => { root.picked-place(); } } }
-        SettingCard { icon: Ic.desktop; title: "System"; description: root.system-hint; fill: true; ComboBox { accessible-label: "System"; model: root.systems; current-index <=> root.system; selected => { root.picked-other(); } } }
-        Gap { }
-        SectionTitle { text: "Hardware"; }
-        SettingCard { icon: Ic.storage; title: "Disk Size (GB)"; description: root.ubuntu ? "Ubuntu uses all of it" : ""; control-width: 160px; fill: true; SpinBox { accessible-label: "Disk Size"; minimum: 8; maximum: 64000; value <=> root.disk; } }
-        if root.storages.length > 1: SettingCard { icon: Ic.storage; title: "Storage"; description: "Where the disk is kept"; fill: true; ComboBox { accessible-label: "Storage"; model: root.storages; current-index <=> root.storage; selected => { root.picked-other(); } } }
-        SettingCard { icon: Ic.resize; title: "Memory (GB)"; control-width: 160px; fill: true; SpinBox { accessible-label: "Memory"; minimum: 1; maximum: root.memory-max; value <=> root.memory; } }
-        Card {
-            VerticalLayout {
-                padding-left: 18px;
-                padding-right: 18px;
-                padding-top: 14px;
-                padding-bottom: 14px;
-                spacing: 12px;
-                Line { icon: Ic.wrench; title: "Processors"; description: root.cpus-hint; SpinBox { accessible-label: "Processors"; width: 160px; minimum: 1; maximum: root.cpus-max; value <=> root.cpus; } }
-                Line { title: "Processor Affinity"; description: root.affinity ? "Runs only on the picked ones" : "Runs on any of them"; Switch { accessible-label: "Processor Affinity"; checked <=> root.affinity; } }
-                if root.affinity: HorizontalLayout { padding-left: 36px; Cores { picked: root.cores; toggled(i) => { root.toggled-core(i); } } }
+    if root.waiting == "" && root.steps.length == 0: VerticalLayout {
+        Page {
+            vertical-stretch: 1;
+            title: "New Virtual Machine";
+            SettingCard { icon: Ic.tag; title: "Name"; description: root.full-name == "" || root.full-name == root.name ? "What runs on it" : root.full-name + " in Proxmox"; fill: true; LineEdit { accessible-label: "Name"; placeholder-text: "photos"; text <=> root.name; edited => { root.name-edited(); } } }
+            SettingCard { icon: Ic.server; title: "Server"; description: root.place-free; fill: true; ComboBox { accessible-label: "Server"; model: root.places; current-index <=> root.place; selected => { root.picked-place(); } } }
+            SettingCard { icon: Ic.desktop; title: "System"; description: root.system-hint; fill: true; ComboBox { accessible-label: "System"; model: root.systems; current-index <=> root.system; selected => { root.picked-other(); } } }
+            Gap { }
+            SectionTitle { text: "Hardware"; }
+            SettingCard { icon: Ic.storage; title: "Disk Size (GB)"; description: root.ubuntu ? "Ubuntu uses all of it" : ""; control-width: 160px; fill: true; SpinBox { accessible-label: "Disk Size"; minimum: 8; maximum: 64000; value <=> root.disk; } }
+            if root.storages.length > 1: SettingCard { icon: Ic.storage; title: "Storage"; description: "Where the disk is kept"; fill: true; ComboBox { accessible-label: "Storage"; model: root.storages; current-index <=> root.storage; selected => { root.picked-other(); } } }
+            SettingCard { icon: Ic.resize; title: "Memory (GB)"; control-width: 160px; fill: true; SpinBox { accessible-label: "Memory"; minimum: 1; maximum: root.memory-max; value <=> root.memory; } }
+            Card {
+                VerticalLayout {
+                    padding-left: 18px;
+                    padding-right: 18px;
+                    padding-top: 14px;
+                    padding-bottom: 14px;
+                    spacing: 12px;
+                    Line { icon: Ic.wrench; title: "Processors"; description: root.cpus-hint; SpinBox { accessible-label: "Processors"; width: 160px; minimum: 1; maximum: root.cpus-max; value <=> root.cpus; } }
+                    Line { title: "Processor Affinity"; description: root.affinity ? "Runs only on the picked ones" : "Runs on any of them"; Switch { accessible-label: "Processor Affinity"; checked <=> root.affinity; } }
+                    if root.affinity: HorizontalLayout { padding-left: 36px; Cores { picked: root.cores; toggled(i) => { root.toggled-core(i); } } }
+                }
             }
+            Gap { }
+            SectionTitle { text: "Network"; }
+            if root.networks.length > 1: SettingCard { icon: Ic.plug; title: "Bridge"; description: "What most machines of this server use comes first"; fill: true; ComboBox { accessible-label: "Bridge"; model: root.networks; current-index <=> root.network; } }
+            if root.ubuntu: EditLine { icon: Ic.link; title: "DNS Name"; description: "Crawlspace connects to it by this name"; example: "photos.lan"; text <=> root.dns; copied: root.copied == 3; copy => { root.copy-line(3); } }
+            if root.ubuntu: EditLine { icon: Ic.globe; title: "IP Address"; description: root.unifi ? "Reserved in UniFi" : "To reserve in your router"; example: "By itself (DHCP)"; text <=> root.ip; edited => { root.ip-edited(); } copied: root.copied == 2; copy => { root.copy-line(2); } }
+            if root.ubuntu && root.ip-note != "": Text { text: root.ip-note; font-size: 12px; color: root.ip-bad ? Look.bad : Look.text-dim; wrap: word-wrap; }
+            CopyLine { icon: Ic.plug; title: "MAC Address"; description: root.mac; copied: root.copied == 1; copy => { root.copy-line(1); } }
+            if root.ubuntu && root.ip != "": Hint { text: root.unifi ? "After Create, Crawlspace reserves this address in UniFi and adds the DNS name." : "Reserve the IP address for this MAC address in your router and give it the DNS name, now or after pressing Create. The machine starts once DNS knows the name."; }
         }
-        Gap { }
-        SectionTitle { text: "Network"; }
-        if root.networks.length > 1: SettingCard { icon: Ic.plug; title: "Bridge"; description: "What most machines of this server use comes first"; fill: true; ComboBox { accessible-label: "Bridge"; model: root.networks; current-index <=> root.network; } }
-        if root.ubuntu: EditLine { icon: Ic.link; title: "DNS Name"; description: "Crawlspace connects to it by this name"; example: "photos.lan"; text <=> root.dns; copied: root.copied == 3; copy => { root.copy-line(3); } }
-        if root.ubuntu: EditLine { icon: Ic.globe; title: "IP Address"; description: root.unifi ? "Reserved in UniFi" : "To reserve in your router"; example: "By itself (DHCP)"; text <=> root.ip; edited => { root.ip-edited(); } copied: root.copied == 2; copy => { root.copy-line(2); } }
-        if root.ubuntu && root.ip-note != "": Text { text: root.ip-note; font-size: 12px; color: root.ip-bad ? Look.bad : Look.text-dim; wrap: word-wrap; }
-        CopyLine { icon: Ic.plug; title: "MAC Address"; description: root.mac; copied: root.copied == 1; copy => { root.copy-line(1); } }
-        if root.ubuntu && root.ip != "": Hint { text: root.unifi ? "After Create, Crawlspace reserves this address in UniFi and adds the DNS name." : "Reserve the IP address for this MAC address in your router and give it the DNS name, now or after pressing Create. The machine starts once DNS knows the name."; }
-        if root.message != "": Text { text: root.message; color: Look.bad; wrap: word-wrap; }
-        HorizontalLayout {
-            padding-top: 8px;
-            spacing: 8px;
-            alignment: end;
-            Button { text: "Cancel"; clicked => { root.cancel(); } }
-            Button { text: "Create"; primary: true; clicked => { root.create(); } }
+        // always in view, however long the form is
+        Rectangle { height: 1px; background: Look.card-border; }
+        VerticalLayout {
+            padding: 16px;
+            padding-left: 28px;
+            padding-right: 28px;
+            spacing: 10px;
+            if root.message != "": Text { text: root.message; color: Look.bad; wrap: word-wrap; }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                Button { text: "Cancel"; clicked => { root.cancel(); } }
+                Button { text: "Create"; primary: true; clicked => { root.create(); } }
+            }
         }
     }
 }

@@ -585,6 +585,13 @@ impl App {
             };
             w.global::<Look>().set_icon_font(sys::icon_face().into());
             wire_new(&w);
+            // no higher than the screen, so that Create stays in view (40: the title bar)
+            let (area, scale) = sys::work_area(None);
+            let high = ((area.bottom - area.top) as f32 / scale - 40.0).clamp(420.0, 880.0);
+            w.window().set_size(slint::LogicalSize::new(700.0, high));
+            let left = (area.right - area.left - (700.0 * scale) as i32) / 2;
+            let above = (area.bottom - area.top - ((high + 40.0) * scale) as i32) / 2;
+            w.window().set_position(slint::PhysicalPosition::new(area.left + left.max(0), area.top + above.max(0)));
             self.new = Some(w);
         }
         // a form that is open, or a machine that is not done, stays as it is
