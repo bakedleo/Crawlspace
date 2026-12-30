@@ -57,8 +57,6 @@ pub struct Guest {
     pub system: Option<String>,
     /// Linux, so SSH can be expected.
     pub linux: bool,
-    /// Of its network cards, asked only while there is no address.
-    pub macs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -75,8 +73,18 @@ pub struct Machine {
     pub guest: Guest,
     /// Its name in DNS, once that is known to lead to it.
     pub dns: Option<String>,
-    /// The address that the user typed for it, and whether DNS knows it.
+    /// The name in DNS that it should have, when that one does not lead to it.
+    pub unnamed: Option<(String, Unnamed)>,
+    /// The name in DNS that the user typed for it, and whether DNS knows it.
     pub typed: Option<(String, bool)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unnamed {
+    /// DNS does not know the name.
+    Unknown,
+    /// The name leads to another machine.
+    Elsewhere,
 }
 
 /// One host: a server of its own, or a part of a cluster.
@@ -222,11 +230,10 @@ impl Host {
         r.nodes
             .iter()
             .map(|n| {
-                let address = n.address.as_ref().filter(|_| several).unwrap_or(&self.address);
-                let mut summary = format!("Proxmox {} at {address}.", r.version);
+                let mut summary = if several { format!("Proxmox {}.", r.version) } else { format!("Proxmox {} at {}.", r.version, self.address) };
                 let mut memory = String::new();
                 if !n.online {
-                    summary = format!("This host at {address} does not answer.");
+                    summary = "This host does not answer.".into();
                     memory = "Not connected".into();
                 } else if n.memory > 0 {
                     memory = format!("{} of {} memory", number(n.memory_used, n.memory), size(n.memory));
@@ -274,30 +281,29 @@ impl Machine {
         parts.join(", ")
     }
 
-    /// Where it is reached: at the address the user typed, unless DNS does not know that one, or
-    /// at its name, or else at its IP address.
+    /// Its name in DNS, where it is reached: the one the user typed, unless DNS does not know it.
     pub fn address(&self) -> Option<&str> {
         let typed = self.typed.as_ref().filter(|(_, known)| *known).map(|(a, _)| a.as_str());
-        typed.or(self.dns.as_deref()).or(self.guest.address.as_deref())
+        typed.or(self.dns.as_deref())
     }
 
     /// The line about that, when the machine is opened in the list.
     pub fn about_address(&self) -> String {
-        let ip = self.guest.address.as_deref();
-        match (&self.typed, self.address(), ip) {
+        match (&self.typed, self.address(), &self.unnamed) {
+            (Some((t, false)), ..) if t.parse::<std::net::IpAddr>().is_ok() => "Type a DNS name. Crawlspace does not use IP addresses.".into(),
             (Some((t, false)), Some(a), _) => format!("DNS does not know {t}, so SSH goes to {a}."),
             (Some((t, false)), None, _) => format!("DNS does not know {t}."),
-            (_, Some(a), Some(ip)) if a != ip => format!("SSH goes to {a}, which is {ip} now."),
-            (_, Some(a), None) => format!("SSH goes to {a}."),
-            (_, Some(a), _) => format!("SSH goes to {a}. DNS has no name for it."),
-            (_, None, _) if self.running => "Proxmox knows no address for it. It has one once its guest agent runs, or type it here.".into(),
+            (_, Some(a), _) => format!("SSH goes to {a}."),
+            (_, None, Some((n, Unnamed::Unknown))) => format!("DNS does not know {n}. Add it there, or type the name that this machine has."),
+            (_, None, Some((n, Unnamed::Elsewhere))) => format!("DNS sends {n} to another machine. Correct it there, or type the name that this machine has."),
+            (_, None, None) if self.running => "Type the DNS name of this machine for SSH.".into(),
             _ => String::new(),
         }
     }
 
     pub fn can_ssh(&self) -> bool {
         let typed = self.typed.as_ref().is_some_and(|(_, known)| *known);
-        self.running && (typed || self.guest.linux && self.guest.address.is_some())
+        self.running && (typed || self.guest.linux && self.dns.is_some())
     }
 }
 
@@ -375,8 +381,9 @@ pub fn demo() -> Vec<Host> {
         away: false,
         cpus,
         memory: gb(memory),
-        guest: Guest { address: (running && last > 0).then(|| format!("192.168.1.{last}")), system: system.map(String::from), linux: system.is_some_and(|s| s.starts_with("Ubuntu")), macs: vec![] },
+        guest: Guest { address: (running && last > 0).then(|| format!("192.168.1.{last}")), system: system.map(String::from), linux: system.is_some_and(|s| s.starts_with("Ubuntu")) },
         dns: (running && last > 0).then(|| format!("{name}.home.arpa")),
+        unnamed: None,
         typed: None,
     };
     let host = |id: &str, name: &str, last: u8, mem: (u64, u64), disk: (u64, u64), machines| Host {
@@ -388,7 +395,7 @@ pub fn demo() -> Vec<Host> {
             machines,
             ..Default::default()
         },
-        ..Host::new(id, name, &format!("192.168.1.{last}"))
+        ..Host::new(id, name, &format!("pve{}.home.arpa", last - 9))
     };
     vec![
         host(
@@ -413,7 +420,8 @@ pub fn demo_done(host: &mut Host, vmid: u32, a: Action) {
     if let Some(m) = host.reading.machines.iter_mut().find(|m| m.vmid == vmid) {
         m.running = matches!(a, Action::Start | Action::Restart);
         if m.running && m.guest.address.is_none() {
-            m.guest = Guest { address: Some(format!("192.168.1.{}", 40 + vmid % 100)), system: Some("Ubuntu 26.04 LTS".into()), linux: true, macs: vec![] };
+            m.dns = Some(format!("{}.home.arpa", m.name));
+            m.guest = Guest { address: Some(format!("192.168.1.{}", 40 + vmid % 100)), system: Some("Ubuntu 26.04 LTS".into()), linux: true };
         }
     }
 }
@@ -429,8 +437,9 @@ pub fn demo_made(host: &mut Host, p: &crate::core::create::Plan) {
         away: false,
         cpus: p.cpus,
         memory: p.memory_gb as u64 * GB as u64,
-        guest: Guest { address: ubuntu.then(|| p.address.clone()), system: ubuntu.then(|| p.system.label()), linux: ubuntu, macs: vec![] },
-        dns: None,
+        guest: Guest { address: None, system: ubuntu.then(|| p.system.label()), linux: ubuntu },
+        dns: ubuntu.then(|| p.dns.clone()),
+        unnamed: None,
         typed: None,
     });
 }
@@ -452,7 +461,7 @@ mod tests {
     #[test]
     fn lines_of_the_demo() {
         let h = &demo()[0];
-        assert_eq!(h.parts()[0].summary, "Proxmox 9.3 at 192.168.1.10. Using 18 of 64 GB memory and 310 GB of 1.8 TB storage.");
+        assert_eq!(h.parts()[0].summary, "Proxmox 9.3 at pve1.home.arpa. Using 18 of 64 GB memory and 310 GB of 1.8 TB storage.");
         assert_eq!(h.reading.machines[0].details(), "Ubuntu 26.04 LTS, media-server.home.arpa, 4 CPUs, 8 GB");
         assert_eq!(h.reading.machines[2].details(), "2 CPUs, 4 GB");
         assert!(h.reading.machines[0].can_ssh() && !h.reading.machines[1].can_ssh());
@@ -493,7 +502,7 @@ mod tests {
         assert_eq!(overview(&hosts).1, "3 of 4 machines running");
         let parts = hosts[0].parts();
         assert_eq!(parts.iter().map(|p| (p.title.as_str(), p.machines.len())).collect::<Vec<_>>(), [("pve1", 3), ("pve2", 1)]);
-        assert!(parts[1].summary.starts_with("Proxmox 9.3 at 192.168.1.11."));
+        assert!(parts[1].summary.starts_with("Proxmox 9.3. Using"));
         // the first way is lost: the second one stands for the cluster
         hosts[0].link = Link::Failed("No answer.".into());
         assert_eq!(shown(&hosts).map(|h| h.id.as_str()).collect::<Vec<_>>(), ["basement"]);
@@ -524,16 +533,19 @@ mod tests {
     }
 
     #[test]
-    fn a_name_comes_before_an_address() {
+    fn ssh_goes_to_a_name() {
         let mut m = demo()[0].reading.machines[0].clone();
-        assert_eq!(m.about_address(), "SSH goes to media-server.home.arpa, which is 192.168.1.21 now.");
+        assert_eq!(m.about_address(), "SSH goes to media-server.home.arpa.");
         m.typed = Some(("media".into(), true));
         assert_eq!(m.address(), Some("media"));
         m.typed = Some(("wrong".into(), false));
         assert_eq!(m.about_address(), "DNS does not know wrong, so SSH goes to media-server.home.arpa.");
         m.dns = None;
-        assert_eq!(m.address(), Some("192.168.1.21"));
-        // a typed address makes up for a guest agent that is not there
+        m.typed = None;
+        m.unnamed = Some(("media".into(), Unnamed::Unknown));
+        assert_eq!((m.address(), m.can_ssh()), (None, false));
+        assert!(m.about_address().starts_with("DNS does not know media. Add it"));
+        // a typed name makes up for a guest agent that is not there
         let mut m = demo()[0].reading.machines[1].clone();
         assert!(!m.can_ssh());
         m.typed = Some(("ha".into(), true));

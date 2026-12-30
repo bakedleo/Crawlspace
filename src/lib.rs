@@ -5,6 +5,7 @@ pub mod core {
     pub mod create;
     pub mod icon;
     pub mod machines;
+    pub mod pattern;
     pub mod settings;
     pub mod ssh;
     pub mod ubuntu;
@@ -16,7 +17,6 @@ pub mod net {
     pub mod proxmox;
     pub mod tls;
     pub mod ubuntu;
-    pub mod unifi;
 }
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

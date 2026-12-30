@@ -20,8 +20,10 @@ pub struct Said {
 pub trait Ssh: Send + Sync {
     /// Runs ssh with this on its standard input, and waits for its end.
     fn run(&self, args: &[String], input: &str) -> std::io::Result<Said>;
-    /// Forgets the key of the server that was at this address before.
-    fn forget(&self, address: &str);
+    /// Forgets the key of the server that had this name before.
+    fn forget(&self, name: &str);
+    /// Whether DNS knows the name, asked anew.
+    fn known(&self, name: &str) -> bool;
 }
 
 /// A machine that is being made.
@@ -56,13 +58,9 @@ pub async fn make(mut m: Making, client: Arc<Client>, shell: Arc<dyn Ssh>, repor
     m.failed = None;
     report(m.clone());
     let steps = m.plan.steps();
-    if m.plan.is_ubuntu() && m.vmid.is_none() && tokio::net::lookup_host((m.plan.address.as_str(), 22)).await.map_or(true, |mut a| a.next().is_none()) {
-        m.failed = Some(format!("DNS does not know {} yet. Give the reserved address this name in UniFi, or start over with the IP address.", m.plan.address));
-        return report(m);
-    }
     // nothing of ours can be there before the machine is started
-    if m.plan.is_ubuntu() && steps[m.done] <= Step::Start && answers(&m.plan.address).await {
-        m.failed = Some(format!("Something at {} answers already. Reserve another address for this machine.", m.plan.address));
+    if m.plan.is_ubuntu() && steps[m.done] <= Step::Start && known(&shell, &m.plan.dns).await && answers(&m.plan.dns).await {
+        m.failed = Some(format!("Something at {} answers already. Give this machine another name.", m.plan.dns));
         return report(m);
     }
     while m.done < steps.len() {
@@ -78,8 +76,13 @@ pub async fn make(mut m: Making, client: Arc<Client>, shell: Arc<dyn Ssh>, repor
     }
 }
 
-async fn answers(address: &str) -> bool {
-    matches!(tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect((address, 22))).await, Ok(Ok(_)))
+async fn known(shell: &Arc<dyn Ssh>, name: &str) -> bool {
+    let (s, name) = (shell.clone(), name.to_string());
+    tokio::task::spawn_blocking(move || s.known(&name)).await.unwrap_or(false)
+}
+
+async fn answers(name: &str) -> bool {
+    matches!(tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect((name, 22))).await, Ok(Ok(_)))
 }
 
 fn told(step: Step, e: Error) -> String {
@@ -135,29 +138,48 @@ async fn run(m: &mut Making, step: Step, client: &Client, shell: &Arc<dyn Ssh>) 
             }
             .into())
         }
-        Step::Start => client.ask(Method::POST, node, &format!("qemu/{}/status/start", number(m)?), &[], 600).await.map_err(proxmox),
-        Step::Wait => {
-            // it is new, so a key known for this address is of a machine that is gone
-            let (s, address) = (shell.clone(), plan.address.clone());
-            let _ = tokio::task::spawn_blocking(move || s.forget(&address)).await;
-            let target = target(&plan)?;
-            let mut last = String::new();
-            for _ in 0..120 {
-                if answers(&plan.address).await {
-                    let said = talk(shell, ssh::run_args(&target, "exit"), String::new()).await?;
-                    if said.code == Some(0) {
-                        return Ok(());
-                    }
-                    last = said.messages;
+        Step::Name => {
+            for _ in 0..360 {
+                if known(shell, &plan.dns).await {
+                    return Ok(());
                 }
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
-            log::warn!("no way in: {last}");
-            Err(if last.is_empty() {
-                format!("Nothing answers at {}. Check in UniFi that this address is reserved for {}, restart the machine, and try again.", plan.address, plan.mac)
-            } else {
-                "It answers, but does not let this PC in. If your SSH key has a passphrase, the Windows key agent must hold it.".into()
-            })
+            Err(format!("DNS does not know {} yet. Reserve {} for {} and give it this name, then try again.", plan.dns, plan.ip, plan.mac))
+        }
+        Step::Start => client.ask(Method::POST, node, &format!("qemu/{}/status/start", number(m)?), &[], 600).await.map_err(proxmox),
+        Step::Wait => {
+            // it is new, so a key known for this name is of a machine that is gone
+            let (s, name) = (shell.clone(), plan.dns.clone());
+            let _ = tokio::task::spawn_blocking(move || s.forget(&name)).await;
+            let target = target(&plan)?;
+            let mut why = format!("DNS does not know {} yet. Add it there, then try again.", plan.dns);
+            let (mut restarted, start) = (false, std::time::Instant::now());
+            while start.elapsed() < Duration::from_secs(600) {
+                if known(shell, &plan.dns).await {
+                    why = format!("Nothing answers at {}. Check in your router that the name and its address belong to {}, restart the machine, and try again.", plan.dns, plan.mac);
+                    if answers(&plan.dns).await {
+                        // (DNS can still lead to the machine that had the name or the address before)
+                        let said = talk(shell, ssh::run_args(&target, &format!("grep -qixF {} /sys/class/net/*/address || exit {WRONG_MACHINE}", plan.mac.to_lowercase())), String::new()).await?;
+                        match said.code {
+                            Some(0) => return Ok(()),
+                            Some(WRONG_MACHINE) => why = format!("DNS sends {} to another machine. Nothing was changed on that one. Correct it in your router, then try again.", plan.dns),
+                            _ => {
+                                log::info!("no way in yet: {}", said.messages);
+                                why = "It answers, but does not let this PC in. If your SSH key has a passphrase, the Windows key agent must hold it.".into();
+                            }
+                        }
+                    }
+                } else if plan.ip.is_empty() && !restarted && start.elapsed() > Duration::from_secs(240) {
+                    // at its first start Ubuntu asks for an address before it has its own name
+                    restarted = true;
+                    log::info!("restarting it, so that it tells the network its name");
+                    let _ = client.ask(Method::POST, node, &format!("qemu/{}/status/reboot", number(m)?), &[], 300).await;
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            log::warn!("{why}");
+            Err(why)
         }
         Step::SetUp => {
             let said = talk(shell, ssh::run_args(&target(&plan)?, "sudo -n bash -s"), setup_script(&plan)).await?;
@@ -167,7 +189,7 @@ async fn run(m: &mut Making, step: Step, client: &Client, shell: &Arc<dyn Ssh>) 
             let end: Vec<&str> = said.messages.lines().rev().take(12).collect();
             log::warn!("setup ended with {:?}: {}", said.code, end.into_iter().rev().collect::<Vec<_>>().join("\n"));
             Err(match said.code {
-                Some(WRONG_MACHINE) => format!("Another machine answers at {}, so nothing was changed on it. Check the reservation in UniFi.", plan.address),
+                Some(WRONG_MACHINE) => format!("Another machine answers at {}, so nothing was changed on it. Correct the name in your router.", plan.dns),
                 Some(NO_PACKAGES) => "Ubuntu could not install the packages. Check their names on the Ubuntu Servers page and the machine’s way to the internet.".into(),
                 _ => "The setup did not finish. The log says why.".into(),
             })
@@ -180,7 +202,7 @@ fn number(m: &Making) -> Result<u32, String> {
 }
 
 fn target(p: &Plan) -> Result<String, String> {
-    ssh::target(&p.user, &p.address).ok_or_else(|| "The user or the address can't be used for SSH.".into())
+    ssh::target(&p.user, &p.dns).ok_or_else(|| "The user or the DNS name can't be used for SSH.".into())
 }
 
 pub(crate) async fn talk(shell: &Arc<dyn Ssh>, args: Vec<String>, input: String) -> Result<Said, String> {
@@ -215,10 +237,13 @@ mod tests {
         fn forget(&self, address: &str) {
             self.asked.lock().unwrap().push(format!("forget {address}"));
         }
+        fn known(&self, name: &str) -> bool {
+            name.ends_with(".home.arpa")
+        }
     }
 
     fn making() -> Making {
-        Making { plan: plan(), image_storage: "local".into(), server: "192.168.1.10:8006".into(), affinity_key: "key".into(), vmid: None, done: 0, failed: None }
+        Making { plan: plan(), image_storage: "local".into(), server: "pve1.home.arpa:8006".into(), affinity_key: "key".into(), vmid: None, done: 0, failed: None }
     }
 
     type Asked = Arc<Mutex<Vec<String>>>;
@@ -254,7 +279,7 @@ mod tests {
         let c = proxmox(asked.clone(), "[]").await;
         let shell = Arc::new(Shell::default());
         let mut m = making();
-        for s in [Step::Download, Step::Make, Step::Size, Step::Affinity, Step::Start, Step::SetUp] {
+        for s in [Step::Download, Step::Make, Step::Size, Step::Affinity, Step::Name, Step::Start, Step::SetUp] {
             assert_eq!(step(&mut m, s, &c, &shell).await, Ok(()));
         }
         let asked = asked.lock().unwrap();
@@ -265,8 +290,8 @@ mod tests {
         assert_eq!(asked[4], "PUT /nodes/pve/qemu/104/resize disk=scsi0&size=60G");
         assert_eq!(asked[5], "POST /nodes/pve/qemu/104/status/start");
         let ssh = shell.asked.lock().unwrap();
-        assert_eq!(ssh[0], "root@192.168.1.10 affinity 104 4-7 <0");
-        assert!(ssh[1].starts_with("alex@192.168.1.23 sudo -n bash -s <1"));
+        assert_eq!(ssh[0], "root@pve1.home.arpa affinity 104 4-7 <0");
+        assert!(ssh[1].starts_with("alex@photo-server.home.arpa sudo -n bash -s <1"));
     }
 
     #[tokio::test]

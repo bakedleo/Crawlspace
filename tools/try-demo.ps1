@@ -83,7 +83,20 @@ try {
   if ([System.Windows.Forms.Clipboard]::ContainsText()) { throw "the private key is still in the clipboard" }
   Press "Connections"
   Shot "6-connections"
+  Press "Edit Attic"            # opens on the saved values
+  Press "Replace Token"
+  Shot "6-connection-edit"
+  Press "Cancel"
+  Press "Add a Proxmox Server"
+  Shot "6-connection-add"
+  Press "Cancel"
+  Press "General"
+  Fill "Name in Proxmox" "vm-*-#"
+  Fill "Name in DNS" "*-#.home.arpa"
+  [void](Find "vm-photos-1 is photos-1.home.arpa")
+  Shot "6-general"
   Press "Ubuntu Servers"
+  Start-Sleep 2
   Shot "6-ubuntu-servers"
   Press "Virtual Machines"
   Press "New Virtual Machine"
@@ -91,8 +104,7 @@ try {
   Shot "8-new-machine"
   Press "Create"                # nothing filled in yet: says what is missing
   Shot "8-new-machine-empty"
-  Fill "Name" "photo-server"
-  Fill "Reserved Address" "192.168.1.23"
+  Fill "Name" "photos"
   Press "Processor Affinity"
   Press "Processor 4"
   Press "Processor 5"
@@ -100,10 +112,10 @@ try {
   Press "Create"
   Start-Sleep 1
   Shot "9-making"
-  [void](Find "photo-server Is Ready" 80)
+  [void](Find "vm-photos-1 Is Ready" 80)
   Shot "9-made"
   Press "Close"
-  [void](Find "photo-server")   # in the list
+  [void](Find "vm-photos-1")   # in the list
   Shot "9-list"
   # a click on the tray icon, as Windows reports it
   $tray = [W]::FindWindowW("CrawlspaceTray", "CrawlspaceTray")

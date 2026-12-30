@@ -3,6 +3,7 @@
 
 use crate::core::appearance::Appearance;
 use crate::core::create::Setup;
+use crate::core::pattern::Pattern;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -39,22 +40,13 @@ pub struct Server {
     pub address: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
-pub struct Unifi {
-    pub address: String,
-    /// Encrypted, base64.
-    pub key_enc: String,
-    pub fingerprint: String,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub connections: Vec<Connection>,
     /// The user of the Ubuntu servers, for SSH.
     pub ssh_user: String,
-    /// Addresses typed by hand, by "id of the server or cluster/number of the machine".
+    /// Names in DNS typed by hand, by "id of the server or cluster/number of the machine".
     pub addresses: std::collections::BTreeMap<String, String>,
     /// The storage picked last for a new machine, by Place::key.
     pub storages: std::collections::BTreeMap<String, String>,
@@ -64,8 +56,10 @@ pub struct Settings {
     pub nas: String,
     /// Updates without a snapshot before.
     pub no_snapshots: bool,
-    /// Optional, for the addresses and names of machines.
-    pub unifi: Option<Unifi>,
+    /// How machines are named.
+    pub names: Pattern,
+    /// Where the addresses for new machines start, by Place::key.
+    pub first_ips: std::collections::BTreeMap<String, std::net::Ipv4Addr>,
     /// What every new Ubuntu server gets.
     pub setup: Setup,
     pub appearance: Appearance,
@@ -75,14 +69,22 @@ impl Settings {
     /// Reads the file. One that can't be read is kept beside the new one as settings.bad.json.
     pub fn load(path: &Path) -> Settings {
         let Ok(text) = std::fs::read_to_string(path) else { return Settings::default() };
-        match serde_json::from_str(&text) {
-            Ok(s) => s,
+        match serde_json::from_str::<Settings>(&text) {
+            Ok(s) => s.without_ips(),
             Err(e) => {
                 log::error!("settings file: {e}");
                 let _ = std::fs::rename(path, path.with_file_name("settings.bad.json"));
                 Settings::default()
             }
         }
+    }
+
+    /// Earlier versions could go to IP addresses. A connection keeps its one until it is edited.
+    fn without_ips(mut self) -> Settings {
+        self.addresses.retain(|_, a| !is_ip(a));
+        self.servers.retain(|s| !is_ip(&s.address));
+        self.connections.iter_mut().for_each(|c| c.peers.retain(|p| !is_ip(&p.address)));
+        self
     }
 
     /// Writes the file whole or not at all.
@@ -98,7 +100,12 @@ impl Settings {
     }
 }
 
-/// The address as typed, without https://, a path or spaces. Port 8006 is left out.
+/// An IP address, or what looks like a part of one.
+pub fn is_ip(host: &str) -> bool {
+    host.contains(':') && host.matches(':').count() > 1 || host.split(':').next().unwrap_or_default().chars().all(|c| c.is_ascii_digit() || c == '.')
+}
+
+/// The DNS name as typed, without https://, a path or spaces. Port 8006 is left out.
 pub fn clean_address(typed: &str) -> Result<String, &'static str> {
     let a = typed.trim();
     let a = a.strip_prefix("https://").or_else(|| a.strip_prefix("http://")).unwrap_or(a);
@@ -106,10 +113,13 @@ pub fn clean_address(typed: &str) -> Result<String, &'static str> {
     let a = a.strip_suffix(":8006").unwrap_or(a);
     let (host, port) = a.split_once(':').unwrap_or((a, "8006"));
     if host.is_empty() {
-        return Err("Type the server's address, such as 192.168.1.10.");
+        return Err("Type the server's DNS name, such as pve1.lan.");
     }
     if !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') || host.starts_with('-') || port.parse::<u16>().map_or(true, |p| p == 0) {
-        return Err("This address does not look right. Use one like 192.168.1.10.");
+        return Err("This DNS name does not look right. Use one like pve1.lan.");
+    }
+    if is_ip(host) {
+        return Err("Type the server's DNS name, such as pve1.lan, instead of an IP address.");
     }
     Ok(a.to_lowercase())
 }
@@ -195,9 +205,9 @@ mod tests {
 
     #[test]
     fn addresses() {
-        assert_eq!(clean_address(" https://192.168.1.10:8006/#v1 "), Ok("192.168.1.10".into()));
+        assert_eq!(clean_address(" https://pve1.home.arpa:8006/#v1 "), Ok("pve1.home.arpa".into()));
         assert_eq!(clean_address("PVE.lan:443"), Ok("pve.lan:443".into()));
-        for bad in ["", "a b", "x:0", "x:99999", "me@host", "-x"] {
+        for bad in ["", "a b", "x:0", "x:99999", "me@host", "-x", "192.168.1.10", "192.168.1.10:8006"] {
             assert!(clean_address(bad).is_err(), "{bad}");
         }
     }

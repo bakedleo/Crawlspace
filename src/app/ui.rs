@@ -7,11 +7,11 @@ use crawlspace::core::appearance::{ThemeMode, DEFAULT_SCHEME};
 use crawlspace::core::create::{self, Place};
 use crawlspace::core::icon::ICONS;
 use crawlspace::core::machines::{self, overview, Action, Host, Link, Progress, Reading};
-use crawlspace::core::settings::{self, clean_address, proxmox_command, split_token, Connection, Settings};
+use crawlspace::core::pattern::Pattern;
+use crawlspace::core::settings::{clean_address, proxmox_command, split_token, Connection, Settings};
 use crawlspace::core::ssh::{self, KeyState};
 use crawlspace::net::create::{make, Making};
-use crawlspace::net::names::{Dns, Names};
-use crawlspace::net::unifi::{Facts, Unifi};
+use crawlspace::net::names::{self, Dns, Names};
 use crawlspace::net::proxmox::{Client, Error};
 use crawlspace::net::tls::PinState;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
@@ -40,8 +40,10 @@ pub enum Cmd {
     Affinity(String, bool),
     /// About a server, by user@host.
     Care(String, care::News),
-    /// What UniFi answered, with its address.
-    Unifi(String, Result<Facts, String>),
+    /// For a new machine on this host: the suggested address.
+    Suggested(String, Option<std::net::Ipv4Addr>),
+    /// What an address that was typed for it belongs to.
+    IpChecked(String, Option<names::Taken>),
     /// The private key has been in the clipboard long enough.
     TakeBack(u32),
     /// Whether DNS knows an address that was typed.
@@ -58,9 +60,11 @@ pub enum Click {
     Ssh(String, u32),
     Console(String, u32),
     Address(String, u32, String),
-    SaveUnifi,
     Server(care::ServerClick),
-    RemoveUnifi,
+    Patterns,
+    FirstIp(String, String),
+    NameEdited,
+    IpEdited,
     ClosePanel,
     OpenMain(i32),
     Quit,
@@ -88,7 +92,7 @@ pub enum Click {
     PickedPlace,
     PickedOther,
     Core(i32),
-    CopyMac,
+    CopyLine(i32),
     Create,
     CloseNew,
     Again,
@@ -162,10 +166,8 @@ struct App {
     /// By "user@address".
     keys: HashMap<String, KeyState>,
     checking: Vec<String>,
-    /// What UniFi says, for the readers of the Proxmox servers.
-    unifi_facts: Arc<Mutex<Option<Arc<Facts>>>>,
-    unifi: Option<(Arc<Mutex<PinState>>, tokio::task::JoinHandle<()>)>,
-    unifi_state: Option<Result<String, String>>,
+    /// How machines are named, for the readers of the Proxmox servers.
+    pattern: Arc<Mutex<Pattern>>,
     /// By connection: whether the server lets the app set processor affinity.
     affinity: HashMap<String, bool>,
     /// The connections whose token the server refuses.
@@ -199,8 +201,11 @@ impl App {
         if demo {
             settings.ssh_user = "alex".into();
             settings.setup.time_zone = "Europe/Amsterdam".into();
+            settings.names.dns = "*.home.arpa".into();
+            settings.first_ips.insert("attic/pve".into(), [192, 168, 1, 23].into());
         }
         theme::set_appearance(&settings.appearance);
+        let pattern = Arc::new(Mutex::new(settings.names.clone()));
         let mut app = App {
             demo,
             rt,
@@ -212,9 +217,7 @@ impl App {
             new_certificate: vec![],
             keys: HashMap::new(),
             checking: vec![],
-            unifi_facts: Arc::default(),
-            unifi: None,
-            unifi_state: None,
+            pattern,
             affinity: HashMap::new(),
             bad_token: vec![],
             care: HashMap::new(),
@@ -239,7 +242,6 @@ impl App {
                 app.hosts.push(Host::new(&c.id, &c.name, &c.address));
                 app.connect(&c);
             }
-            app.connect_unifi();
         }
         app
     }
@@ -285,16 +287,16 @@ impl App {
         self.next_run += 1;
         let number = self.next_run;
         let task = self.rt.spawn({
-            let (id, client, wake, facts) = (c.id.clone(), client.clone(), wake.clone(), self.unifi_facts.clone());
+            let (id, client, wake, pattern) = (c.id.clone(), client.clone(), wake.clone(), self.pattern.clone());
             async move {
                 let mut failures = 0;
                 let names = Arc::new(Names::default());
                 loop {
                     let mut r = client.read().await;
                     if let Ok(reading) = &mut r {
-                        let (names, mut with, facts) = (names.clone(), std::mem::take(reading), facts.lock().unwrap().clone());
+                        let (names, mut with, pattern) = (names.clone(), std::mem::take(reading), pattern.lock().unwrap().clone());
                         let with = tokio::task::spawn_blocking(move || {
-                            names.fill(&sys::WindowsDns, facts.as_deref(), &mut with);
+                            names.fill(&sys::WindowsDns, &pattern, &mut with);
                             with
                         });
                         match with.await {
@@ -368,7 +370,7 @@ impl App {
         for h in &mut self.hosts {
             for vmid in h.reading.machines.iter().map(|m| m.vmid).collect::<Vec<_>>() {
                 let typed = self.settings.addresses.get(&h.key(vmid)).cloned();
-                let known = typed.as_ref().is_some_and(|t| t.parse::<std::net::IpAddr>().is_ok() || self.typed_known.get(t).is_some_and(|(k, _)| *k));
+                let known = typed.as_ref().is_some_and(|t| self.typed_known.get(t).is_some_and(|(k, _)| *k));
                 if let Some(m) = h.reading.machines.iter_mut().find(|m| m.vmid == vmid) {
                     m.typed = typed.map(|t| (t, known));
                 }
@@ -464,7 +466,7 @@ impl App {
                 w.set_c_row(r);
             }
             w.set_connections(rows);
-            view::unifi(w, self.settings.unifi.as_ref().map(|u| u.address.as_str()), self.unifi_state.as_ref());
+            view::first_ips(w, &self.hosts, &self.settings.first_ips);
         }
         self.show_keys();
         self.show_servers();
@@ -539,6 +541,9 @@ impl App {
         w.set_time_zone(self.settings.setup.time_zone.as_str().into());
         w.set_packages(self.settings.setup.packages.as_str().into());
         w.set_security_updates(self.settings.setup.security_updates);
+        w.set_proxmox_pattern(self.settings.names.proxmox.as_str().into());
+        w.set_dns_pattern(self.settings.names.dns.as_str().into());
+        w.set_pattern_hint(view::pattern_hint(&self.settings.names).into());
         view::appearance(w, &self.settings.appearance);
         self.show_state();
         self.restyle();
@@ -587,7 +592,10 @@ impl App {
         self.making = None;
         w.set_steps(ModelRc::default());
         w.set_name(SharedString::new());
-        w.set_address(SharedString::new());
+        w.set_full_name(SharedString::new());
+        w.set_dns(SharedString::new());
+        w.set_ip(SharedString::new());
+        w.set_ip_note(SharedString::new());
         w.set_message(SharedString::new());
         w.set_affinity(false);
         w.set_mac(create::mac_of(random()).into());
@@ -633,9 +641,31 @@ impl App {
     }
 
     fn picked_place(&self) {
-        if let Some((w, p)) = self.place() {
-            view::place(w, p, &self.settings.ssh_user, self.settings.storages.get(&p.key()));
+        let Some((w, p)) = self.place() else { return };
+        view::place(w, p, &self.settings.ssh_user, self.settings.storages.get(&p.key()));
+        w.set_ip(SharedString::new());
+        w.set_ip_bad(false);
+        w.set_ip_note(SharedString::new());
+        let Some(first) = self.settings.first_ips.get(&p.key()).copied() else { return };
+        if self.demo {
+            return push(Cmd::Suggested(p.key(), Some(first)));
         }
+        w.set_ip_note("Looking for a free address…".into());
+        let starts: Vec<_> = self.settings.first_ips.values().copied().collect();
+        let all = || self.hosts.iter().flat_map(|h| h.reading.machines.iter());
+        let names: Vec<String> = all().flat_map(|m| [self.settings.names.dns_name(&m.name), m.typed.as_ref().map(|(t, _)| t.clone())]).flatten().collect();
+        let known: Vec<std::net::Ipv4Addr> = all().filter_map(|m| m.guest.address.as_ref()?.parse().ok()).chain(self.hosts.iter().flat_map(|h| h.reading.nodes.iter()).filter_map(|n| n.address.as_ref()?.parse().ok())).collect();
+        let place = p.key();
+        self.rt.spawn_blocking(move || push(Cmd::Suggested(place, names::suggest(&sys::WindowsDns, first, &starts, &names, &known))));
+    }
+
+    /// Makes both names of the new machine from what is typed.
+    fn name_edited(&self) {
+        let Some(w) = &self.new else { return };
+        let names: Vec<String> = self.hosts.iter().flat_map(|h| h.reading.machines.iter().map(|m| m.name.clone())).collect();
+        let full = self.settings.names.new_name(&w.get_name(), &names);
+        w.set_dns(self.settings.names.dns_name(&full).unwrap_or_default().into());
+        w.set_full_name(full.into());
     }
 
     fn create(&mut self) {
@@ -699,7 +729,7 @@ impl App {
             run.wake.notify_one();
         }
         if m.finished() {
-            if let Some(t) = ssh::target(&m.plan.user, &m.plan.address).filter(|_| m.plan.is_ubuntu()) {
+            if let Some(t) = ssh::target(&m.plan.user, &m.plan.dns).filter(|_| m.plan.is_ubuntu()) {
                 self.keys.insert(t, KeyState::Works);
             }
             let (demo, on) = (self.demo, self.making_on.clone());
@@ -717,7 +747,7 @@ impl App {
         if let (false, Some(vmid)) = (m.plan.is_ubuntu(), m.vmid) {
             return self.on_click(Click::Console(self.making_on.clone(), vmid));
         }
-        if let Some(t) = ssh::target(&m.plan.user, &m.plan.address).filter(|_| !self.demo) {
+        if let Some(t) = ssh::target(&m.plan.user, &m.plan.dns).filter(|_| !self.demo) {
             if let Err(e) = sys::powershell(&ssh::open_script(&t)) {
                 log::error!("PowerShell: {e}");
             }
@@ -811,59 +841,6 @@ impl App {
                 push(Cmd::Affinity(id, ready));
             }
         });
-    }
-
-    /// Reads UniFi every minute, if there is a connection to it.
-    fn connect_unifi(&mut self) {
-        if let Some((_, task)) = self.unifi.take() {
-            task.abort();
-        }
-        *self.unifi_facts.lock().unwrap() = None;
-        self.unifi_state = None;
-        let Some(u) = self.settings.unifi.clone().filter(|_| !self.demo) else { return };
-        let key = match sys::unprotect(&u.key_enc) {
-            Ok(k) => k,
-            Err(e) => {
-                log::error!("UniFi key: {e}");
-                self.unifi_state = Some(Err("The saved API key can't be read. Remove the connection and add it again.".into()));
-                return;
-            }
-        };
-        let mut pins = PinState::default();
-        if !u.fingerprint.is_empty() {
-            pins.pinned.insert(u.address.split(':').next().unwrap_or_default().into(), u.fingerprint.clone());
-        }
-        let pins = Arc::new(Mutex::new(pins));
-        let client = Unifi::new(&u.address, &key, pins.clone());
-        let task = self.rt.spawn(async move {
-            loop {
-                push(Cmd::Unifi(u.address.clone(), client.read().await));
-                tokio::time::sleep(Duration::from_secs(60)).await;
-            }
-        });
-        self.unifi = Some((pins, task));
-    }
-
-    fn save_unifi(&mut self) -> Result<(), String> {
-        let Some(w) = &self.main else { return Ok(()) };
-        let address = clean_address(&w.get_u_address())?;
-        let key = w.get_u_key().trim().to_string();
-        if key.is_empty() || !key.chars().all(|c| c.is_ascii_graphic()) {
-            return Err("Paste the API key that UniFi shows.".into());
-        }
-        if self.demo {
-            return Err("This is the demo. Start Crawlspace without --demo to add your servers.".into());
-        }
-        let key_enc = sys::protect(&key).map_err(|e| {
-            log::error!("UniFi key not encrypted: {e}");
-            "Windows could not encrypt the key, so it was not saved.".to_string()
-        })?;
-        w.set_u_key(SharedString::new());
-        w.set_u_address(SharedString::new());
-        self.settings.unifi = Some(settings::Unifi { address, key_enc, fingerprint: String::new() });
-        self.save();
-        self.connect_unifi();
-        Ok(())
     }
 
     fn save_connection(&mut self) -> Result<(), String> {
@@ -1071,7 +1048,7 @@ impl App {
                         w.set_key_copied(false);
                     }
                     if let Some(w) = &self.new {
-                        w.set_copied(false);
+                        w.set_copied(0);
                     }
                 }
                 if self.runs.is_empty() {
@@ -1092,27 +1069,21 @@ impl App {
                 self.show_state();
             }
             Cmd::Care(target, news) => self.on_care(target, news),
-            Cmd::Unifi(address, r) => {
-                let Some(u) = self.settings.unifi.as_mut().filter(|u| u.address == address) else { return };
-                if let (Ok(_), Some((pins, _))) = (&r, &self.unifi) {
-                    let host = address.split(':').next().unwrap_or_default();
-                    if let Some(fp) = pins.lock().unwrap().pinned.get(host).filter(|fp| **fp != u.fingerprint) {
-                        u.fingerprint = fp.clone();
-                        self.save();
-                    }
+            Cmd::Suggested(place, ip) => {
+                if let Some((w, _)) = self.place().filter(|(w, p)| p.key() == place && w.get_ip().is_empty()) {
+                    w.set_ip(ip.map(|i| i.to_string()).unwrap_or_default().into());
+                    w.set_ip_bad(ip.is_none());
+                    w.set_ip_note(match ip {
+                        Some(_) => "A suggestion: DNS has no name for it and nothing answers there. A reservation without a name can't be seen.",
+                        None => "No free address was found in the range of this host.",
+                    }.into());
                 }
-                let state = r.as_ref().map(|f| f.version.clone()).map_err(String::clone);
-                if self.unifi_state.as_ref() != Some(&state) {
-                    match &state {
-                        Ok(v) => log::info!("UniFi Network {v} connected"),
-                        Err(e) => log::warn!("UniFi: {e}"),
-                    }
+            }
+            Cmd::IpChecked(ip, taken) => {
+                if let Some(w) = self.new.as_ref().filter(|w| w.get_ip().trim() == ip) {
+                    w.set_ip_bad(taken.is_some());
+                    w.set_ip_note(taken.map_or("DNS has no name for it and nothing answers there.".into(), |t| t.text()).into());
                 }
-                self.unifi_state = Some(state);
-                if let Ok(f) = r {
-                    *self.unifi_facts.lock().unwrap() = Some(Arc::new(f));
-                }
-                self.show_state();
             }
             Cmd::TakeBack(number) => {
                 sys::take_back(number);
@@ -1237,18 +1208,37 @@ impl App {
                 }
             }
             Click::Server(c) => self.on_server_click(c),
-            Click::SaveUnifi => {
-                let r = self.save_unifi();
-                if let Some(w) = &self.main {
-                    w.set_u_message(r.err().unwrap_or_default().into());
+            Click::Patterns => {
+                let Some(w) = &self.main else { return };
+                let p = Pattern { proxmox: w.get_proxmox_pattern().trim().to_lowercase(), dns: w.get_dns_pattern().trim().to_lowercase() };
+                let problem = p.problem();
+                w.set_pattern_message(problem.unwrap_or_default().into());
+                w.set_pattern_hint(view::pattern_hint(&p).into());
+                if problem.is_none() {
+                    self.settings.names = p.clone();
+                    *self.pattern.lock().unwrap() = p;
+                    self.save();
                 }
-                self.show_state();
             }
-            Click::RemoveUnifi => {
-                self.settings.unifi = None;
+            Click::FirstIp(host, typed) => {
+                let Some(w) = &self.main else { return };
+                let ip = typed.trim().parse::<std::net::Ipv4Addr>().ok().filter(|i| i.is_private());
+                w.set_ip_message(if ip.is_none() && !typed.trim().is_empty() { "Type an address of your network, such as 192.168.1.20, or leave it empty." } else { "" }.into());
+                match ip {
+                    Some(ip) => self.settings.first_ips.insert(host, ip),
+                    None if typed.trim().is_empty() => self.settings.first_ips.remove(&host),
+                    None => return,
+                };
                 self.save();
-                self.connect_unifi();
-                self.show_state();
+            }
+            Click::NameEdited => self.name_edited(),
+            Click::IpEdited => {
+                let Some(w) = &self.new else { return };
+                let ip = w.get_ip().trim().to_string();
+                w.set_ip_note(SharedString::new());
+                if let (Ok(a), false) = (ip.parse::<std::net::Ipv4Addr>(), self.demo) {
+                    self.rt.spawn_blocking(move || push(Cmd::IpChecked(ip, names::taken(&sys::WindowsDns, a))));
+                }
             }
             Click::Save => {
                 let r = self.save_connection();
@@ -1353,11 +1343,11 @@ impl App {
                     }
                 }
             }
-            Click::CopyMac => {
+            Click::CopyLine(which) => {
                 if let Some(w) = &self.new {
-                    match sys::copy_text(&w.get_mac()) {
+                    match sys::copy_text(&[w.get_mac(), w.get_ip(), w.get_dns()][(which - 1).clamp(0, 2) as usize]) {
                         Ok(()) => {
-                            w.set_copied(true);
+                            w.set_copied(which);
                             self.copied();
                         }
                         Err(e) => log::error!("clipboard: {e}"),
@@ -1418,7 +1408,9 @@ fn wire_new(w: &NewWindow) {
     w.on_picked_place(|| click(Click::PickedPlace));
     w.on_picked_other(|| click(Click::PickedOther));
     w.on_toggled_core(|i| click(Click::Core(i)));
-    w.on_copy_mac(|| click(Click::CopyMac));
+    w.on_copy_line(|i| click(Click::CopyLine(i)));
+    w.on_name_edited(|| click(Click::NameEdited));
+    w.on_ip_edited(|| click(Click::IpEdited));
     w.on_create(|| click(Click::Create));
     w.on_cancel(|| click(Click::CloseNew));
     w.on_again(|| click(Click::Again));
@@ -1442,8 +1434,8 @@ fn wire_main(w: &MainWindow) {
     w.on_copy_command(|token| click(Click::CopyCommand(token)));
     w.on_add_connection(|| click(Click::Add));
     care::wire(w);
-    w.on_save_unifi(|| click(Click::SaveUnifi));
-    w.on_remove_unifi(|| click(Click::RemoveUnifi));
+    w.on_patterns_edited(|| click(Click::Patterns));
+    w.on_first_ip(|host, ip| click(Click::FirstIp(host.into(), ip.into())));
     w.on_save_connection(|| click(Click::Save));
     w.on_make_key(|| click(Click::MakeKey));
     w.on_copy_private_key(|| click(Click::CopyPrivateKey));

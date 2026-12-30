@@ -40,14 +40,6 @@ export component ConnectionsPage inherits Page {
     // asked before a server is taken off the list
     property <bool> removing;
     property <bool> new-token: root.replacing || root.current.bad-token;
-    // details is "" without a connection to UniFi
-    in property <ConnectionRow> unifi;
-    in-out property <string> u-address;
-    in-out property <string> u-key;
-    in property <string> u-message;
-    property <bool> removing-unifi;
-    callback save-unifi();
-    callback remove-unifi();
     callback add();
     callback edit(string);
     callback back();
@@ -108,10 +100,10 @@ export component ConnectionsPage inherits Page {
     if root.form == 1: SectionTitle { text: "2. Paste the Token"; }
     if root.form == 1: TokenField { text <=> root.token; }
     if root.form == 1: Gap { }
-    if root.form == 1: SectionTitle { text: "3. Say Where the Server Is"; }
+    if root.form == 1: SectionTitle { text: "3. Name the Server"; }
 
     // ---- both
-    if root.form != 0: SettingCard { icon: Ic.globe; title: "Address"; description: "Its name in DNS or its address in your network"; control-width: 300px; fill: true; LineEdit { accessible-label: "Address"; placeholder-text: "192.168.1.10"; text <=> root.address; } }
+    if root.form != 0: SettingCard { icon: Ic.globe; title: "DNS Name"; description: "The name that DNS knows this server by"; control-width: 300px; fill: true; LineEdit { accessible-label: "DNS Name"; placeholder-text: "pve1.lan"; text <=> root.address; } }
     if root.form != 0: SettingCard { icon: Ic.tag; title: "Name"; description: "As you want to see it in Crawlspace"; control-width: 300px; fill: true; LineEdit { accessible-label: "Name"; placeholder-text: "Attic"; text <=> root.name; } }
 
     // ---- editing
@@ -143,31 +135,5 @@ export component ConnectionsPage inherits Page {
         if root.form == 2 && root.removing: Text { text: "Take it off this list?"; color: Look.text; vertical-alignment: center; }
         if root.form == 2: Button { text: root.removing ? "Yes, Remove" : "Remove"; clicked => { if (root.removing) { root.remove(root.current.id); } else { root.removing = true; } } }
         if root.form == 2 && root.removing: Button { text: "Keep"; clicked => { root.removing = false; } }
-    }
-
-    // ---- UniFi
-    if root.form == 0: Gap { }
-    if root.form == 0: SectionTitle { text: "UniFi (Optional)"; }
-    if root.form == 0: Hint { text: "Finds the address of a machine without a guest agent by its MAC address, and takes names from UniFi's DNS page. Crawlspace only reads from UniFi."; }
-    if root.form == 0 && root.unifi.details != "": RowCard {
-        icon: Ic.globe;
-        title: "UniFi";
-        sub: root.unifi.details;
-        state: root.unifi.state;
-        state-text: root.unifi.state-text;
-        state-width: 116px;
-        if !root.removing-unifi: Mid { Button { text: "Remove"; accessible-label: "Remove UniFi"; clicked => { root.removing-unifi = true; } } }
-        if root.removing-unifi: Text { text: "Forget the address and the key?"; color: Look.text; vertical-alignment: center; }
-        if root.removing-unifi: Mid { Button { text: "Remove"; primary: true; clicked => { root.removing-unifi = false; root.remove-unifi(); } } }
-        if root.removing-unifi: Mid { Button { text: "Cancel"; clicked => { root.removing-unifi = false; } } }
-    }
-    if root.form == 0 && root.unifi.problem != "": Text { text: root.unifi.problem; font-size: 12px; color: Look.bad; wrap: word-wrap; }
-    if root.form == 0 && root.unifi.details == "": SettingCard { icon: Ic.globe; title: "UniFi Address"; description: "The gateway or console, without https"; control-width: 300px; fill: true; LineEdit { accessible-label: "UniFi Address"; placeholder-text: "192.168.1.1"; text <=> root.u-address; } }
-    if root.form == 0 && root.unifi.details == "": SettingCard { icon: Ic.key; title: "API Key"; description: "Made in UniFi under Settings, Integrations. It can do more than read, so it is kept encrypted"; control-width: 300px; fill: true; LineEdit { accessible-label: "UniFi API Key"; input-type: password; text <=> root.u-key; } }
-    if root.form == 0 && root.u-message != "": Text { text: root.u-message; color: Look.bad; wrap: word-wrap; }
-    if root.form == 0 && root.unifi.details == "": HorizontalLayout {
-        padding-top: 4px;
-        alignment: start;
-        Button { text: "Connect UniFi"; clicked => { root.save-unifi(); } }
     }
 }

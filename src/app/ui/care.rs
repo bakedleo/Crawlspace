@@ -337,8 +337,8 @@ pub fn wire(w: &MainWindow) {
     g.on_add(move |name, address| {
         let Some(w) = weak.upgrade() else { return false };
         let address = address.trim().to_lowercase();
-        let ok = ssh::valid_host(&address);
-        w.global::<Servers>().set_add_message(if ok { "" } else { "Type its name in DNS or its address, such as 192.168.1.40." }.into());
+        let ok = ssh::valid_host(&address) && !crawlspace::core::settings::is_ip(&address);
+        w.global::<Servers>().set_add_message(if ok { "" } else { "Type its name in DNS, such as garage-pi.lan." }.into());
         if ok {
             let name = if name.trim().is_empty() { address.clone() } else { name.trim().to_string() };
             send(ServerClick::Added(Server { name, address }));

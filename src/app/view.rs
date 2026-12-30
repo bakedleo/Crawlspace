@@ -1,10 +1,11 @@
 //! What the windows show, made from what the app knows. No Windows calls here: examples/pictures.rs
 //! draws the same windows into picture files.
 
-use crate::{ConnectionRow, HostRow, IconTile, Look, MachineRow, Machines, MainWindow, NewWindow, StepRow};
+use crate::{ConnectionRow, FirstIp, HostRow, IconTile, Look, MachineRow, Machines, MainWindow, NewWindow, StepRow};
 use crawlspace::core::appearance::{Appearance, Palette, ThemeMode};
 use crawlspace::core::icon::{icon_style, render_icon, IconStyle, ICONS};
 use crawlspace::core::create::{Place, Plan, Setup, System};
+use crawlspace::core::pattern::Pattern;
 use crawlspace::core::machines::{overview, same_as, shown, size, Part, Dot, Host, Link, Progress};
 use crawlspace::net::create::Making;
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedPixelBuffer, SharedString, VecModel};
@@ -133,6 +134,9 @@ pub fn connections(hosts: &[Host], new_certificate: impl Fn(&str) -> bool, more:
                 todo += if todo.is_empty() { "" } else { " " };
                 todo += "Processor affinity is not set up yet.";
             }
+            if todo.is_empty() && crawlspace::core::settings::is_ip(&h.address) {
+                todo = "It is saved with an IP address. Press Edit and type its DNS name.".into();
+            }
         }
         ConnectionRow {
             id: h.id.as_str().into(),
@@ -150,15 +154,28 @@ pub fn connections(hosts: &[Host], new_certificate: impl Fn(&str) -> bool, more:
     ModelRc::new(VecModel::from(rows.collect::<Vec<_>>()))
 }
 
-/// The row of UniFi on the Connections page. Without a connection the form is there instead.
-pub fn unifi(w: &MainWindow, address: Option<&str>, state: Option<&Result<String, String>>) {
-    let (dot, text, details, problem) = match (address, state) {
-        (None, _) => (Dot::Good, "", String::new(), ""),
-        (Some(a), None) => (Dot::Busy, "Connecting…", format!("UniFi Network at {a}"), ""),
-        (Some(a), Some(Ok(v))) => (Dot::Good, "Connected", format!("UniFi Network {v} at {a}"), ""),
-        (Some(a), Some(Err(why))) => (Dot::Problem, "Not connected", format!("UniFi Network at {a}"), why.as_str()),
-    };
-    w.set_unifi(ConnectionRow { details: details.into(), state: dot as i32, state_text: text.into(), problem: problem.into(), ..Default::default() });
+/// Shows what the names look like.
+pub fn pattern_hint(p: &Pattern) -> String {
+    let name = p.new_name("photos", &[]);
+    match p.dns_name(&name) {
+        Some(dns) if p.problem().is_none() => format!("{name} is {dns}"),
+        _ => String::new(),
+    }
+}
+
+/// The hosts on the General page, filled anew only when there are others than before, so that
+/// nobody loses the place where they type.
+pub fn first_ips(w: &MainWindow, hosts: &[Host], first: &std::collections::BTreeMap<String, std::net::Ipv4Addr>) {
+    let rows: Vec<FirstIp> = shown(hosts)
+        .flat_map(|h| h.reading.nodes.iter().map(move |n| (h, n)))
+        .map(|(h, n)| {
+            let key = format!("{}/{}", h.id, n.name);
+            FirstIp { title: if h.reading.nodes.len() > 1 { n.name.as_str() } else { h.name.as_str() }.into(), start: first.get(&key).map(|i| i.to_string()).unwrap_or_default().into(), key: key.into() }
+        })
+        .collect();
+    if w.get_page() != 3 || w.get_first_ips().iter().map(|r| r.key).ne(rows.iter().map(|r| r.key.clone())) {
+        w.set_first_ips(ModelRc::new(VecModel::from(rows)));
+    }
 }
 
 /// The lists on the Appearance page, which never change.
@@ -219,7 +236,7 @@ pub fn plan(w: &NewWindow, p: &Place, user: &str, key: &str, setup: &Setup) -> P
     let cores = w.get_cores();
     let picked = cores.iter().enumerate().filter(|(_, on)| *on).map(|(i, _)| i as u32);
     Plan {
-        name: w.get_name().trim().into(),
+        name: w.get_full_name().into(),
         node: p.node.clone(),
         system: p.systems().swap_remove(at(w.get_system()).min(p.systems().len() - 1)),
         storage: p.storages.get(at(w.get_storage())).map(|s| s.name.clone()).unwrap_or_default(),
@@ -230,7 +247,8 @@ pub fn plan(w: &NewWindow, p: &Place, user: &str, key: &str, setup: &Setup) -> P
         affinity: if w.get_affinity() { picked.collect() } else { vec![] },
         network: p.networks.get(at(w.get_network())).cloned().unwrap_or(crawlspace::core::create::Network { bridge: String::new(), vlan: None }),
         mac: w.get_mac().into(),
-        address: w.get_address().trim().into(),
+        dns: w.get_dns().trim().to_lowercase(),
+        ip: w.get_ip().trim().into(),
         user: user.into(),
         key: key.into(),
         setup: setup.clone(),
@@ -248,7 +266,7 @@ pub fn making(w: &NewWindow, m: &Making, server: &str) {
     w.set_made_text(match (&m.failed, m.finished()) {
         (Some(_), _) if m.vmid.is_some() => format!("The machine stays on {server} as it is."),
         (Some(_), _) => "Nothing was made yet.".into(),
-        (_, true) if m.plan.is_ubuntu() => format!("It is at {}. If its updates need a restart, it is back in a minute.", m.plan.address),
+        (_, true) if m.plan.is_ubuntu() => format!("It is at {}. If its updates need a restart, it is back in a minute.", m.plan.dns),
         (_, true) => "Its installer is waiting for you in the console.".into(),
         _ => "You can close this window, but leave Crawlspace running until this is done.".into(),
     }.into());

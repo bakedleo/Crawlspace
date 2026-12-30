@@ -158,8 +158,11 @@ pub struct Plan {
     pub affinity: Vec<u32>,
     pub network: Network,
     pub mac: String,
-    /// For Ubuntu: where it will be.
-    pub address: String,
+    /// For Ubuntu: its name in DNS, where it is reached.
+    pub dns: String,
+    /// The address that the user reserves for it, or "" when DHCP and DNS do it all by themselves.
+    /// Only shown; nothing connects to it.
+    pub ip: String,
     pub user: String,
     /// The public key of this PC, as one line.
     pub key: String,
@@ -200,19 +203,19 @@ impl Plan {
         if self.key.is_empty() {
             return Some("This PC has no SSH key yet. Create one on the SSH Keys page first.".into());
         }
-        let ip = self.address.parse::<std::net::Ipv4Addr>();
-        // (what looks like a part of an address is not a name)
-        let numbers = self.address.chars().all(|c| c.is_ascii_digit() || c == '.');
-        if !valid_host(&self.address) || self.address.contains(':') || self.address == "localhost" || ip.as_ref().map_or(numbers, |a| a.is_unspecified() || a.is_loopback() || a.is_multicast() || a.is_broadcast()) {
-            return Some("Type the address you reserved for this machine, such as 192.168.1.23, or its name in DNS.".into());
+        if !valid_host(&self.dns) || self.dns == "localhost" || crate::core::settings::is_ip(&self.dns) {
+            return Some("Type the name that this machine gets in DNS, such as photo-server.lan.".into());
+        }
+        if !self.ip.is_empty() && !self.ip.parse::<std::net::Ipv4Addr>().is_ok_and(|i| i.is_private()) {
+            return Some("The IP address does not look right. Leave it empty if your network gives out addresses and DNS names by itself.".into());
         }
         self.setup.problem().map(|p| format!("{p} It is on the Ubuntu Servers page."))
     }
 
     pub fn steps(&self) -> Vec<Step> {
         use Step::*;
-        let all = if self.is_ubuntu() { vec![Download, Make, Size, Affinity, Start, Wait, SetUp] } else { vec![Make, Affinity, Start] };
-        all.into_iter().filter(|s| *s != Affinity || !self.affinity.is_empty()).collect()
+        let all = if self.is_ubuntu() { vec![Download, Make, Size, Affinity, Name, Start, Wait, SetUp] } else { vec![Make, Affinity, Start] };
+        all.into_iter().filter(|s| (*s != Affinity || !self.affinity.is_empty()) && (*s != Name || !self.ip.is_empty())).collect()
     }
 
     /// The machine as Proxmox takes it. `image` is the volume of the system image, for Ubuntu.
@@ -295,6 +298,8 @@ pub enum Step {
     Make,
     Size,
     Affinity,
+    /// Waits until the user has made the reservation and the record.
+    Name,
     Start,
     Wait,
     SetUp,
@@ -307,8 +312,9 @@ impl Step {
             Step::Make => "Make the machine".into(),
             Step::Size => format!("Make its disk {} GB", p.disk_gb),
             Step::Affinity => format!("Keep it on processors {}", ranges(&p.affinity)),
+            Step::Name => format!("Wait until DNS knows {}", p.dns),
             Step::Start => "Start it".into(),
-            Step::Wait => format!("Wait for it at {}", p.address),
+            Step::Wait => format!("Wait for {}", p.dns),
             Step::SetUp => "Do the standard setup".into(),
         }
     }
@@ -317,6 +323,7 @@ impl Step {
     pub fn hint(self) -> &'static str {
         match self {
             Step::Download => "The server downloads it from ubuntu.com once and keeps it",
+            Step::Name => "Make the reservation and the DNS record now, with the lines above",
             Step::Wait => "Its first start takes a minute or two",
             Step::SetUp => "Ubuntu installs its updates first, which can take several minutes",
             _ => "",
@@ -388,7 +395,8 @@ pub(crate) mod tests {
             affinity: vec![7, 4, 5, 6],
             network: Network { bridge: "vmbr0".into(), vlan: Some(2) },
             mac: "BC:24:11:5E:0A:73".into(),
-            address: "192.168.1.23".into(),
+            dns: "photo-server.home.arpa".into(),
+            ip: "192.168.1.23".into(),
             user: "alex".into(),
             key: "ssh-ed25519 AAAA+/= crawlspace".into(),
             setup: Setup { time_zone: "Europe/Amsterdam".into(), ..Default::default() },
@@ -407,9 +415,13 @@ pub(crate) mod tests {
         assert!(bad(|p| p.name = "Photo Server".into()).contains("small letters"));
         assert!(bad(|p| p.name = "files".into()).contains("already"));
         assert!(bad(|p| p.disk_gb = 4000).contains("1.5 TB free"));
-        assert!(bad(|p| p.address = "192.168.1".into()).contains("reserved"));
-        assert_eq!(Plan { address: "photo-server.home.arpa".into(), ..plan() }.problem(place, &[]), None);
-        assert!(bad(|p| p.address = "-oX".into()).contains("reserved"));
+        for dns in ["192.168.1", "192.168.1.23", "-oX", "", "localhost"] {
+            assert!(Plan { dns: dns.into(), ..plan() }.problem(place, &[]).unwrap().contains("in DNS"), "{dns}");
+        }
+        assert!(bad(|p| p.ip = "8.8.8.8".into()).contains("IP address"));
+        let by_itself = Plan { ip: String::new(), ..plan() };
+        assert_eq!(by_itself.problem(place, &[]), None);
+        assert!(plan().steps().contains(&Step::Name) && !by_itself.steps().contains(&Step::Name));
         assert!(bad(|p| p.user = "root".into()).contains("user"));
         assert!(bad(|p| p.key.clear()).contains("SSH key"));
         assert!(bad(|p| p.setup.packages = "curl; reboot".into()).contains("package"));
@@ -417,7 +429,7 @@ pub(crate) mod tests {
         let none = Place { image_storages: vec![], ..place.clone() };
         assert!(plan().problem(&none, &[]).unwrap().contains("Import"));
         // an installer needs none of what only Ubuntu needs
-        let iso = Plan { system: System::Iso("local:iso/x.iso".into()), address: String::new(), key: String::new(), ..plan() };
+        let iso = Plan { system: System::Iso("local:iso/x.iso".into()), dns: String::new(), key: String::new(), ..plan() };
         assert_eq!(iso.problem(&none, &[]), None);
     }
 
@@ -443,7 +455,7 @@ pub(crate) mod tests {
 
     #[test]
     fn steps_that_apply() {
-        assert_eq!(plan().steps().len(), 7);
+        assert_eq!(plan().steps().len(), 8);
         let iso = Plan { system: System::Iso("local:iso/x.iso".into()), affinity: vec![], ..plan() };
         assert_eq!(iso.steps(), [Step::Make, Step::Start]);
         assert_eq!(Step::Affinity.title(&plan()), "Keep it on processors 4-7");

@@ -5,6 +5,8 @@ import { Machines, MachinesPage, PanelWindow } from "machines.slint";
 import { UbuntuPage, Servers } from "ubuntu.slint";
 import { UbuntuPage } from "ubuntu.slint";
 export { Servers, ServerRow, ShareRow, DifferenceRow } from "ubuntu.slint";
+import { GeneralPage, FirstIp } from "general.slint";
+export { FirstIp } from "general.slint";
 import { ConnectionsPage, ConnectionRow } from "connections.slint";
 export { ConnectionRow } from "connections.slint";
 import { NewWindow, StepRow } from "create.slint";
@@ -221,12 +223,6 @@ export component MainWindow inherits Window {
     in-out property <string> c-address;
     in-out property <string> c-token;
     in property <string> c-message;
-    in property <ConnectionRow> unifi;
-    in-out property <string> u-address;
-    in-out property <string> u-key;
-    in property <string> u-message;
-    callback save-unifi();
-    callback remove-unifi();
     in property <bool> c-copied;
     callback edit-connection(string);
     callback remove-connection(string);
@@ -258,6 +254,14 @@ export component MainWindow inherits Window {
     callback setup-edited();
 
     in-out property <bool> autostart;
+    in-out property <string> proxmox-pattern;
+    in-out property <string> dns-pattern;
+    in property <string> pattern-hint;
+    in property <string> pattern-message;
+    callback patterns-edited();
+    in property <[FirstIp]> first-ips;
+    callback first-ip(string, string);
+    in property <string> ip-message;
     callback set-autostart(bool);
 
     in-out property <int> theme-index;
@@ -343,12 +347,6 @@ export component MainWindow inherits Window {
                 address <=> root.c-address;
                 token <=> root.c-token;
                 message: root.c-message;
-                unifi: root.unifi;
-                u-address <=> root.u-address;
-                u-key <=> root.u-key;
-                u-message: root.u-message;
-                save-unifi => { root.save-unifi(); }
-                remove-unifi => { root.remove-unifi(); }
                 copied: root.c-copied;
                 edit(id) => { root.edit-connection(id); }
                 remove(id) => { root.remove-connection(id); }
@@ -356,9 +354,17 @@ export component MainWindow inherits Window {
                 copy-command(t) => { root.copy-command(t); }
                 save => { root.save-connection(); }
             }
-            if root.page == 3: Page {
-                title: "General";
-                SettingCard { icon: Ic.power; title: "Start with Windows"; description: "Crawlspace waits in the notification area"; control-width: 120px; Switch { accessible-label: "Start with Windows"; checked <=> root.autostart; toggled => { root.set-autostart(root.autostart); } } }
+            if root.page == 3: GeneralPage {
+                autostart <=> root.autostart;
+                set-autostart(on) => { root.set-autostart(on); }
+                proxmox-pattern <=> root.proxmox-pattern;
+                dns-pattern <=> root.dns-pattern;
+                pattern-hint: root.pattern-hint;
+                pattern-message: root.pattern-message;
+                patterns-edited => { root.patterns-edited(); }
+                hosts: root.first-ips;
+                first-ip(k, t) => { root.first-ip(k, t); }
+                ip-message: root.ip-message;
             }
             if root.page == 4: AppearancePage {
                 theme-index <=> root.theme-index;

@@ -169,7 +169,7 @@ component ServerCard inherits Card {
                     LineEdit { horizontal-stretch: 1; accessible-label: "Path on the NAS"; placeholder-text: "/mnt/tank/videos"; text <=> Servers.path; }
                     LineEdit { horizontal-stretch: 1; accessible-label: "Name on the Server"; placeholder-text: "videos"; text <=> Servers.name; }
                 }
-                Hint { text: "The name or address of the NAS, the path of its NFS share, and the name under /mnt on this server."; }
+                Hint { text: "The DNS name of the NAS, the path of its NFS share, and the name under /mnt on this server."; }
                 HorizontalLayout {
                     alignment: start;
                     spacing: 12px;
@@ -208,7 +208,7 @@ export component UbuntuPage inherits Page {
             HorizontalLayout {
                 spacing: 8px;
                 LineEdit { horizontal-stretch: 1; accessible-label: "Name of the Server"; placeholder-text: "garage-pi"; text <=> root.new-name; }
-                LineEdit { horizontal-stretch: 1; accessible-label: "Address of the Server"; placeholder-text: "garage-pi.home.arpa"; text <=> root.new-address; }
+                LineEdit { horizontal-stretch: 1; accessible-label: "DNS Name of the Server"; placeholder-text: "garage-pi.home.arpa"; text <=> root.new-address; }
                 Button { text: "Add"; accessible-label: "Add Server"; primary: true; clicked => {
                     if (Servers.add(root.new-name, root.new-address)) {
                         root.adding = false;
@@ -221,7 +221,7 @@ export component UbuntuPage inherits Page {
             if Servers.add-message != "": Text { text: Servers.add-message; font-size: 12px; color: Look.bad; wrap: word-wrap; }
         }
     }
-    if Servers.rows.length == 0: Hint { text: "Running Ubuntu machines whose address is known appear here."; }
+    if Servers.rows.length == 0: Hint { text: "Running Ubuntu machines that DNS knows appear here."; }
     for r in Servers.rows: ServerCard { r: r; }
     if Servers.rows.length > 0: HorizontalLayout {
         alignment: start;

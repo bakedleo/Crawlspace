@@ -1,11 +1,11 @@
-//! The names of the machines in DNS. A name lasts longer than an address, so SSH goes to the
-//! name wherever there is one. The PC's own DNS settings are used, as nslookup does.
+//! The names of the machines in DNS. SSH goes to a name, never to an address. The PC's own DNS
+//! settings are used, as nslookup does.
 
-use crate::core::machines::Reading;
+use crate::core::machines::{Reading, Unnamed};
+use crate::core::pattern::Pattern;
 use crate::core::ssh::valid_host;
-use crate::net::unifi::Facts;
-use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -22,75 +22,112 @@ pub trait Dns: Send + Sync {
     fn ssh_at(&self, ip: IpAddr) -> bool {
         TcpStream::connect_timeout(&SocketAddr::new(ip, 22), Duration::from_secs(2)).is_ok()
     }
+    /// Whether anything answers a ping there.
+    fn ping(&self, _ip: Ipv4Addr) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Found {
     /// The name in DNS, if it leads to the machine.
     pub name: Option<String>,
-    /// Found by the machine's own name, as Proxmox knows no address. Only where SSH answers.
-    pub address: Option<String>,
+    /// SSH answers there, though Proxmox knows nothing about the system in it.
+    pub ssh: bool,
+    /// Why the name that it should have is not the one.
+    pub unnamed: Option<(String, Unnamed)>,
 }
 
-/// The same with the help of UniFi: it knows addresses by MAC, and its DNS page comes first.
-pub fn find_with(dns: &dyn Dns, unifi: Option<&Facts>, ip: Option<&str>, macs: &[String], machine: &str) -> Found {
-    let Some(u) = unifi else { return find(dns, ip, machine) };
-    let known = ip.and_then(|i| i.parse::<IpAddr>().ok());
-    let by_mac = if known.is_none() { u.address(macs).filter(|ip| dns.ssh_at(*ip)) } else { None };
-    let Some(ip) = known.or(by_mac) else { return find(dns, None, machine) };
-    // (this PC may ask another DNS server than UniFi's, so the name is tried)
-    let name = u.names(ip, machine).into_iter().find(|n| dns.addresses(n).contains(&ip));
-    Found { name: name.or_else(|| find(dns, Some(&ip.to_string()), machine).name), address: by_mac.map(|i| i.to_string()) }
-}
-
-/// `ip` is what the guest agent says, `machine` the name in Proxmox.
-pub fn find(dns: &dyn Dns, ip: Option<&str>, machine: &str) -> Found {
-    match ip.and_then(|i| i.parse::<IpAddr>().ok()) {
-        Some(ip) => {
-            // only a name that leads back to the same machine is any use
-            let name = dns.name(ip).map(|n| n.trim_end_matches('.').to_lowercase());
-            Found { name: name.filter(|n| valid_host(n) && n.parse::<IpAddr>().is_err() && dns.addresses(n).contains(&ip)), address: None }
-        }
-        None if valid_host(machine) => {
+/// `ip` is what the guest agent says, `should` the name that follows from the one in Proxmox.
+pub fn find(dns: &dyn Dns, ip: Option<&str>, should: Option<&str>) -> Found {
+    let ip = ip.and_then(|i| i.parse::<IpAddr>().ok());
+    let mut found = Found::default();
+    if let Some(s) = should {
+        let all = dns.addresses(s);
+        found.unnamed = match ip {
+            Some(ip) if all.contains(&ip) => return Found { name: Some(s.into()), ..found },
+            _ if all.is_empty() => Some((s.to_string(), Unnamed::Unknown)),
+            Some(_) => Some((s.to_string(), Unnamed::Elsewhere)),
             // (a public address would be some web page with the same name)
-            let ip = dns.addresses(machine).into_iter().find(|a| matches!(a, IpAddr::V4(v) if v.is_private()));
-            match ip.filter(|ip| dns.ssh_at(*ip)) {
-                Some(ip) => Found { name: Some(find(dns, Some(&ip.to_string()), machine).name.unwrap_or_else(|| machine.to_lowercase())), address: Some(ip.to_string()) },
-                None => Found::default(),
-            }
-        }
-        None => Found::default(),
+            None => match all.into_iter().find(|a| matches!(a, IpAddr::V4(v) if v.is_private())) {
+                Some(ip) => return Found { name: Some(s.into()), ssh: dns.ssh_at(ip), unnamed: None },
+                None => Some((s.to_string(), Unnamed::Elsewhere)),
+            },
+        };
     }
+    // the name that DNS has for its address, if it leads back there
+    let other = ip.and_then(|ip| {
+        let n = dns.name(ip)?.trim_end_matches('.').to_lowercase();
+        (valid_host(&n) && n.parse::<IpAddr>().is_err() && dns.addresses(&n).contains(&ip)).then_some(n)
+    });
+    if other.is_some() {
+        return Found { name: other, ..Default::default() };
+    }
+    found
 }
 
 /// Remembers the answers for a while.
 #[derive(Default)]
 pub struct Names {
-    known: Mutex<HashMap<(u32, Option<String>, String), (Found, Instant)>>,
+    known: Mutex<HashMap<(u32, Option<String>, Option<String>), (Found, Instant)>>,
 }
 
 impl Names {
     /// Puts the names into the machines that are on. Asks DNS, so not on the UI thread.
-    pub fn fill(&self, dns: &dyn Dns, unifi: Option<&Facts>, r: &mut Reading) {
+    pub fn fill(&self, dns: &dyn Dns, pattern: &Pattern, r: &mut Reading) {
         for m in r.machines.iter_mut().filter(|m| m.running) {
-            let key = (m.vmid, m.guest.address.clone(), m.name.clone());
+            let should = pattern.dns_name(&m.name);
+            let key = (m.vmid, m.guest.address.clone(), should.clone());
             let before = self.known.lock().unwrap().get(&key).cloned();
             let found = match before {
                 Some((f, at)) if at.elapsed() < Duration::from_secs(if f.name.is_some() { 600 } else { 60 }) => f,
                 _ => {
-                    let f = find_with(dns, unifi, m.guest.address.as_deref(), &m.guest.macs, &m.name);
+                    let f = find(dns, m.guest.address.as_deref(), should.as_deref());
                     self.known.lock().unwrap().insert(key, (f.clone(), Instant::now()));
                     f
                 }
             };
             m.dns = found.name;
-            if m.guest.address.is_none() && found.address.is_some() {
-                m.guest.address = found.address;
-                // SSH answers there, which is all that this says
-                m.guest.linux = true;
-            }
+            m.unnamed = found.unnamed;
+            m.guest.linux |= found.ssh;
         }
     }
+}
+
+/// Why an address should not be given to a new machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Taken {
+    /// DNS has this name for it.
+    Named(String),
+    Answers,
+}
+
+impl Taken {
+    pub fn text(&self) -> String {
+        match self {
+            Taken::Named(n) => format!("It belongs to {n} already."),
+            Taken::Answers => "Something answers there already.".into(),
+        }
+    }
+}
+
+pub fn taken(dns: &dyn Dns, ip: Ipv4Addr) -> Option<Taken> {
+    // (a reservation shows in DNS also while its machine is off)
+    if let Some(n) = dns.name(ip.into()) {
+        return Some(Taken::Named(n.trim_end_matches('.').to_lowercase()));
+    }
+    (dns.ping(ip) || dns.ssh_at(ip.into())).then_some(Taken::Answers)
+}
+
+/// The first address from `first` up that nothing seems to have. It ends before the next of
+/// `starts`, where the addresses of another host begin, or with the last one of the network.
+/// `names` are those of all known machines, off or on, and `known` their addresses.
+pub fn suggest(dns: &dyn Dns, first: Ipv4Addr, starts: &[Ipv4Addr], names: &[String], known: &[Ipv4Addr]) -> Option<Ipv4Addr> {
+    let last = Ipv4Addr::from(u32::from(first) | 0xff);
+    let end = starts.iter().filter(|s| **s > first).min().copied().unwrap_or(last).min(last);
+    let mut used: HashSet<IpAddr> = known.iter().map(|k| IpAddr::V4(*k)).collect();
+    used.extend(names.iter().flat_map(|n| dns.addresses(n)));
+    (u32::from(first)..u32::from(end)).map(Ipv4Addr::from).filter(|ip| !used.contains(&IpAddr::V4(*ip))).find(|ip| taken(dns, *ip).is_none())
 }
 
 #[cfg(test)]
@@ -118,47 +155,38 @@ mod tests {
             let ip = match name {
                 "web.home.arpa" => "10.0.0.1",
                 "old.home.arpa" => "10.0.0.99",
-                "files" => "10.0.0.5",
-                "nas.home.arpa" => "10.0.0.7",
-                "printer" => "10.0.0.6",
-                "example" => "93.184.216.34",
+                "files.lan" => "10.0.0.5",
+                "printer.lan" => "10.0.0.6",
+                "example.lan" => "93.184.216.34",
                 _ => return vec![],
             };
             vec![ip.parse().unwrap()]
         }
         fn ssh_at(&self, ip: IpAddr) -> bool {
-            ip.to_string() != "10.0.0.6"
+            ip.to_string() == "10.0.0.5"
+        }
+        fn ping(&self, ip: Ipv4Addr) -> bool {
+            ip.to_string() == "10.0.0.7"
         }
     }
 
     #[test]
-    fn only_names_that_lead_back() {
-        let f = |ip: Option<&str>, m: &str| {
-            let f = find(&Made::default(), ip, m);
-            (f.name, f.address)
-        };
-        assert_eq!(f(Some("10.0.0.1"), "x"), (Some("web.home.arpa".into()), None));
+    fn only_names_that_lead_to_the_machine() {
+        let f = |ip: Option<&str>, s: &str| find(&Made::default(), ip, Some(s));
+        let named = |n: &str, ssh| Found { name: Some(n.into()), ssh, unnamed: None };
+        let not = |n: &str, u| Found { unnamed: Some((n.into(), u)), ..Default::default() };
+        assert_eq!(f(Some("10.0.0.5"), "files.lan"), named("files.lan", false));
+        // its address has another name, which leads back
+        assert_eq!(f(Some("10.0.0.1"), "files.lan"), named("web.home.arpa", false));
+        assert_eq!(f(Some("10.0.0.2"), "files.lan"), not("files.lan", Unnamed::Elsewhere));
         for ip in ["10.0.0.2", "10.0.0.3", "10.0.0.4"] {
-            assert_eq!(f(Some(ip), "files"), (None, None), "{ip}");
+            assert_eq!(f(Some(ip), "new.lan"), not("new.lan", Unnamed::Unknown), "{ip}");
         }
-        // without the guest agent: the machine's own name, where SSH answers in the home network
-        assert_eq!(f(None, "files"), (Some("files".into()), Some("10.0.0.5".into())));
-        for m in ["printer", "example", "nothing", "a b"] {
-            assert_eq!(f(None, m), (None, None), "{m}");
-        }
-    }
-
-    #[test]
-    fn unifi_comes_first() {
-        let (dns, u) = (Made::default(), crate::net::unifi::tests::facts());
-        let f = |ip: Option<&str>, macs: &[&str], m: &str| {
-            let f = find_with(&dns, Some(&u), ip, &macs.iter().map(|m| m.to_string()).collect::<Vec<_>>(), m);
-            (f.name.unwrap_or_default(), f.address.unwrap_or_default())
-        };
-        assert_eq!(f(None, &["bc:24:11:00:00:01"], "x"), ("nas.home.arpa".into(), "10.0.0.7".into()));
-        assert_eq!(f(None, &["bc:24:11:00:00:09"], "files"), ("files".into(), "10.0.0.5".into()));
-        // www.home.arpa is unknown to the DNS of this PC
-        assert_eq!(f(Some("10.0.0.1"), &[], "www").0, "web.home.arpa");
+        // without the guest agent
+        assert_eq!(f(None, "files.lan"), named("files.lan", true));
+        assert_eq!(f(None, "printer.lan"), named("printer.lan", false));
+        assert_eq!(f(None, "example.lan"), not("example.lan", Unnamed::Elsewhere));
+        assert_eq!(find(&Made::default(), None, None), Found::default());
     }
 
     #[test]
@@ -166,9 +194,22 @@ mod tests {
         let (names, dns) = (Names::default(), Made::default());
         let m = Machine { vmid: 1, running: true, guest: crate::core::machines::Guest { address: Some("10.0.0.1".into()), ..Default::default() }, ..Default::default() };
         let mut r = Reading { machines: vec![m.clone(), Machine { running: false, vmid: 2, ..m }], ..Default::default() };
-        names.fill(&dns, None, &mut r);
-        names.fill(&dns, None, &mut r);
+        names.fill(&dns, &Pattern::default(), &mut r);
+        names.fill(&dns, &Pattern::default(), &mut r);
         assert_eq!((r.machines[0].dns.as_deref(), &r.machines[1].dns), (Some("web.home.arpa"), &None));
         assert_eq!(dns.asked.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn the_first_free_address() {
+        let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+        let s = |first, starts: &[&str], names: &[&str], known: &[&str]| {
+            suggest(&Made::default(), ip(first), &starts.iter().map(|s| ip(s)).collect::<Vec<_>>(), &names.iter().map(|n| n.to_string()).collect::<Vec<_>>(), &known.iter().map(|s| ip(s)).collect::<Vec<_>>())
+        };
+        // 1 to 3 have names, 4 is of a machine on Proxmox, 5 answers SSH, 6 is known by its name, 7 answers a ping
+        assert_eq!(s("10.0.0.1", &["10.0.0.1", "10.0.0.100"], &["printer.lan"], &["10.0.0.4"]), Some(ip("10.0.0.8")));
+        assert_eq!(s("10.0.0.1", &["10.0.0.5"], &[], &["10.0.0.4"]), None);
+        assert_eq!(s("10.0.0.254", &[], &[], &[]), Some(ip("10.0.0.254")));
+        assert_eq!(s("10.0.0.254", &[], &[], &["10.0.0.254"]), None);
     }
 }

@@ -256,6 +256,9 @@ mod tests {
             let fstab = base64::engine::general_purpose::STANDARD.encode("a:/b /mnt/b nfs ro 0 0\n");
             Ok(Said { code: Some(if check { 0 } else { self.code }), messages: String::new(), output: if check { format!("id=ubuntu\nupdates=2\nfstab={fstab}\nmount=on /mnt/b\nend=1\n") } else { String::new() } })
         }
+        fn known(&self, _: &str) -> bool {
+            true
+        }
         fn forget(&self, _: &str) {}
     }
 

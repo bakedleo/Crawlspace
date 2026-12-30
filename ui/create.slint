@@ -2,6 +2,29 @@
 import { Button, ComboBox, LineEdit, SpinBox, Switch, Palette } from "std-widgets.slint";
 import { Look, Icon, Ic, SettingCard, SectionTitle, Card, Page, Gap, Mid, Hint, RowCard } from "shared.slint";
 
+// Something to copy into the router: shown, or in a field beside its button.
+component CopyLine inherits SettingCard {
+    in property <bool> copied;
+    callback copy();
+    control-width: 110px;
+    Button { text: root.copied ? "Copied" : "Copy"; accessible-label: "Copy " + root.title; clicked => { root.copy(); } }
+}
+
+component EditLine inherits SettingCard {
+    in property <bool> copied;
+    in-out property <string> text;
+    in property <string> example;
+    callback copy();
+    callback edited();
+    control-width: 300px;
+    fill: true;
+    HorizontalLayout {
+        spacing: 8px;
+        LineEdit { horizontal-stretch: 1; min-width: 60px; accessible-label: root.title; placeholder-text: root.example; text <=> root.text; edited => { root.edited(); } }
+        Button { width: 90px; text: root.copied ? "Copied" : "Copy"; accessible-label: "Copy " + root.title; clicked => { root.copy(); } }
+    }
+}
+
 export struct StepRow { title: string, hint: string, state: int, state-text: string }
 
 // One processor of the server, to pick or not.
@@ -95,14 +118,22 @@ export component NewWindow inherits Window {
     in property <[string]> networks;
     in-out property <int> network;
     in property <string> mac;
-    in property <bool> copied;
-    in-out property <string> address;
+    // which of the lines was copied just now: 1 the MAC address, 2 the IP address, 3 the DNS name
+    in property <int> copied;
+    // the whole name in Proxmox, made from what was typed
+    in property <string> full-name;
+    in-out property <string> dns;
+    in-out property <string> ip;
+    in property <string> ip-note;
+    in property <bool> ip-bad;
+    callback name-edited();
+    callback ip-edited();
     in property <string> message;
     // another server or storage was picked
     callback picked-place();
     callback picked-other();
     callback toggled-core(int);
-    callback copy-mac();
+    callback copy-line(int);
     callback create();
     callback cancel();
 
@@ -124,6 +155,12 @@ export component NewWindow inherits Window {
     if root.waiting == "" && root.steps.length > 0: Page {
         title: root.made-title;
         Hint { text: root.made-text; }
+        if root.ubuntu && root.ip != "" && !root.finished: VerticalLayout {
+            spacing: 3px;
+            CopyLine { icon: Ic.plug; title: "MAC Address"; description: root.mac; copied: root.copied == 1; copy => { root.copy-line(1); } }
+            CopyLine { icon: Ic.globe; title: "IP Address"; description: root.ip; copied: root.copied == 2; copy => { root.copy-line(2); } }
+            CopyLine { icon: Ic.link; title: "DNS Name"; description: root.dns; copied: root.copied == 3; copy => { root.copy-line(3); } }
+        }
         Gap { }
         for s in root.steps: RowCard { icon: s.state == 0 ? Ic.check : ""; title: s.title; sub: s.hint; state: s.state; state-text: s.state-text; }
         if root.failed != "": Text { text: root.failed; color: Look.bad; wrap: word-wrap; }
@@ -139,7 +176,7 @@ export component NewWindow inherits Window {
     }
     if root.waiting == "" && root.steps.length == 0: Page {
         title: "New Virtual Machine";
-        SettingCard { icon: Ic.tag; title: "Name"; description: "Also its name on the network"; fill: true; LineEdit { accessible-label: "Name"; placeholder-text: "photo-server"; text <=> root.name; } }
+        SettingCard { icon: Ic.tag; title: "Name"; description: root.full-name == "" || root.full-name == root.name ? "What runs on it" : root.full-name + " in Proxmox"; fill: true; LineEdit { accessible-label: "Name"; placeholder-text: "photos"; text <=> root.name; edited => { root.name-edited(); } } }
         SettingCard { icon: Ic.server; title: "Server"; description: root.place-free; fill: true; ComboBox { accessible-label: "Server"; model: root.places; current-index <=> root.place; selected => { root.picked-place(); } } }
         SettingCard { icon: Ic.desktop; title: "System"; description: root.system-hint; fill: true; ComboBox { accessible-label: "System"; model: root.systems; current-index <=> root.system; selected => { root.picked-other(); } } }
         Gap { }
@@ -162,8 +199,11 @@ export component NewWindow inherits Window {
         Gap { }
         SectionTitle { text: "Network"; }
         if root.networks.length > 1: SettingCard { icon: Ic.plug; title: "Bridge"; description: "What most machines of this server use comes first"; fill: true; ComboBox { accessible-label: "Bridge"; model: root.networks; current-index <=> root.network; } }
-        SettingCard { icon: Ic.globe; title: "MAC Address"; description: root.mac + ". Reserve an address for it in UniFi"; control-width: 160px; Button { text: root.copied ? "Copied" : "Copy"; accessible-label: "Copy MAC Address"; clicked => { root.copy-mac(); } } }
-        if root.ubuntu: SettingCard { icon: Ic.link; title: "Reserved Address"; description: "Or its name in DNS. Crawlspace looks for the machine there"; fill: true; LineEdit { accessible-label: "Reserved Address"; placeholder-text: "192.168.1.23"; text <=> root.address; } }
+        if root.ubuntu: EditLine { icon: Ic.link; title: "DNS Name"; description: "Crawlspace connects to it by this name"; example: "photos.lan"; text <=> root.dns; copied: root.copied == 3; copy => { root.copy-line(3); } }
+        if root.ubuntu: EditLine { icon: Ic.globe; title: "IP Address"; description: "To reserve in your router"; example: "By itself (DHCP)"; text <=> root.ip; edited => { root.ip-edited(); } copied: root.copied == 2; copy => { root.copy-line(2); } }
+        if root.ubuntu && root.ip-note != "": Text { text: root.ip-note; font-size: 12px; color: root.ip-bad ? Look.bad : Look.text-dim; wrap: word-wrap; }
+        CopyLine { icon: Ic.plug; title: "MAC Address"; description: root.mac; copied: root.copied == 1; copy => { root.copy-line(1); } }
+        if root.ubuntu && root.ip != "": Hint { text: "Reserve the IP address for this MAC address in your router and give it the DNS name, now or after pressing Create. The machine starts once DNS knows the name."; }
         if root.message != "": Text { text: root.message; color: Look.bad; wrap: word-wrap; }
         HorizontalLayout {
             padding-top: 8px;

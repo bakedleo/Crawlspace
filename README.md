@@ -24,8 +24,7 @@ Creating Ubuntu machines also needs a storage that may hold system images: on th
 
 - The token is encrypted for your Windows account, and never written to the log.
 - Processor affinity is the one thing Proxmox lets only root change. The command therefore also adds an SSH key of the app to the server, which can start one small script that sets affinity and nothing else. The key's file is in `%AppData%\Crawlspace`.
-- SSH goes to a machine's name in DNS, if the name leads to the address that Proxmox reports, and otherwise to that address. You can type another address for each machine.
-- UniFi is optional and only read, through the official API of UniFi Network. It finds machines without a guest agent by their MAC address, and gives names from UniFi's DNS page (version 10.1 or later).
+- Crawlspace connects by DNS name and never by IP address. It makes the DNS name from the machine's name in Proxmox, by the pattern on the General page, and checks that the name leads to the machine. You can type another name for each machine.
 - Copy Private Key keeps the key out of the clipboard history and the cloud clipboard, and takes it out of the clipboard after a minute.
 - A server's certificate is remembered at first contact. If it changes, the app stops and says so.
 - The app never sees the password of a server. When it puts a key there, you type the password into `ssh` and `sudo` themselves.

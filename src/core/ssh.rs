@@ -12,7 +12,7 @@ pub fn valid_host(h: &str) -> bool {
     !h.is_empty() && !h.starts_with('-') && h.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == ':')
 }
 
-/// "alex@192.168.1.21", or None when a part could be something else than a name.
+/// "alex@files.lan", or None when a part could be something else than a name.
 pub fn target(user: &str, host: &str) -> Option<String> {
     (valid_user(user) && valid_host(host)).then(|| format!("{user}@{host}"))
 }
@@ -153,7 +153,7 @@ mod tests {
 
     #[test]
     fn only_plain_names_reach_a_command() {
-        assert_eq!(target("alex", "192.168.1.21").as_deref(), Some("alex@192.168.1.21"));
+        assert_eq!(target("alex", "files.lan").as_deref(), Some("alex@files.lan"));
         for (u, h) in [("a;b", "x"), ("alex", "x;y"), ("-o", "x"), ("alex", "-oProxyCommand=x"), ("", "x"), ("alex", ""), ("$(x)", "x"), ("alex", "a b")] {
             assert_eq!(target(u, h), None, "{u} {h}");
         }

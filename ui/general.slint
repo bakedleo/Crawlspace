@@ -1,0 +1,33 @@
+// The General page: the start with Windows, and how machines are named.
+import { LineEdit, Switch } from "std-widgets.slint";
+import { Look, Ic, Page, Gap, Hint, SectionTitle, SettingCard } from "shared.slint";
+
+// Where the addresses for new machines on one host start.
+export struct FirstIp { key: string, title: string, start: string }
+
+export component GeneralPage inherits Page {
+    in-out property <bool> autostart;
+    callback set-autostart(bool);
+    in-out property <string> proxmox-pattern;
+    in-out property <string> dns-pattern;
+    // an example, or what is wrong
+    in property <string> pattern-hint;
+    in property <string> pattern-message;
+    callback patterns-edited();
+    in property <[FirstIp]> hosts;
+    callback first-ip(string, string);
+    in property <string> ip-message;
+    title: "General";
+    SettingCard { icon: Ic.power; title: "Start with Windows"; description: "Crawlspace waits in the notification area"; control-width: 120px; Switch { accessible-label: "Start with Windows"; checked <=> root.autostart; toggled => { root.set-autostart(root.autostart); } } }
+    Gap { }
+    SectionTitle { text: "Names of Machines"; }
+    Hint { text: "Crawlspace connects by DNS name and makes it from the name in Proxmox. Write * for the application and # for its number."; }
+    SettingCard { icon: Ic.server; title: "Name in Proxmox"; description: "New machines get it, with the next free number"; fill: true; LineEdit { accessible-label: "Name in Proxmox"; placeholder-text: "vm-*-#"; text <=> root.proxmox-pattern; edited => { root.patterns-edited(); } } }
+    SettingCard { icon: Ic.globe; title: "Name in DNS"; description: root.pattern-hint; fill: true; LineEdit { accessible-label: "Name in DNS"; placeholder-text: "*-#.lan"; text <=> root.dns-pattern; edited => { root.patterns-edited(); } } }
+    if root.pattern-message != "": Text { text: root.pattern-message; color: Look.bad; wrap: word-wrap; }
+    if root.hosts.length > 0: Gap { }
+    if root.hosts.length > 0: SectionTitle { text: "Addresses for New Machines (Optional)"; }
+    if root.hosts.length > 0: Hint { text: "For networks where you reserve an address before a machine gets its DNS name. Crawlspace suggests the first free one from here up, until the start of the next host."; }
+    for h in root.hosts: SettingCard { icon: Ic.link; title: h.title; description: "First IP address"; fill: true; LineEdit { accessible-label: "First IP Address of " + h.title; placeholder-text: "Not set"; text: h.start; edited(t) => { root.first-ip(h.key, t); } } }
+    if root.ip-message != "": Text { text: root.ip-message; color: Look.bad; wrap: word-wrap; }
+}

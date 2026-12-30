@@ -354,6 +354,42 @@ impl crawlspace::net::names::Dns for WindowsDns {
         let r = unsafe { GetNameInfoW(&a as *const _ as *const SOCKADDR, windows::Win32::Networking::WinSock::socklen_t(std::mem::size_of::<SOCKADDR_IN>() as i32), Some(&mut name), None, NI_NAMEREQD as i32) };
         (r == 0).then(|| String::from_utf16_lossy(&name[..name.iter().position(|c| *c == 0).unwrap_or(0)]))
     }
+
+    /// Past Windows' own memory, which keeps saying for minutes that a new name is unknown.
+    fn addresses(&self, name: &str) -> Vec<std::net::IpAddr> {
+        use windows::Win32::NetworkManagement::Dns::{DnsFree, DnsFreeRecordList, DnsQuery_W, DNS_QUERY_BYPASS_CACHE, DNS_RECORDA, DNS_TYPE_A};
+        let mut all: *mut DNS_RECORDA = std::ptr::null_mut();
+        let name = HSTRING::from(name);
+        let r = unsafe { DnsQuery_W(&name, DNS_TYPE_A, DNS_QUERY_BYPASS_CACHE, None, &mut all, None) };
+        let mut found = vec![];
+        let mut one = all;
+        while !one.is_null() {
+            let record = unsafe { &*one };
+            // (an alias comes with the address that it stands for)
+            if record.wType == DNS_TYPE_A.0 {
+                found.push(std::net::IpAddr::V4(u32::from_be(unsafe { record.Data.A.IpAddress }).into()));
+            }
+            one = record.pNext;
+        }
+        if !all.is_null() {
+            unsafe { DnsFree(Some(all as *const _), DnsFreeRecordList) };
+        }
+        if r.0 != 0 {
+            log::debug!("DNS: {}", r.0);
+        }
+        found
+    }
+
+    fn ping(&self, ip: std::net::Ipv4Addr) -> bool {
+        use windows::Win32::NetworkManagement::IpHelper::{IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho, ICMP_ECHO_REPLY};
+        let Ok(h) = (unsafe { IcmpCreateFile() }) else { return false };
+        // room for one answer with its data, and for an error message
+        let mut answer = [0u64; 32];
+        let n = unsafe { IcmpSendEcho(h, u32::from_ne_bytes(ip.octets()), b"Crawlspace".as_ptr() as *const _, 10, None, answer.as_mut_ptr() as *mut _, 256, 700) };
+        let status = unsafe { (*(answer.as_ptr() as *const ICMP_ECHO_REPLY)).Status };
+        let _ = unsafe { IcmpCloseHandle(h) };
+        n > 0 && status == 0
+    }
 }
 
 /// Windows' ssh, for making a machine.
@@ -369,6 +405,11 @@ impl crawlspace::net::create::Ssh for WindowsSsh {
         }
         let out = c.wait_with_output()?;
         Ok(crawlspace::net::create::Said { code: out.status.code(), messages: String::from_utf8_lossy(&out.stderr).into_owned(), output: String::from_utf8_lossy(&out.stdout).into_owned() })
+    }
+
+    fn known(&self, name: &str) -> bool {
+        use crawlspace::net::names::Dns;
+        !WindowsDns.addresses(name).is_empty()
     }
 
     fn forget(&self, address: &str) {

@@ -192,6 +192,18 @@ impl Way {
     }
 }
 
+/// The name in DNS of a host of the cluster: with the same domain as the one that the user typed,
+/// or else as it is.
+async fn dns_name(node: &str, like: &str) -> Option<String> {
+    let domain = like.split_once('.').filter(|_| !crate::core::settings::is_ip(like)).map(|(_, d)| format!("{node}.{d}"));
+    for name in domain.into_iter().chain([node.to_string()]) {
+        if tokio::net::lookup_host((name.as_str(), 8006)).await.is_ok_and(|mut a| a.next().is_some()) {
+            return Some(name);
+        }
+    }
+    None
+}
+
 /// One server, or one cluster: every host of a cluster answers for all of them, so when one is
 /// off the next one is asked.
 pub struct Client {
@@ -240,6 +252,11 @@ impl Client {
         }
     }
 
+    /// The one from the settings.
+    fn first(&self) -> Way {
+        self.ways.lock().unwrap()[0].clone()
+    }
+
     fn way(&self) -> Way {
         let ways = self.ways.lock().unwrap();
         ways[self.now.load(Ordering::Relaxed).min(ways.len() - 1)].clone()
@@ -274,7 +291,7 @@ impl Client {
     /// Proxmox renews them now and then, so this is done again every hour.
     async fn read_peers(&self, nodes: &[Node]) {
         let known = self.peers.lock().unwrap().clone();
-        let new = nodes.iter().filter(|n| n.online).any(|n| n.address.as_ref().is_some_and(|a| known.iter().all(|p| &p.address != a)));
+        let new = nodes.iter().filter(|n| n.online).any(|n| known.iter().all(|p| p.name != n.name));
         let fresh = self.peers_read.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(if new { 60 } else { 3600 }));
         if nodes.len() < 2 || fresh {
             return;
@@ -282,8 +299,13 @@ impl Client {
         *self.peers_read.lock().unwrap() = Some(std::time::Instant::now());
         let mut peers = vec![];
         for n in nodes {
-            let Some(address) = n.address.clone().filter(|a| a.parse::<std::net::Ipv4Addr>().is_ok()) else { continue };
-            let before = known.iter().find(|p| p.address == address).cloned();
+            let before = known.iter().find(|p| p.name == n.name).cloned();
+            // (a host that DNS does not know can't be asked in place of this one)
+            let Some(address) = dns_name(&n.name, self.first().host()).await else {
+                log::info!("DNS does not know the host {}", n.name);
+                peers.extend(before);
+                continue;
+            };
             let all: Vec<Certificate> = if n.online { self.get(&format!("/nodes/{}/certificates/info", n.name)).await.unwrap_or_default() } else { vec![] };
             // the user's own certificate, if there is one, is what the server shows
             let one = ["pveproxy-ssl.pem", "pve-ssl.pem"].iter().find_map(|f| all.iter().find(|c| c.filename.ends_with(f)));
@@ -482,12 +504,6 @@ impl Client {
             // no agent in it, or not up yet
             Err(_) => before,
         };
-        let mut guest = guest;
-        if guest.address.is_none() && guest.macs.is_empty() {
-            // UniFi may know the address by these
-            let config: Result<HashMap<String, serde_json::Value>, Error> = self.get(&format!("/nodes/{node}/qemu/{vmid}/config")).await;
-            guest.macs = config.map(|c| macs_of(&c)).unwrap_or_default();
-        }
         self.guests.lock().unwrap().insert(key, Known { guest: guest.clone(), uptime, asked: std::time::Instant::now() });
         guest
     }
@@ -612,13 +628,6 @@ fn address_of(all: &[Interface]) -> Option<String> {
         .map(|a| a.ip.clone())
 }
 
-/// The MAC addresses in a machine's settings, those of its first network card first.
-fn macs_of(config: &HashMap<String, serde_json::Value>) -> Vec<String> {
-    let cards: std::collections::BTreeMap<u32, &str> = config.iter().filter_map(|(k, v)| Some((k.strip_prefix("net")?.parse().ok()?, v.as_str()?))).collect();
-    let is_mac = |m: &&str| m.len() == 17 && m.split(':').count() == 6;
-    cards.values().filter_map(|c| c.split(',').filter_map(|p| p.split_once('=')).map(|(_, v)| v).find(is_mac)).map(str::to_lowercase).collect()
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -714,18 +723,13 @@ pub(crate) mod tests {
         let a = &r.nodes[0];
         assert_eq!((a.name.as_str(), a.online, a.memory_used, a.memory, a.storage_used, a.storage), ("a", true, 10, 100, 6, 57));
         assert!(!r.nodes[1].online);
-        assert_eq!(r.peers, [Peer { name: "a".into(), address: "10.0.0.1".into(), fingerprint: "abcd".into() }]);
+        // DNS does not know the hosts of this cluster
+        assert_eq!(r.peers, []);
         assert_eq!(r.machines.iter().map(|m| (m.name.as_str(), m.away)).collect::<Vec<_>>(), [("Files", false), ("old", true), ("web", false)]);
         let m = &r.machines[0];
         assert_eq!((m.vmid, m.running, m.cpus), (101, true, 4));
-        assert_eq!(m.guest, Guest { address: Some("192.168.1.31".into()), system: Some("Ubuntu 26.04 LTS".into()), linux: true, macs: vec![] });
+        assert_eq!(m.guest, Guest { address: Some("192.168.1.31".into()), system: Some("Ubuntu 26.04 LTS".into()), linux: true });
         assert!(!r.machines[2].running);
-    }
-
-    #[test]
-    fn finds_mac_addresses() {
-        let c = serde_json::from_str(r#"{"net1":"e1000=BC:24:11:00:00:02,bridge=vmbr1","net0":"virtio=BC:24:11:00:00:01,bridge=vmbr0,firewall=1","cores":2,"net":"x"}"#).unwrap();
-        assert_eq!(macs_of(&c), ["bc:24:11:00:00:01", "bc:24:11:00:00:02"]);
     }
 
     #[tokio::test]
@@ -797,6 +801,12 @@ pub(crate) mod tests {
         c.ways.lock().unwrap().insert(0, Way { address: "gone".into(), base: "http://127.0.0.1:1/api2/json".into() });
         let r = c.read().await.unwrap();
         assert_eq!((r.instead.as_str(), c.address().as_str()), ("b", "test"));
+    }
+
+    #[tokio::test]
+    async fn hosts_go_by_their_names_in_dns() {
+        assert_eq!(dns_name("localhost", "pve1.invalid").await.as_deref(), Some("localhost"));
+        assert_eq!(dns_name("no such host", "pve1.invalid").await, None);
     }
 
     #[test]

@@ -11,11 +11,12 @@ mod view;
 use crawlspace::core::appearance::palette;
 use crawlspace::core::create::{demo_places, mac_of};
 use crawlspace::core::icon::{icon_style, ICONS};
+use crawlspace::core::pattern::Pattern;
 use crawlspace::core::machines::{demo, Action, Link, Progress};
 use crawlspace::net::create::Making;
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, PlatformError, WindowAdapter, WindowEvent};
-use slint::{ComponentHandle, ModelRc, PhysicalSize, Rgb8Pixel, VecModel, Window};
+use slint::{ComponentHandle, Model, ModelRc, PhysicalSize, Rgb8Pixel, VecModel, Window};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -76,6 +77,25 @@ fn write_png(path: &Path, w: u32, h: u32, px: &[Rgb8Pixel]) {
     e.write_header().unwrap().write_image_data(&raw).unwrap();
 }
 
+/// Made-up Ubuntu servers; the first is open.
+fn servers(g: &Servers) {
+    let share = |source: &str, target: &str, state, text: &str, action: &str| ShareRow { source: source.into(), target: target.into(), state, state_text: text.into(), action: action.into() };
+    let row = |vmid, name: &str, details: &str, state, text: &str, action: &str| ServerRow { host: "attic".into(), vmid, name: name.into(), details: details.into(), state, state_text: text.into(), checked: true, action: action.into(), ..Default::default() };
+    let shares = vec![
+        share("truenas.home.arpa:/mnt/tank/videos, by NFS", "/mnt/videos", 0, "Mounted", "Remove"),
+        share("old-nas.home.arpa:/volume1/video, by NFS. Not added by Crawlspace", "/mnt/old-nas", 2, "Not mounted", "Take Over"),
+    ];
+    let differences = vec![DifferenceRow { title: "Time zone".into(), change: "Etc/UTC becomes Europe/Amsterdam".into() }];
+    g.set_rows(ModelRc::new(VecModel::from(vec![
+        ServerRow { shares: ModelRc::new(VecModel::from(shares)), differences: ModelRc::new(VecModel::from(differences)), ..row(101, "media-server", "Ubuntu 26.04 LTS. 12 updates, 3 of them for security. Checked 21:05", 1, "Updates", "Update Now") },
+        row(102, "web", "Ubuntu 24.04.3 LTS. No updates. Checked 21:05", 0, "Up to date", ""),
+        ServerRow { own: true, checked: false, ..row(0, "garage-pi", "alex@garage-pi.home.arpa. Not on Proxmox", 3, "Not checked", "") },
+    ])));
+    g.set_can_update_all(true);
+    g.set_snapshot(true);
+    g.set_opened("attic/101".into());
+}
+
 fn main() {
     slint::platform::set_platform(Box::new(Paper(Instant::now()))).unwrap();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -98,11 +118,14 @@ fn main() {
             ("shut-down", 0, &broken, "attic/101", 1, 1040, 760),
             ("ssh-keys", 1, &hosts, "", 0, 1040, 760),
             ("connections", 2, &broken, "", 0, 1040, 1000),
-            ("connections-small", 2, &broken, "", 0, 780, 1100),
-            ("general", 3, &hosts, "", 0, 1040, 480),
+            ("connections-add", 2, &hosts, "", 0, 1040, 800),
+            ("connections-edit", 2, &hosts, "", 0, 1040, 760),
+            ("connections-replace", 2, &hosts, "", 0, 780, 760),
+            ("general", 3, &hosts, "", 0, 1040, 760),
             ("appearance", 4, &hosts, "", 0, 1040, 900),
             ("about", 5, &hosts, "", 0, 1040, 760),
-            ("ubuntu-servers", 6, &hosts, "", 0, 1040, 760),
+            ("ubuntu-servers", 6, &hosts, "", 0, 1040, 1300),
+            ("ubuntu-small", 6, &hosts, "", 0, 780, 1300),
             ("small", 0, &hosts, "attic/101", 0, 780, 480),
         ] {
             let w = MainWindow::new().unwrap();
@@ -110,8 +133,22 @@ fn main() {
             view::look(&w.global::<Look>(), &shot.palette(dark), &ICONS[0]);
             w.invoke_set_scheme(dark);
             view::machines(&w.global::<Machines>(), hosts);
-            w.set_connections(view::connections(hosts, |id| id == "basement" && matches!(hosts[1].link, Link::Failed(_))));
-            view::unifi(&w, matches!(hosts[1].link, Link::Failed(_)).then_some("192.168.1.1"), Some(&Ok("10.6.106".into())));
+            let token = "crawlspace@pve!app-1a2b".to_string();
+            w.set_connections(view::connections(hosts, |id| id == "basement" && matches!(hosts[1].link, Link::Failed(_)), |id| (token.clone(), false, id == "attic")));
+            if name.starts_with("connections-") {
+                w.set_c_form(if name == "connections-add" { 1 } else { 2 });
+                if name != "connections-add" {
+                    w.set_c_row(w.get_connections().row_data(0).unwrap());
+                    w.set_c_name("Attic".into());
+                    w.set_c_address("pve1.home.arpa".into());
+                    w.set_c_replacing(name == "connections-replace");
+                }
+            }
+            let pattern = Pattern { proxmox: "vm-*-#".into(), dns: "*-#.home.arpa".into() };
+            w.set_proxmox_pattern(pattern.proxmox.as_str().into());
+            w.set_dns_pattern(pattern.dns.as_str().into());
+            w.set_pattern_hint(view::pattern_hint(&pattern).into());
+            servers(&w.global::<Servers>());
             view::appearance_lists(&w);
             view::appearance(&w, &Default::default());
             w.set_demo(true);
@@ -123,11 +160,12 @@ fn main() {
             w.set_packages("curl htop".into());
             w.set_security_updates(true);
             w.set_ssh_rows(ModelRc::new(VecModel::from(vec![
-                SshRow { host: "attic".into(), vmid: 101, name: "media-server".into(), details: "alex@192.168.1.21".into(), state: 0, state_text: "Key works".into(), can_put: false, can_free: false },
+                SshRow { host: "attic".into(), vmid: 101, name: "media-server".into(), details: "alex@media-server.home.arpa".into(), state: 0, state_text: "Key works".into(), can_put: false, can_free: false },
                 SshRow { host: "basement".into(), vmid: 101, name: "files".into(), details: "alex@files.home.arpa. The key works, but sudo asks for a password".into(), state: 1, state_text: "Sudo asks".into(), can_put: false, can_free: true },
-                SshRow { host: "basement".into(), vmid: 102, name: "web".into(), details: "alex@192.168.1.32".into(), state: 3, state_text: "No key yet".into(), can_put: true, can_free: false },
+                SshRow { host: "basement".into(), vmid: 102, name: "web".into(), details: "alex@web.home.arpa".into(), state: 3, state_text: "No key yet".into(), can_put: true, can_free: false },
             ])));
             w.set_page(page);
+            view::first_ips(&w, hosts, &[("attic/pve".to_string(), [192, 168, 1, 20].into())].into());
             w.set_opened(opened.into());
             w.set_ask(ask);
             w.show().unwrap();
@@ -144,7 +182,7 @@ fn main() {
             w.show().unwrap();
             shot.take(w.window(), 384, 560, dark, name);
         }
-        for (name, width, height) in [("new-machine", 700, 1010), ("new-machine-small", 560, 600), ("making", 700, 880), ("making-failed", 700, 880), ("making-done", 700, 880)] {
+        for (name, width, height) in [("new-machine", 700, 1100), ("new-machine-small", 560, 600), ("making", 700, 1010), ("making-failed", 700, 880), ("making-done", 700, 880)] {
             let w = NewWindow::new().unwrap();
             w.global::<Look>().set_icon_font(icon_font.as_str().into());
             view::look(&w.global::<Look>(), &shot.palette(dark), &ICONS[0]);
@@ -152,27 +190,30 @@ fn main() {
             let mut place = demo_places().remove(0);
             if name == "new-machine-small" {
                 place.storages.push(crawlspace::core::create::Storage { name: "tank".into(), free: 900 << 30, files: false });
-                w.set_message("There is a machine called photo-server already.".into());
+                w.set_message("There is a machine called vm-photos-1 already.".into());
             }
             w.set_places(view::strings(["Attic", "Basement"].into_iter()));
             view::place(&w, &place, "alex", None);
-            w.set_name("photo-server".into());
+            w.set_name("photos".into());
+            w.set_full_name("vm-photos-1".into());
             w.set_disk(60);
             w.set_memory(8);
             w.set_cpus(4);
             w.set_affinity(true);
             w.set_cores(ModelRc::new(VecModel::from((0..16).map(|i| (4..8).contains(&i)).collect::<Vec<_>>())));
             w.set_mac(mac_of([0x5e, 0x0a, 0x73]).into());
-            w.set_address("192.168.1.23".into());
+            w.set_dns("photos-1.home.arpa".into());
+            w.set_ip("192.168.1.23".into());
+            w.set_ip_note("A suggestion: DNS has no name for it and nothing answers there. A reservation without a name can't be seen.".into());
             if name.starts_with("making") {
                 let plan = view::plan(&w, &place, "alex", "key", &Default::default());
                 let done = plan.steps().len();
-                let mut m = Making { plan, image_storage: "local".into(), server: "192.168.1.10".into(), affinity_key: String::new(), vmid: Some(104), done, failed: None };
+                let mut m = Making { plan, image_storage: "local".into(), server: "pve1.home.arpa".into(), affinity_key: String::new(), vmid: Some(104), done, failed: None };
                 if name == "making" {
-                    m.done = 0;
+                    m.done = 4;
                 } else if name == "making-failed" {
-                    m.done = 5;
-                    m.failed = Some("Nothing answers at 192.168.1.23. Check in UniFi that this address is reserved for BC:24:11:5E:0A:73, restart the machine, and try again.".into());
+                    m.done = 6;
+                    m.failed = Some("Nothing answers at photos-1.home.arpa. Check in your router that the name and its address belong to BC:24:11:5E:0A:73, restart the machine, and try again.".into());
                 }
                 view::making(&w, &m, "Attic");
             }

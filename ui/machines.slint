@@ -14,7 +14,7 @@ export global Machines {
     callback act(string, int, int);
     callback ssh(string, int);
     callback console(string, int);
-    // the address typed for a machine
+    // the DNS name typed for a machine
     callback address(string, int, string);
     // the window for a new machine
     callback create();
@@ -67,7 +67,7 @@ component MachineMore inherits VerticalLayout {
     if root.ask == 0 && !root.small: HorizontalLayout {
         padding-top: 4px;
         spacing: 12px;
-        LineEdit { width: 240px; accessible-label: "Address for SSH of " + root.m.name; placeholder-text: "Another address for SSH"; text: root.m.typed; edited(t) => { Machines.address(root.host, root.m.vmid, t); } }
+        LineEdit { width: 240px; accessible-label: "DNS Name of " + root.m.name; placeholder-text: "Another DNS name"; text: root.m.typed; edited(t) => { Machines.address(root.host, root.m.vmid, t); } }
         Text { horizontal-stretch: 1; text: root.m.about-address; font-size: 12px; color: Look.text-dim; vertical-alignment: center; wrap: word-wrap; }
     }
     if root.ask != 0: VerticalLayout {

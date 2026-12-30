@@ -305,7 +305,7 @@ impl Share {
 
     pub fn problem(&self) -> Option<&'static str> {
         let plain = |s: &str| s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
-        if !valid_host(&self.server) || self.server.contains(':') {
+        if !valid_host(&self.server) || crate::core::settings::is_ip(&self.server) || self.server.contains(':') {
             Some("Type the name or address of the NAS, such as truenas.home.arpa.")
         } else if !self.path.starts_with('/') || self.path.len() < 2 || !self.path.split('/').all(|p| p != ".." && p.split(' ').all(plain)) {
             Some("Type the whole path of the share on the NAS, such as /mnt/tank/videos.")
