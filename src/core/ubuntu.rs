@@ -361,13 +361,19 @@ pub enum Change {
     TakeOver,
 }
 
+/// Installs what mounts NFS shares, where it is missing.
+const NFS: &str = r#"if ! command -v mount.nfs >/dev/null; then
+  export DEBIAN_FRONTEND=noninteractive; apt="apt-get -q -y -o DPkg::Lock::Timeout=300"
+  $apt update >&2; $apt install nfs-common >&2 || exit 33
+fi"#;
+
 /// Replaces /etc/fstab if it is still `old`. The file is checked first, the one before is kept as
 /// /etc/fstab.before-crawlspace, and put back when the share can't be mounted.
 pub fn fstab_script(old: &str, new: &str, change: Change, target: &str) -> String {
+    let nfs = if change == Change::Add { NFS } else { "" };
     let (before, after) = match change {
         Change::Add => (
-            r#"command -v mount.nfs >/dev/null || exit 33
-made=0; if [ ! -e "$t" ]; then mkdir -p "$t" || exit 1; made=1; fi
+            r#"made=0; if [ ! -e "$t" ]; then mkdir -p "$t" || exit 1; made=1; fi
 [ -z "$(ls -A "$t")" ] || exit 34"#,
             r#"systemctl start "$auto"
 timeout -k 2 40 stat -t "$t/." >/dev/null 2>&1
@@ -395,6 +401,7 @@ cmp -s "$old" /etc/fstab || exit 30
 rm -f "$old"
 t={target}
 auto=$(systemd-escape -p --suffix=automount "$t"); unit=$(systemd-escape -p --suffix=mount "$t")
+{nfs}
 {before}
 new=$(mktemp /etc/fstab.XXXXXX) || exit 1
 echo {new} | base64 -d > "$new"; chown --reference=/etc/fstab "$new"; chmod --reference=/etc/fstab "$new"
@@ -415,7 +422,7 @@ exit 0
 pub fn mount_script(target: &str) -> String {
     format!(
         r#"{{ t={}; systemctl daemon-reload
-command -v mount.nfs >/dev/null || exit 33
+{NFS}
 findmnt -rn -t nfs,nfs4,cifs --mountpoint "$t" >/dev/null && exit 0
 mkdir -p "$t"; timeout -k 2 60 mount "$t" >&2 || exit 32
 }} </dev/null
@@ -432,7 +439,7 @@ pub fn why(code: Option<i32>) -> &'static str {
         Some(30) => "The file /etc/fstab changed in the meantime. Press Check Now and try again.",
         Some(31) => "The new /etc/fstab has a mistake, so nothing was changed.",
         Some(32) => "The NAS did not give this share. Check the path, and that the NAS allows this server. Nothing else was changed.",
-        Some(33) => "This server has no NFS support yet. Apply it under Standard Setup.",
+        Some(33) => "Ubuntu could not install nfs-common, which mounts NFS shares. The log says why.",
         Some(34) => "This folder has files in it already, and the share would hide them. Pick another name.",
         Some(35) => "Something on the server still uses this share, so it stays. Stop that first.",
         _ => "It did not work. The log says why.",
@@ -487,5 +494,16 @@ mod tests {
             [Difference::GuestAgent, Difference::SecurityUpdates, Difference::TimeZone("Etc/UTC".into()), Difference::Packages(vec!["htop".into()]), Difference::DiskSpace(30 << 30)]
         );
         assert_eq!(read_report(text.strip_suffix("end=1\n").unwrap()), None);
+    }
+
+    #[test]
+    fn nfs_support_comes_with_the_first_share() {
+        let script = |c| fstab_script("a\n", "b\n", c, "/mnt/videos");
+        assert!(script(Change::Add).contains("install nfs-common") && mount_script("/mnt/videos").contains("install nfs-common"));
+        assert!(!script(Change::Remove).contains("nfs-common"));
+        #[cfg(unix)]
+        for s in [script(Change::Add), script(Change::Remove), mount_script("/mnt/videos")] {
+            assert!(std::process::Command::new("bash").args(["-n", "-c", &s]).status().unwrap().success());
+        }
     }
 }

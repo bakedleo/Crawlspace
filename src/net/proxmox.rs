@@ -565,7 +565,6 @@ impl Client {
         Err(Error::NoAnswer)
     }
 
-    /// A number for a new machine.
     /// Whether no machine or container of the server or its whole cluster has this number.
     pub async fn is_free(&self, vmid: u32) -> Result<bool, Error> {
         match self.get::<serde_json::Value>(&format!("/cluster/nextid?vmid={vmid}")).await {
@@ -575,6 +574,7 @@ impl Client {
         }
     }
 
+    /// A number for a new machine.
     pub async fn free_number(&self) -> Result<u32, Error> {
         let n: serde_json::Value = self.get("/cluster/nextid").await?;
         n.as_u64().or_else(|| n.as_str()?.parse().ok()).map(|n| n as u32).ok_or_else(|| Error::Refused("no free number".into()))

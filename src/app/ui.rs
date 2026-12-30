@@ -10,7 +10,7 @@ use crawlspace::core::machines::{self, overview, Action, Host, Link, Progress, R
 use crawlspace::core::pattern::Pattern;
 use crawlspace::core::settings::{clean_address, proxmox_command, split_token, Connection, Settings};
 use crawlspace::core::ssh::{self, KeyState};
-use crawlspace::net::create::{make, Making};
+use crawlspace::net::create::{make, set_affinity, Making, Ssh};
 use crawlspace::net::names::{self, Dns, Names};
 use crawlspace::net::unifi::{Reservation, Unifi};
 use crawlspace::net::proxmox::{Client, Error};
@@ -63,6 +63,8 @@ pub enum Cmd {
     /// What the servers offer for a new machine, or why there is nothing.
     Places(Result<Vec<Place>, String>),
     Making(Box<Making>),
+    /// Affinity was tried again for the machine that was made.
+    AffinitySet(Result<(), String>),
     Click(Click),
 }
 
@@ -91,6 +93,8 @@ pub enum Click {
     Trust(String),
     /// With a new token, or without.
     CopyCommand(bool),
+    CheckAffinity,
+    SetAffinity,
     Add,
     Save,
     MakeKey,
@@ -644,6 +648,7 @@ impl App {
         w.set_unifi(self.settings.unifi.is_some());
         w.set_message(SharedString::new());
         w.set_affinity(false);
+        w.set_setting_affinity(false);
         w.set_mac(create::mac_of(random()).into());
         w.set_waiting("Asking your servers what they offer…".into());
         if self.demo {
@@ -677,6 +682,10 @@ impl App {
                 w.set_place(0);
                 w.set_waiting(SharedString::new());
                 self.picked_place();
+                // (it may have been set up since, or taken away)
+                for id in self.places.iter().map(|p| p.host.clone()).collect::<std::collections::BTreeSet<_>>() {
+                    self.check_affinity(&id);
+                }
             }
             Err(why) => w.set_waiting(why.into()),
         }
@@ -691,6 +700,7 @@ impl App {
         let Some((w, p)) = self.place() else { return };
         view::place(w, p, &self.settings.ssh_user, self.settings.storages.get(&p.key()));
         self.check_number();
+        self.show_affinity();
         w.set_ip(SharedString::new());
         w.set_ip_bad(false);
         w.set_ip_note(SharedString::new());
@@ -704,6 +714,16 @@ impl App {
         w.set_ip_note("Looking for a free address…".into());
         let place = p.key();
         self.suggest(first, move |ip, unifi| push(Cmd::Suggested(place, ip, unifi)));
+    }
+
+    /// Affinity can only be picked where the app may set it.
+    fn show_affinity(&self) {
+        let Some((w, p)) = self.place() else { return };
+        let missing = self.affinity.get(&p.host) == Some(&false);
+        w.set_affinity_missing(missing);
+        if missing {
+            w.set_affinity(false);
+        }
     }
 
     /// Fills in the next free number, or checks the one that the user typed.
@@ -851,7 +871,7 @@ impl App {
         // (any host of a cluster can set the affinity for all: the one that answers)
         let server = self.runs.get(&p.host).map(|r| r.client.address()).unwrap_or_default();
         let storage = (p.key(), plan.storage.clone());
-        let m = Making { image_storage: p.image_storage(&plan.storage).into(), plan, server, affinity_key, by_hand: None, vmid: None, done: 0, failed: None };
+        let m = Making { image_storage: p.image_storage(&plan.storage).into(), plan, server, affinity_key, by_hand: None, no_affinity: None, vmid: None, done: 0, failed: None };
         self.making_on = p.host.clone();
         self.settings.storages.insert(storage.0, storage.1);
         self.save();
@@ -983,7 +1003,6 @@ impl App {
         self.show_state();
     }
 
-    /// Finds out whether the server lets the app set processor affinity.
     /// Reads the addresses of the hosts, once and when another one is on.
     fn read_own(&mut self, id: &str, reading: &Reading) {
         let on: Vec<String> = reading.nodes.iter().filter(|n| n.online).map(|n| n.name.clone()).collect();
@@ -1010,6 +1029,7 @@ impl App {
         machines::shown(&self.hosts).flat_map(|h| h.reading.nodes.iter().map(move |n| format!("{}/{}", h.id, n.name))).filter_map(|k| Some((k.clone(), self.first_ip(&k)?))).collect()
     }
 
+    /// Finds out whether the server lets the app set processor affinity.
     fn check_affinity(&self, id: &str) {
         let Some(run) = self.runs.get(id).filter(|_| !self.demo) else { return };
         let (id, address) = (id.to_string(), run.client.address());
@@ -1300,6 +1320,7 @@ impl App {
             Cmd::Acted(id, vmid, a, r) => self.on_acted(id, vmid, a, r),
             Cmd::Affinity(id, ready) => {
                 self.affinity.insert(id, ready);
+                self.show_affinity();
                 self.show_state();
             }
             Cmd::Own(all) => {
@@ -1413,6 +1434,15 @@ impl App {
             }
             Cmd::Places(r) => self.on_places(r),
             Cmd::Making(m) => self.on_making(*m),
+            Cmd::AffinitySet(r) => {
+                if let Some(m) = &mut self.making {
+                    m.no_affinity = r.err();
+                }
+                if let Some(w) = &self.new {
+                    w.set_setting_affinity(false);
+                }
+                self.show_making();
+            }
             Cmd::Click(c) => self.on_click(c),
         }
     }
@@ -1497,12 +1527,18 @@ impl App {
                         if let Some(w) = &self.main {
                             w.set_c_copied(true);
                         }
+                        if let Some(w) = &self.new {
+                            w.set_copied(4);
+                        }
                         self.copied();
                     }
                     Err(e) => {
                         log::error!("command for the server: {e}");
                         if let Some(w) = &self.main {
                             w.set_c_message("The command could not be copied. The log says why.".into());
+                        }
+                        if let Some(w) = &self.new {
+                            w.set_message("The command could not be copied. The log says why.".into());
                         }
                     }
                 }
@@ -1678,6 +1714,20 @@ impl App {
                 }
             }
             Click::Create => self.create(),
+            Click::CheckAffinity => {
+                if let Some(id) = self.place().map(|(_, p)| p.host.clone()) {
+                    self.check_affinity(&id);
+                }
+            }
+            Click::SetAffinity => {
+                if let (Some(w), Some(m)) = (&self.new, self.making.clone().filter(|m| m.finished())) {
+                    w.set_setting_affinity(true);
+                    self.rt.spawn(async move {
+                        let shell: Arc<dyn Ssh> = Arc::new(sys::WindowsSsh);
+                        push(Cmd::AffinitySet(set_affinity(&m, &shell).await));
+                    });
+                }
+            }
             Click::CloseNew => {
                 if let Some(w) = &self.new {
                     let _ = w.hide();
@@ -1736,6 +1786,9 @@ fn wire_new(w: &NewWindow) {
     w.on_name_edited(|| click(Click::NameEdited));
     w.on_ip_edited(|| click(Click::IpEdited));
     w.on_create(|| click(Click::Create));
+    w.on_copy_command(|| click(Click::CopyCommand(false)));
+    w.on_check_affinity(|| click(Click::CheckAffinity));
+    w.on_set_affinity_again(|| click(Click::SetAffinity));
     w.on_cancel(|| click(Click::CloseNew));
     w.on_again(|| click(Click::Again));
     w.on_start_over(|| click(Click::StartOver));

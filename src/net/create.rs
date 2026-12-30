@@ -38,6 +38,8 @@ pub struct Making {
     pub affinity_key: String,
     /// Why the app could not add it to UniFi, so that the user has to do it.
     pub by_hand: Option<String>,
+    /// Why it runs on all processors although some were picked. It is finished without that.
+    pub no_affinity: Option<String>,
     /// Its number, once it exists.
     pub vmid: Option<u32>,
     /// How many of its steps are done.
@@ -154,18 +156,9 @@ async fn run(m: &mut Making, step: Step, client: &Client, shell: &Arc<dyn Ssh>, 
             client.ask(Method::PUT, node, &format!("qemu/{}/resize", number(m)?), &form, 600).await.map_err(proxmox)
         }
         Step::Affinity => {
-            let args = ssh::affinity_args(&m.server, &m.affinity_key, number(m)?, &ranges(&plan.affinity)).ok_or("The address of this server can't be used for SSH.")?;
-            let said = talk(shell, args, String::new()).await?;
-            if said.code == Some(0) {
-                return Ok(());
-            }
-            log::warn!("affinity: {:?} {}", said.code, said.messages);
-            Err(match ssh::key_state(None, &said.messages) {
-                ssh::KeyState::NotThere => "The server does not let Crawlspace set the affinity yet. On the Connections page copy the command and run it on this server again, once for a whole cluster, then try again.",
-                ssh::KeyState::HostChanged => "The server has another SSH key than before. Open SSH to it once to see how to forget the old one.",
-                ssh::KeyState::NoAnswer | ssh::KeyState::Works | ssh::KeyState::SudoAsks => "The server did not set the affinity. The log says why.",
-            }
-            .into())
+            // (a machine that runs on all processors is better than half a machine)
+            m.no_affinity = set_affinity(m, shell).await.err();
+            Ok(())
         }
         Step::Name => {
             for _ in 0..360 {
@@ -226,6 +219,22 @@ async fn run(m: &mut Making, step: Step, client: &Client, shell: &Arc<dyn Ssh>, 
     }
 }
 
+/// Lets the machine run only on the picked processors. That counts from its next start.
+pub async fn set_affinity(m: &Making, shell: &Arc<dyn Ssh>) -> Result<(), String> {
+    let args = ssh::affinity_args(&m.server, &m.affinity_key, number(m)?, &ranges(&m.plan.affinity)).ok_or("The address of this server can't be used for SSH.")?;
+    let said = talk(shell, args, String::new()).await?;
+    if said.code == Some(0) {
+        return Ok(());
+    }
+    log::warn!("affinity: {:?} {}", said.code, said.messages);
+    Err(match ssh::key_state(None, &said.messages) {
+        ssh::KeyState::NotThere => "Proxmox does not let Crawlspace set it yet. Copy the command and run it on this server, once for a whole cluster.",
+        ssh::KeyState::HostChanged => "The server has another SSH key than before. Open SSH to it once to see how to forget the old one.",
+        ssh::KeyState::NoAnswer | ssh::KeyState::Works | ssh::KeyState::SudoAsks => "The server did not set it. The log says why.",
+    }
+    .into())
+}
+
 fn number(m: &Making) -> Result<u32, String> {
     m.vmid.ok_or_else(|| "The machine is not there.".into())
 }
@@ -272,7 +281,7 @@ mod tests {
     }
 
     fn making() -> Making {
-        Making { plan: plan(), image_storage: "local".into(), server: "pve1.home.arpa:8006".into(), affinity_key: "key".into(), by_hand: None, vmid: None, done: 0, failed: None }
+        Making { plan: plan(), image_storage: "local".into(), server: "pve1.home.arpa:8006".into(), affinity_key: "key".into(), by_hand: None, no_affinity: None, vmid: None, done: 0, failed: None }
     }
 
     type Asked = Arc<Mutex<Vec<String>>>;
@@ -336,18 +345,35 @@ mod tests {
         let asked = Asked::default();
         let c = proxmox(asked.clone(), "[]").await;
         let shell = Arc::new(Shell::default());
-        *shell.code.lock().unwrap() = 255;
-        let iso = Making { plan: Plan { system: System::Iso("local:iso/x.iso".into()), ..plan() }, ..making() };
-        let last = Mutex::new(iso.clone());
-        make(iso, c.clone(), shell.clone(), None, |m| *last.lock().unwrap() = m).await;
+        let mut m = making();
+        assert_eq!(step(&mut m, Step::Make, &c, &shell).await, Ok(()));
+        *shell.code.lock().unwrap() = 1;
+        m.done = m.plan.steps().iter().position(|s| *s == Step::SetUp).unwrap();
+        let last = Mutex::new(m.clone());
+        make(m, c.clone(), shell.clone(), None, |m| *last.lock().unwrap() = m).await;
         let m = last.lock().unwrap().clone();
-        assert_eq!((m.done, m.vmid), (1, Some(104)));
-        assert!(m.failed.as_ref().unwrap().contains("Connections"));
+        assert!(m.failed.as_ref().unwrap().contains("did not finish") && !m.finished());
         *shell.code.lock().unwrap() = 0;
         make(m, c, shell, None, |m| *last.lock().unwrap() = m).await;
         assert!(last.lock().unwrap().finished());
         // the machine was made once
         assert_eq!(asked.lock().unwrap().iter().filter(|a| a.starts_with("POST /nodes/pve/qemu vmid")).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn it_is_finished_without_affinity_and_that_can_be_set_later() {
+        let c = proxmox(Asked::default(), "[]").await;
+        let shell = Arc::new(Shell::default());
+        *shell.code.lock().unwrap() = 255;
+        let iso = Making { plan: Plan { system: System::Iso("local:iso/x.iso".into()), ..plan() }, ..making() };
+        let last = Mutex::new(iso.clone());
+        make(iso, c, shell.clone(), None, |m| *last.lock().unwrap() = m).await;
+        let m = last.lock().unwrap().clone();
+        assert!(m.finished() && m.no_affinity.as_ref().unwrap().contains("Copy the command"));
+        *shell.code.lock().unwrap() = 0;
+        let again: Arc<dyn Ssh> = shell.clone();
+        assert_eq!(set_affinity(&m, &again).await, Ok(()));
+        assert_eq!(shell.asked.lock().unwrap().last().unwrap(), "root@pve1.home.arpa affinity 104 4-7 <0");
     }
 
     #[tokio::test]

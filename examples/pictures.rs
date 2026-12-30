@@ -192,7 +192,7 @@ fn main() {
             w.show().unwrap();
             shot.take(w.window(), 384, 560, dark, name);
         }
-        for (name, width, height) in [("new-machine", 700, 1100), ("new-machine-small", 560, 600), ("making", 700, 1010), ("making-failed", 700, 880), ("making-done", 700, 880)] {
+        for (name, width, height) in [("new-machine", 700, 1100), ("new-machine-small", 560, 600), ("new-machine-no-affinity", 700, 1100), ("making", 700, 1010), ("making-failed", 700, 880), ("making-done", 700, 880), ("making-done-no-affinity", 700, 960)] {
             let w = NewWindow::new().unwrap();
             w.global::<Look>().set_icon_font(icon_font.as_str().into());
             view::look(&w.global::<Look>(), &shot.palette(dark), &ICONS[0]);
@@ -209,7 +209,8 @@ fn main() {
             w.set_disk(60);
             w.set_memory(8);
             w.set_cpus(4);
-            w.set_affinity(true);
+            w.set_affinity(name != "new-machine-no-affinity");
+            w.set_affinity_missing(name == "new-machine-no-affinity");
             w.set_cores(ModelRc::new(VecModel::from((0..16).map(|i| (4..8).contains(&i)).collect::<Vec<_>>())));
             w.set_mac(mac_of([0x5e, 0x0a, 0x73]).into());
             w.set_dns("photos-1.home.arpa".into());
@@ -221,7 +222,10 @@ fn main() {
             if name.starts_with("making") {
                 let plan = view::plan(&w, &place, "alex", "key", &Default::default());
                 let done = plan.steps().len();
-                let mut m = Making { plan, image_storage: "local".into(), server: "pve1.home.arpa".into(), affinity_key: String::new(), by_hand: None, vmid: Some(104), done, failed: None };
+                let mut m = Making { plan, image_storage: "local".into(), server: "pve1.home.arpa".into(), affinity_key: String::new(), by_hand: None, no_affinity: None, vmid: Some(104), done, failed: None };
+                if name == "making-done-no-affinity" {
+                    m.no_affinity = Some("Proxmox does not let Crawlspace set it yet. Copy the command and run it on this server, once for a whole cluster.".into());
+                }
                 if name == "making" {
                     m.done = 5;
                 } else if name == "making-failed" {

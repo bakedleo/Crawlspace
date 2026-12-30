@@ -135,6 +135,14 @@ export component NewWindow inherits Window {
     in property <int> cpus-max: 16;
     in property <string> cpus-hint;
     in-out property <bool> affinity;
+    // the server does not let the app set it yet
+    in property <bool> affinity-missing;
+    // the same, found out while a machine was made: why it runs on all processors
+    in property <string> no-affinity;
+    in property <bool> setting-affinity;
+    callback copy-command();
+    callback check-affinity();
+    callback set-affinity-again();
     in property <[bool]> cores;
     in property <[string]> networks;
     in-out property <int> network;
@@ -195,6 +203,22 @@ export component NewWindow inherits Window {
                 CopyLine { icon: Ic.globe; title: "IP Address"; description: root.ip; copied: root.copied == 2; copy => { root.copy-line(2); } }
                 CopyLine { icon: Ic.link; title: "DNS Name"; description: root.dns; copied: root.copied == 3; copy => { root.copy-line(3); } }
             }
+            if root.finished && root.no-affinity != "": Card {
+                VerticalLayout {
+                    padding: 14px;
+                    padding-left: 18px;
+                    padding-right: 18px;
+                    spacing: 12px;
+                    Line { icon: Ic.wrench; title: "Processor Affinity Is Not Set"; description: "The machine runs on all processors. " + root.no-affinity + " Once it is set, it counts from the next time the machine is shut down and started."; }
+                    HorizontalLayout {
+                        padding-left: 36px;
+                        spacing: 8px;
+                        alignment: start;
+                        Button { text: root.copied == 4 ? "Copied" : "Copy Command"; clicked => { root.copy-command(); } }
+                        Button { text: root.setting-affinity ? "Setting…" : "Set Affinity Again"; enabled: !root.setting-affinity; clicked => { root.set-affinity-again(); } }
+                    }
+                }
+            }
             Gap { }
             for s in root.steps: RowCard { icon: s.state == 0 ? Ic.check : ""; title: s.title; sub: s.hint; state: s.state; state-text: s.state-text; }
         }
@@ -228,7 +252,14 @@ export component NewWindow inherits Window {
                     padding-bottom: 14px;
                     spacing: 12px;
                     Line { icon: Ic.wrench; title: "Processors"; description: root.cpus-hint; SpinBox { accessible-label: "Processors"; width: 160px; minimum: 1; maximum: root.cpus-max; value <=> root.cpus; } }
-                    Line { title: "Processor Affinity"; description: root.affinity ? "Runs only on the picked ones" : "Runs on any of them"; Switch { accessible-label: "Processor Affinity"; checked <=> root.affinity; } }
+                    Line { title: "Processor Affinity"; description: root.affinity-missing ? "Proxmox does not let Crawlspace set it yet. Copy the command, run it as root in the server’s shell, once for a whole cluster, then check again." : root.affinity ? "Runs only on the picked ones" : "Runs on any of them"; Switch { accessible-label: "Processor Affinity"; enabled: !root.affinity-missing; checked <=> root.affinity; } }
+                    if root.affinity-missing: HorizontalLayout {
+                        padding-left: 36px;
+                        spacing: 8px;
+                        alignment: start;
+                        Button { text: root.copied == 4 ? "Copied" : "Copy Command"; clicked => { root.copy-command(); } }
+                        Button { text: "Check Again"; clicked => { root.check-affinity(); } }
+                    }
                     if root.affinity: HorizontalLayout { padding-left: 36px; Cores { picked: root.cores; toggled(i) => { root.toggled-core(i); } } }
                 }
             }
