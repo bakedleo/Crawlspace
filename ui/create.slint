@@ -132,7 +132,7 @@ export component NewWindow inherits Window {
     in property <string> by-hand;
     callback name-edited();
     callback ip-edited();
-    in property <string> message;
+    in-out property <string> message;
     // another server or storage was picked
     callback picked-place();
     callback picked-other();
@@ -183,7 +183,7 @@ export component NewWindow inherits Window {
         Page {
             vertical-stretch: 1;
             title: "New Virtual Machine";
-            SettingCard { icon: Ic.tag; title: "Name"; description: root.full-name == "" || root.full-name == root.name ? "What runs on it" : root.full-name + " in Proxmox"; fill: true; LineEdit { accessible-label: "Name"; placeholder-text: "photos"; text <=> root.name; edited => { root.name-edited(); } } }
+            SettingCard { icon: Ic.tag; title: "Name"; description: root.full-name == "" || root.full-name == root.name ? "What runs on it" : root.full-name + " in Proxmox"; fill: true; LineEdit { accessible-label: "Name"; placeholder-text: "photos"; text <=> root.name; edited => { root.message = ""; root.name-edited(); } } }
             SettingCard { icon: Ic.server; title: "Server"; description: root.place-free; fill: true; ComboBox { accessible-label: "Server"; model: root.places; current-index <=> root.place; selected => { root.picked-place(); } } }
             SettingCard { icon: Ic.desktop; title: "System"; description: root.system-hint; fill: true; ComboBox { accessible-label: "System"; model: root.systems; current-index <=> root.system; selected => { root.picked-other(); } } }
             Gap { }
@@ -207,7 +207,7 @@ export component NewWindow inherits Window {
             SectionTitle { text: "Network"; }
             if root.networks.length > 1: SettingCard { icon: Ic.plug; title: "Bridge"; description: "What most machines of this server use comes first"; fill: true; ComboBox { accessible-label: "Bridge"; model: root.networks; current-index <=> root.network; } }
             if root.ubuntu: EditLine { icon: Ic.link; title: "DNS Name"; description: "Crawlspace connects to it by this name"; example: "photos.lan"; text <=> root.dns; copied: root.copied == 3; copy => { root.copy-line(3); } }
-            if root.ubuntu: EditLine { icon: Ic.globe; title: "IP Address"; description: root.unifi ? "Reserved in UniFi" : "To reserve in your router"; example: "By itself (DHCP)"; text <=> root.ip; edited => { root.ip-edited(); } copied: root.copied == 2; copy => { root.copy-line(2); } }
+            if root.ubuntu: EditLine { icon: Ic.globe; title: "IP Address"; description: root.unifi ? "Reserved in UniFi" : "To reserve in your router"; example: "By itself (DHCP)"; text <=> root.ip; edited => { root.message = ""; root.ip-edited(); } copied: root.copied == 2; copy => { root.copy-line(2); } }
             if root.ubuntu && root.ip-note != "": Text { text: root.ip-note; font-size: 12px; color: root.ip-bad ? Look.bad : Look.text-dim; wrap: word-wrap; }
             CopyLine { icon: Ic.plug; title: "MAC Address"; description: root.mac; copied: root.copied == 1; copy => { root.copy-line(1); } }
             if root.ubuntu && root.ip != "": Hint { text: root.unifi ? "After Create, Crawlspace reserves this address in UniFi and adds the DNS name." : "Reserve the IP address for this MAC address in your router and give it the DNS name, now or after pressing Create. The machine starts once DNS knows the name."; }

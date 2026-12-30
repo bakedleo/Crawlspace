@@ -11,6 +11,8 @@ public static class W {
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowW(string c, string t);
   [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, int d, UIntPtr e);
 }
 "@
 [void][W]::SetProcessDPIAware()
@@ -63,6 +65,14 @@ function Fill($name, $text) {
   if (-not $e) { throw "no text box: $name" }
   $e.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($text)
   Start-Sleep -Milliseconds 300
+}
+# The wheel over the left edge of a window: what is out of view is not in its tree.
+function Scroll($title, $notches) {
+  $r = $auto::RootElement.FindFirst([System.Windows.Automation.TreeScope]::Children, (New-Object System.Windows.Automation.PropertyCondition($auto::NameProperty, $title))).Current.BoundingRectangle
+  [void][W]::SetCursorPos([int]($r.Left + 14), [int]($r.Top + 300))
+  Start-Sleep -Milliseconds 200
+  for ($n = 0; $n -lt [Math]::Abs($notches); $n++) { [W]::mouse_event(0x0800, 0, 0, 120 * [Math]::Sign($notches), [UIntPtr]::Zero); Start-Sleep -Milliseconds 50 }
+  Start-Sleep -Milliseconds 500
 }
 try {
   Start-Sleep 3
@@ -118,6 +128,7 @@ try {
   Shot "8-new-machine-empty"
   Fill "Name" "photos"
   Press "Processor Affinity"
+  Scroll "New Virtual Machine" -5
   Press "Processor 4"
   Press "Processor 5"
   Shot "8-new-machine-filled"
