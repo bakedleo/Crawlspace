@@ -1,0 +1,316 @@
+//! Looks after an Ubuntu server over SSH, and takes a snapshot on Proxmox before updates.
+
+use crate::core::create::Setup;
+use crate::core::ssh::{self, KeyState};
+use crate::core::ubuntu::*;
+use crate::net::create::{talk, Ssh};
+use crate::net::proxmox::{Client, Error};
+use reqwest::Method;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// How long the snapshots from before updates are kept.
+const KEPT: i64 = 7 * 24 * 3600;
+const OURS: &str = "crawlspace-";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Job {
+    Check,
+    Update,
+    Restart,
+    Apply(Difference),
+    Add(Share),
+    Mount(String),
+    Remove(String),
+    TakeOver(String),
+}
+
+impl Job {
+    pub fn busy(&self) -> String {
+        match self {
+            Job::Check => "Checking…".into(),
+            Job::Update => "Installing updates…".into(),
+            Job::Restart => "Restarting…".into(),
+            Job::Apply(d) => format!("{}…", d.title()),
+            Job::Add(s) => format!("Mounting {}…", s.target()),
+            Job::Mount(t) => format!("Mounting {t}…"),
+            Job::Remove(t) => format!("Removing {t}…"),
+            Job::TakeOver(t) => format!("Taking over {t}…"),
+        }
+    }
+}
+
+/// The virtual machine that a server is, for snapshots.
+pub struct Machine {
+    pub client: Arc<Client>,
+    pub node: String,
+    pub vmid: u32,
+}
+
+/// Everything around a job.
+pub struct Around {
+    /// user@host
+    pub target: String,
+    pub setup: Setup,
+    /// /etc/fstab as it was at the last check.
+    pub fstab: String,
+    pub machine: Option<Machine>,
+    pub snapshot: bool,
+    pub ssh: Arc<dyn Ssh>,
+}
+
+/// Does the job and checks the server afterwards. The second is what the check found, if it did.
+pub async fn run(job: Job, a: &Around, say: impl Fn(String) + Send + Sync) -> (Result<(), String>, Option<Report>) {
+    let done = act(&job, a, &say).await;
+    if let Err(why) = &done {
+        log::warn!("{}: {}: {why}", a.target, job.busy());
+        // nobody there: a check would only take as long again
+        if job == Job::Check || why == crate::core::ubuntu::why(None) {
+            return (done, None);
+        }
+    }
+    if job != Job::Check {
+        say(Job::Check.busy());
+    }
+    match check(a).await {
+        Ok(r) => (done, Some(r)),
+        Err(why) => (done.and(Err(why)), None),
+    }
+}
+
+async fn act(job: &Job, a: &Around, say: &(impl Fn(String) + Send + Sync)) -> Result<(), String> {
+    let edit = |new: Option<String>, change, target: &str| new.map(|n| fstab_script(&a.fstab, &n, change, target)).ok_or(why(Some(30)).to_string());
+    let script = match job {
+        Job::Check => return Ok(()),
+        Job::Update => {
+            if let (Some(m), true) = (&a.machine, a.snapshot) {
+                say("Taking a snapshot…".into());
+                m.snapshot().await?;
+            }
+            update_script()
+        }
+        Job::Restart => return restart(a, say).await,
+        Job::Apply(d) => d.script(&a.setup),
+        Job::Add(s) => edit(Some(add(&a.fstab, s)?), Change::Add, &s.target())?,
+        Job::Mount(t) => mount_script(t),
+        Job::Remove(t) => edit(remove(&a.fstab, t), Change::Remove, t)?,
+        Job::TakeOver(t) => edit(take_over(&a.fstab, t), Change::TakeOver, t)?,
+    };
+    say(job.busy());
+    root(a, script).await.map(drop)
+}
+
+/// Runs a script as root and gives back what it prints.
+async fn root(a: &Around, script: String) -> Result<String, String> {
+    let said = talk(&a.ssh, ssh::run_args(&a.target, "sudo -n bash -s"), script).await?;
+    if said.code == Some(0) {
+        return Ok(said.output);
+    }
+    log::warn!("{}: {:?} {}", a.target, said.code, said.messages);
+    Err(match ssh::key_state(said.code, &said.messages) {
+        KeyState::NotThere => "The key of this PC is not on this server yet. Put it there on the SSH Keys page.",
+        KeyState::HostChanged => "Another server answers at this address now. If you installed it again, Open SSH shows how to forget the old one.",
+        _ if said.code == Some(1) && said.messages.contains("sudo") && said.messages.contains("password") => "sudo asks for a password on this server. Press Set Up Sudo on the SSH Keys page.",
+        _ => why(said.code),
+    }
+    .into())
+}
+
+async fn check(a: &Around) -> Result<Report, String> {
+    let text = root(a, check_script(&a.setup.packages)).await?;
+    let r = read_report(&text).ok_or("The server gave an answer that Crawlspace does not understand.")?;
+    if let Some(m) = &a.machine {
+        // (one that can't be removed now goes next time)
+        if let Err(e) = m.tidy(chrono::Utc::now().timestamp()).await {
+            log::info!("{}: old snapshots: {e}", a.target);
+        }
+    }
+    Ok(r)
+}
+
+async fn restart(a: &Around, say: &(impl Fn(String) + Send + Sync)) -> Result<(), String> {
+    say(Job::Restart.busy());
+    let started = || talk(&a.ssh, ssh::run_args(&a.target, "cat /proc/sys/kernel/random/boot_id"), String::new());
+    let before = started().await?;
+    if before.code != Some(0) {
+        return Err(why(before.code).into());
+    }
+    root(a, "systemd-run -q --on-active=1 systemctl reboot </dev/null\n".into()).await?;
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let now = started().await?;
+        if now.code == Some(0) && now.output != before.output {
+            return Ok(());
+        }
+    }
+    Err("The server did not come back within five minutes. Open Console shows what it does.".into())
+}
+
+impl Machine {
+    fn path(&self, end: &str) -> String {
+        format!("qemu/{}/{end}", self.vmid)
+    }
+
+    async fn snapshot(&self) -> Result<(), String> {
+        let can: serde_json::Value = self.client.ask_now(&self.node, &self.path("feature?feature=snapshot")).await.map_err(proxmox)?;
+        if !matches!(&can["hasFeature"], v if v.as_u64() == Some(1) || v.as_str() == Some("1") || v.as_bool() == Some(true)) {
+            return Err("Proxmox can't take a snapshot of this machine, because its storage or disk format has none. Turn off Take a Snapshot Before Updates to update without one.".into());
+        }
+        let name = format!("{OURS}{}", chrono::Local::now().format("%Y%m%d-%H%M%S"));
+        let form = [("snapname", name), ("description", "Before updates by Crawlspace, which removes it after 7 days".to_string())];
+        self.client.ask(Method::POST, &self.node, &self.path("snapshot"), &form, 900).await.map_err(proxmox)
+    }
+
+    /// Removes the app's own snapshots that are old enough.
+    async fn tidy(&self, now: i64) -> Result<(), Error> {
+        let all: Vec<serde_json::Value> = self.client.ask_now(&self.node, &self.path("snapshot")).await?;
+        for s in all {
+            let (Some(name), Some(at)) = (s["name"].as_str(), s["snaptime"].as_i64()) else { continue };
+            if name.starts_with(OURS) && now - at > KEPT {
+                self.client.ask(Method::DELETE, &self.node, &self.path(&format!("snapshot/{name}")), &[], 900).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn proxmox(e: Error) -> String {
+    match e {
+        Error::NotAllowed => "The token may not take snapshots yet. The Connections page says what to do. Nothing was installed.".into(),
+        e => {
+            log::warn!("snapshot: {e}");
+            format!("No snapshot, so nothing was installed. {}", e.for_people())
+        }
+    }
+}
+
+/// The demo: a server with something to do, and one with less.
+pub fn demo(target: &str, setup: &Setup) -> Report {
+    let mut r = Report { system: "Ubuntu 26.04 LTS".into(), ubuntu: true, updates: Some(23), security: 4, zone: setup.time_zone.clone(), agent: true, virtual_machine: true, nfs: true, auto: true, ..Default::default() };
+    if target.contains("media") {
+        r.fstab = "UUID=1 / ext4 defaults 0 1\n192.168.1.9:/volume1/video /mnt/old-nas nfs defaults 0 0\n".into();
+        for name in ["videos", "audio"] {
+            let share = Share { server: "truenas.home.arpa".into(), path: format!("/mnt/tank/{name}"), name: name.into(), read_only: false };
+            r.fstab = add(&r.fstab, &share).unwrap_or_default();
+        }
+        r.mounts = mounts(&r.fstab);
+        for (m, s) in r.mounts.iter_mut().zip([MountState::NoAnswer, MountState::Mounted, MountState::NotMounted]) {
+            m.state = s;
+        }
+        (r.auto, r.unused) = (false, 30 << 30);
+    } else {
+        (r.updates, r.security, r.restart) = (Some(0), 0, target.contains("web"));
+    }
+    r
+}
+
+/// The demo: what the job would leave behind.
+pub fn made_up(r: &mut Report, job: &Job, setup: &Setup) {
+    match job {
+        Job::Check => {}
+        Job::Update => (r.updates, r.security, r.restart) = (Some(0), 0, true),
+        Job::Restart => r.restart = false,
+        Job::Apply(Difference::GuestAgent) => r.agent = true,
+        Job::Apply(Difference::NfsSupport) => r.nfs = true,
+        Job::Apply(Difference::SecurityUpdates) => r.auto = true,
+        Job::Apply(Difference::TimeZone(_)) => r.zone = setup.time_zone.clone(),
+        Job::Apply(Difference::Packages(_)) => r.missing.clear(),
+        Job::Apply(Difference::DiskSpace(_)) => r.unused = 0,
+        Job::Mount(t) => r.mounts.iter_mut().filter(|m| m.target == *t).for_each(|m| m.state = MountState::Mounted),
+        Job::Add(_) | Job::Remove(_) | Job::TakeOver(_) => {
+            let new = match job {
+                Job::Add(s) => add(&r.fstab, s).ok(),
+                Job::Remove(t) => remove(&r.fstab, t),
+                Job::TakeOver(t) => take_over(&r.fstab, t),
+                _ => None,
+            };
+            let before = std::mem::take(&mut r.mounts);
+            r.fstab = new.unwrap_or(std::mem::take(&mut r.fstab));
+            r.mounts = mounts(&r.fstab);
+            for m in &mut r.mounts {
+                m.state = before.iter().find(|b| b.target == m.target).map_or(MountState::Mounted, |b| b.state);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::create::Said;
+    use crate::net::proxmox::tests::server;
+    use base64::Engine;
+    use std::sync::Mutex;
+
+    /// Answers a check with a report, and everything else with `code`.
+    #[derive(Default)]
+    struct Shell {
+        code: i32,
+        ran: Mutex<Vec<String>>,
+    }
+
+    impl Ssh for Shell {
+        fn run(&self, _: &[String], input: &str) -> std::io::Result<Said> {
+            self.ran.lock().unwrap().push(input.into());
+            let check = input.contains("PRETTY_NAME");
+            let fstab = base64::engine::general_purpose::STANDARD.encode("a:/b /mnt/b nfs ro 0 0\n");
+            Ok(Said { code: Some(if check { 0 } else { self.code }), messages: String::new(), output: if check { format!("id=ubuntu\nupdates=2\nfstab={fstab}\nmount=on /mnt/b\nend=1\n") } else { String::new() } })
+        }
+        fn forget(&self, _: &str) {}
+    }
+
+    async fn proxmox(can: u8, asked: Arc<Mutex<Vec<String>>>) -> Machine {
+        let client = server(move |line, _| {
+            if !line.contains("/tasks/") {
+                asked.lock().unwrap().push(line.into());
+            }
+            let data = match line {
+                l if l.contains("/tasks/") => r#"{"status":"stopped","exitstatus":"OK"}"#.to_string(),
+                l if l.contains("feature") => format!(r#"{{"hasFeature":{can}}}"#),
+                l if l.starts_with("GET") => format!(r#"[{{"name":"crawlspace-1","snaptime":5}},{{"name":"mine","snaptime":5}},{{"name":"crawlspace-2","snaptime":{}}},{{"name":"current"}}]"#, chrono::Utc::now().timestamp()),
+                _ => r#""UPID:pve:1:2:3:x:104:y:""#.into(),
+            };
+            (200, format!(r#"{{"data":{data}}}"#))
+        })
+        .await;
+        Machine { client: Arc::new(client), node: "pve".into(), vmid: 104 }
+    }
+
+    fn around(shell: &Arc<Shell>, machine: Option<Machine>) -> Around {
+        Around { target: "alex@x".into(), setup: Setup::default(), fstab: "a:/b /mnt/b nfs ro 0 0\n".into(), machine, snapshot: true, ssh: shell.clone() }
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_comes_before_the_updates() {
+        let (shell, asked) = (Arc::new(Shell::default()), Arc::<Mutex<Vec<String>>>::default());
+        let a = around(&shell, Some(proxmox(1, asked.clone()).await));
+        let (done, report) = run(Job::Update, &a, |_| {}).await;
+        assert_eq!((done, report.unwrap().updates), (Ok(()), Some(2)));
+        // and only the app's own old one goes
+        assert_eq!(
+            *asked.lock().unwrap(),
+            ["GET /nodes/pve/qemu/104/feature?feature=snapshot", "POST /nodes/pve/qemu/104/snapshot", "GET /nodes/pve/qemu/104/snapshot", "DELETE /nodes/pve/qemu/104/snapshot/crawlspace-1"]
+        );
+        assert!(shell.ran.lock().unwrap()[0].contains("upgrade"));
+    }
+
+    #[tokio::test]
+    async fn no_updates_without_the_snapshot() {
+        let (shell, asked) = (Arc::new(Shell::default()), Arc::default());
+        let a = around(&shell, Some(proxmox(0, asked).await));
+        assert!(run(Job::Update, &a, |_| {}).await.0.unwrap_err().contains("can't take a snapshot"));
+        assert!(shell.ran.lock().unwrap().iter().all(|s| s.contains("PRETTY_NAME")));
+    }
+
+    #[tokio::test]
+    async fn failures_say_what_to_do() {
+        let shell = Arc::new(Shell { code: 32, ..Default::default() });
+        let share = Share { server: "nas".into(), path: "/mnt/x".into(), name: "x".into(), read_only: false };
+        let (done, report) = run(Job::Add(share), &around(&shell, None), |_| {}).await;
+        assert!(done.unwrap_err().contains("did not give this share") && report.is_some());
+        // a line of somebody else is never removed
+        let shell = Arc::new(Shell::default());
+        assert!(run(Job::Remove("/mnt/b".into()), &around(&shell, None), |_| {}).await.0.is_err());
+        assert_eq!(shell.ran.lock().unwrap().len(), 1);
+    }
+}

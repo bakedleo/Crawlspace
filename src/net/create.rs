@@ -13,6 +13,7 @@ pub struct Said {
     /// None when it was stopped.
     pub code: Option<i32>,
     pub messages: String,
+    pub output: String,
 }
 
 /// Windows' ssh. A test puts something else here.
@@ -182,7 +183,7 @@ fn target(p: &Plan) -> Result<String, String> {
     ssh::target(&p.user, &p.address).ok_or_else(|| "The user or the address can't be used for SSH.".into())
 }
 
-async fn talk(shell: &Arc<dyn Ssh>, args: Vec<String>, input: String) -> Result<Said, String> {
+pub(crate) async fn talk(shell: &Arc<dyn Ssh>, args: Vec<String>, input: String) -> Result<Said, String> {
     let shell = shell.clone();
     match tokio::task::spawn_blocking(move || shell.run(&args, &input)).await {
         Ok(Ok(said)) => Ok(said),
@@ -209,7 +210,7 @@ mod tests {
     impl Ssh for Shell {
         fn run(&self, args: &[String], input: &str) -> std::io::Result<Said> {
             self.asked.lock().unwrap().push(format!("{} <{}", args[args.len() - 2..].join(" "), input.lines().count()));
-            Ok(Said { code: Some(*self.code.lock().unwrap()), messages: "root@x: Permission denied (publickey).".into() })
+            Ok(Said { code: Some(*self.code.lock().unwrap()), messages: "root@x: Permission denied (publickey).".into(), output: String::new() })
         }
         fn forget(&self, address: &str) {
             self.asked.lock().unwrap().push(format!("forget {address}"));

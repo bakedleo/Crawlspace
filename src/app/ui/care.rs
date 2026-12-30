@@ -1,0 +1,348 @@
+//! The page of the Ubuntu servers: which there are, what is known of each, and the jobs on them.
+
+use super::*;
+use crate::{DifferenceRow, ServerRow, Servers, ShareRow};
+use crawlspace::core::settings::Server;
+use crawlspace::core::ubuntu::{MountState, Report, Share};
+use crawlspace::net::ubuntu::{self, Around, Job, Machine};
+
+/// The id of the servers that the user added, in place of a Proxmox connection's.
+pub const OWN: &str = "own";
+
+/// What is known of a server.
+#[derive(Default)]
+pub struct Care {
+    report: Option<Report>,
+    /// When it was checked, such as "14:05".
+    at: String,
+    busy: Option<String>,
+    problem: String,
+}
+
+pub enum News {
+    Busy(String),
+    Done(Job, Result<(), String>, Option<Box<Report>>),
+}
+
+/// A server on the page: where it comes from, its name, and user@host.
+struct One {
+    id: String,
+    vmid: u32,
+    name: String,
+    target: String,
+}
+
+impl App {
+    fn servers(&self) -> Vec<One> {
+        let mut out = vec![];
+        for h in machines::shown(&self.hosts) {
+            for m in h.reading.machines.iter().filter(|m| m.can_ssh() && m.guest.system.as_ref().map_or(true, |s| s.starts_with("Ubuntu"))) {
+                out.extend(self.target(&h.id, m.vmid).map(|target| One { id: h.id.clone(), vmid: m.vmid, name: m.name.clone(), target }));
+            }
+        }
+        for (i, s) in self.settings.servers.iter().enumerate() {
+            out.extend(self.target(OWN, i as u32).map(|target| One { id: OWN.into(), vmid: i as u32, name: s.name.clone(), target }));
+        }
+        out
+    }
+
+    pub fn show_servers(&self) {
+        let Some(w) = self.main.as_ref().filter(|w| w.get_page() == 6) else { return };
+        let g = w.global::<Servers>();
+        let servers = self.servers();
+        g.set_can_update_all(self.updating.is_empty() && servers.iter().any(|s| self.care.get(&s.target).is_some_and(|c| c.busy.is_none() && c.report.as_ref().is_some_and(|r| r.updates > Some(0)))));
+        let rows: Vec<ServerRow> = servers.iter().map(|s| self.server_row(s)).collect();
+        // (only what changed, so that a text box in an opened server keeps its focus)
+        use slint::Model;
+        let old = g.get_rows();
+        if old.row_count() == rows.len() && old.iter().zip(&rows).all(|(a, b)| a.host == b.host && a.vmid == b.vmid) {
+            for (i, r) in rows.into_iter().enumerate() {
+                if old.row_data(i).map_or(true, |o| !same(&o, &r)) {
+                    old.set_row_data(i, r);
+                }
+            }
+        } else {
+            g.set_rows(ModelRc::new(VecModel::from(rows)));
+        }
+    }
+
+    fn server_row(&self, s: &One) -> ServerRow {
+        let none = Care::default();
+        let c = self.care.get(&s.target).unwrap_or(&none);
+        let waiting = self.updating.iter().any(|(id, vmid)| *id == s.id && *vmid == s.vmid);
+        let report = c.report.as_ref();
+        let updates = report.and_then(|r| r.updates);
+        let (state, text) = match (&c.busy, report) {
+            (Some(b), _) => (1, b.as_str()),
+            _ if waiting => (1, "Waiting…"),
+            _ if !c.problem.is_empty() => (2, "Problem"),
+            (_, None) => (3, "Not checked"),
+            (_, Some(r)) if r.updates.is_none() => (2, "Problem"),
+            (_, Some(r)) if r.updates > Some(0) => (1, "Updates"),
+            (_, Some(r)) if r.restart => (1, "Restart"),
+            _ => (0, "Up to date"),
+        };
+        let mut details = match report {
+            Some(r) => format!("{}. {}. Checked {}", r.system, r.about(), c.at),
+            None => s.target.clone(),
+        };
+        if s.id == OWN {
+            details += ". Not on Proxmox";
+        }
+        let share = |m: &crawlspace::core::ubuntu::Mount| {
+            let (state, text) = match m.state {
+                MountState::Mounted => (0, "Mounted"),
+                MountState::NotMounted => (2, "Not mounted"),
+                MountState::NoAnswer => (2, "No answer"),
+            };
+            let how = format!("{}{}{}", if m.kind == "cifs" { ", by SMB" } else { ", by NFS" }, if m.read_only { ", read only" } else { "" }, if m.ours { "" } else { ". Not added by Crawlspace" });
+            ShareRow {
+                source: format!("{}{how}", m.source.replace(r"\040", " ")).into(),
+                target: m.target.as_str().into(),
+                state,
+                state_text: text.into(),
+                action: match (m.ours, m.state) {
+                    (false, _) => "Take Over",
+                    (true, MountState::NotMounted) => "Mount",
+                    _ => "Remove",
+                }
+                .into(),
+            }
+        };
+        let list = |r: &Report| r.differences(&self.settings.setup).iter().map(|d| DifferenceRow { title: d.title().into(), change: d.change(&self.settings.setup).into() }).collect::<Vec<_>>();
+        ServerRow {
+            host: s.id.as_str().into(),
+            vmid: s.vmid as i32,
+            name: s.name.as_str().into(),
+            details: details.into(),
+            state,
+            state_text: text.into(),
+            problem: c.problem.as_str().into(),
+            busy: c.busy.is_some() || waiting,
+            checked: report.is_some(),
+            own: s.id == OWN,
+            action: if updates > Some(0) { "Update Now" } else if report.is_some_and(|r| r.restart) { "Restart" } else { "" }.into(),
+            shares: ModelRc::new(VecModel::from(report.map(|r| r.mounts.iter().map(share).collect::<Vec<_>>()).unwrap_or_default())),
+            differences: ModelRc::new(VecModel::from(report.map(list).unwrap_or_default())),
+            fstab: report.map(|r| r.fstab.as_str()).unwrap_or_default().into(),
+        }
+    }
+
+    /// Checks the servers of which nothing is known yet, or all.
+    pub fn check_servers(&mut self, all: bool) {
+        for s in self.servers() {
+            let new = self.care.get(&s.target).map_or(true, |c| c.report.is_none() && c.problem.is_empty());
+            if all || new {
+                self.start_job(&s.id, s.vmid, Job::Check);
+            }
+        }
+        self.show_servers();
+    }
+
+    pub fn start_job(&mut self, id: &str, vmid: u32, job: Job) {
+        let Some(target) = self.target(id, vmid) else { return };
+        let care = self.care.entry(target.clone()).or_default();
+        if care.busy.is_some() {
+            return;
+        }
+        care.busy = Some(job.busy());
+        care.problem.clear();
+        if self.demo {
+            let mut r = care.report.clone().unwrap_or_else(|| ubuntu::demo(&target, &self.settings.setup));
+            slint::Timer::single_shot(Duration::from_millis(1200), {
+                let setup = self.settings.setup.clone();
+                move || {
+                    ubuntu::made_up(&mut r, &job, &setup);
+                    push(Cmd::Care(target, News::Done(job, Ok(()), Some(Box::new(r)))));
+                }
+            });
+            return self.show_servers();
+        }
+        let node = self.hosts.iter().find(|h| h.id == id).and_then(|h| Some(h.machine(vmid)?.node.clone()));
+        let machine = node.and_then(|node| Some(Machine { client: self.runs.get(id)?.client.clone(), node, vmid }));
+        let around = Around {
+            target: target.clone(),
+            setup: self.settings.setup.clone(),
+            fstab: care.report.as_ref().map(|r| r.fstab.clone()).unwrap_or_default(),
+            machine,
+            snapshot: !self.settings.no_snapshots,
+            ssh: Arc::new(sys::WindowsSsh),
+        };
+        self.rt.spawn(async move {
+            let say = |s: String| push(Cmd::Care(target.clone(), News::Busy(s)));
+            let (done, report) = ubuntu::run(job.clone(), &around, say).await;
+            push(Cmd::Care(target, News::Done(job, done, report.map(Box::new))));
+        });
+        self.show_servers();
+    }
+
+    pub fn on_care(&mut self, target: String, news: News) {
+        let c = self.care.entry(target).or_default();
+        match news {
+            News::Busy(s) => c.busy = Some(s),
+            News::Done(job, done, report) => {
+                c.busy = None;
+                if let Some(r) = report {
+                    c.report = Some(*r);
+                    c.at = chrono::Local::now().format("%H:%M").to_string();
+                }
+                c.problem = done.as_ref().err().cloned().unwrap_or_default();
+                if let (Job::Add(s), Some(w)) = (&job, &self.main) {
+                    let g = w.global::<Servers>();
+                    g.set_share_message(done.as_ref().err().cloned().unwrap_or_default().into());
+                    if done.is_ok() {
+                        g.set_inside(0);
+                        g.set_path(SharedString::new());
+                        g.set_name(SharedString::new());
+                        self.settings.nas = s.server.clone();
+                        self.save();
+                    }
+                }
+                if job == Job::Update {
+                    self.next_update(done.is_ok());
+                }
+            }
+        }
+        self.show_servers();
+    }
+
+    /// Updates all servers, one after another.
+    fn update_all(&mut self) {
+        self.updating = self.servers().into_iter().filter(|s| self.care.get(&s.target).and_then(|c| c.report.as_ref()).is_some_and(|r| r.updates > Some(0))).map(|s| (s.id, s.vmid)).collect();
+        if !self.updating.is_empty() {
+            let (id, vmid) = self.updating.remove(0);
+            self.start_job(&id, vmid, Job::Update);
+        }
+    }
+
+    fn next_update(&mut self, worked: bool) {
+        if self.updating.is_empty() {
+            return;
+        }
+        if worked {
+            let (id, vmid) = self.updating.remove(0);
+            return self.start_job(&id, vmid, Job::Update);
+        }
+        for (id, vmid) in std::mem::take(&mut self.updating) {
+            if let Some(c) = self.target(&id, vmid).and_then(|t| self.care.get_mut(&t)) {
+                c.problem = "Not updated, because the update of another server failed first.".into();
+            }
+        }
+    }
+
+    pub fn on_server_click(&mut self, c: ServerClick) {
+        match c {
+            ServerClick::Check(id, vmid) => self.start_job(&id, vmid, Job::Check),
+            ServerClick::CheckAll => self.check_servers(true),
+            ServerClick::UpdateAll => self.update_all(),
+            ServerClick::Act(id, vmid) => {
+                let updates = self.target(&id, vmid).and_then(|t| self.care.get(&t)?.report.as_ref()?.updates);
+                self.start_job(&id, vmid, if updates > Some(0) { Job::Update } else { Job::Restart });
+            }
+            ServerClick::Share(id, vmid, target, action) => {
+                let job = match action.as_str() {
+                    "Mount" => Job::Mount(target),
+                    "Remove" => Job::Remove(target),
+                    "Take Over" => Job::TakeOver(target),
+                    _ => return,
+                };
+                self.start_job(&id, vmid, job);
+            }
+            ServerClick::Apply(id, vmid, i) => {
+                let d = self.target(&id, vmid).and_then(|t| self.care.get(&t)?.report.as_ref()?.differences(&self.settings.setup).into_iter().nth(i as usize));
+                if let Some(d) = d.filter(|_| self.settings.setup.problem().is_none()) {
+                    self.start_job(&id, vmid, Job::Apply(d));
+                }
+            }
+            ServerClick::Mount(id, vmid) => {
+                let Some(w) = &self.main else { return };
+                let g = w.global::<Servers>();
+                let text = |s: SharedString| s.trim().to_string();
+                let share = Share { server: text(g.get_nas()).to_lowercase(), path: text(g.get_path()), name: text(g.get_name()), read_only: g.get_read_only() };
+                g.set_share_message(share.problem().unwrap_or_default().into());
+                if share.problem().is_none() {
+                    self.start_job(&id, vmid, Job::Add(share));
+                }
+            }
+            ServerClick::Forget(i) => {
+                if (i as usize) < self.settings.servers.len() {
+                    self.settings.servers.remove(i as usize);
+                    self.save();
+                }
+                self.show_servers();
+            }
+            ServerClick::Snapshots(on) => {
+                self.settings.no_snapshots = !on;
+                self.save();
+            }
+            ServerClick::Added(s) => {
+                self.settings.servers.push(s);
+                self.save();
+                self.check_servers(false);
+            }
+        }
+    }
+
+    /// Fills in the page when it opens.
+    pub fn open_servers(&mut self) {
+        if let Some(w) = &self.main {
+            let g = w.global::<Servers>();
+            g.set_snapshot(!self.settings.no_snapshots);
+            if g.get_nas().is_empty() {
+                g.set_nas(self.settings.nas.as_str().into());
+            }
+        }
+        self.check_servers(false);
+    }
+}
+
+pub enum ServerClick {
+    Check(String, u32),
+    CheckAll,
+    UpdateAll,
+    Act(String, u32),
+    Share(String, u32, String, String),
+    Apply(String, u32, i32),
+    Mount(String, u32),
+    Forget(i32),
+    Snapshots(bool),
+    Added(Server),
+}
+
+/// Slint compares the lists inside a row by where they are, not by what is in them.
+fn same(a: &ServerRow, b: &ServerRow) -> bool {
+    use slint::Model;
+    let lists = a.shares.iter().eq(b.shares.iter()) && a.differences.iter().eq(b.differences.iter());
+    lists && ServerRow { shares: b.shares.clone(), differences: b.differences.clone(), ..a.clone() } == *b
+}
+
+pub fn wire(w: &MainWindow) {
+    let g = w.global::<Servers>();
+    let send = |c| click(Click::Server(c));
+    g.on_check(move |id, vmid| send(ServerClick::Check(id.into(), vmid as u32)));
+    g.on_check_all(move || send(ServerClick::CheckAll));
+    g.on_update_all(move || send(ServerClick::UpdateAll));
+    g.on_act(move |id, vmid| send(ServerClick::Act(id.into(), vmid as u32)));
+    g.on_share(move |id, vmid, t, a| send(ServerClick::Share(id.into(), vmid as u32, t.into(), a.into())));
+    g.on_apply(move |id, vmid, i| send(ServerClick::Apply(id.into(), vmid as u32, i)));
+    g.on_mount(move |id, vmid| send(ServerClick::Mount(id.into(), vmid as u32)));
+    g.on_forget(move |i| send(ServerClick::Forget(i)));
+    let weak = w.as_weak();
+    g.on_snapshot_edited(move || {
+        if let Some(w) = weak.upgrade() {
+            send(ServerClick::Snapshots(w.global::<Servers>().get_snapshot()));
+        }
+    });
+    let weak = w.as_weak();
+    g.on_add(move |name, address| {
+        let Some(w) = weak.upgrade() else { return false };
+        let address = address.trim().to_lowercase();
+        let ok = ssh::valid_host(&address);
+        w.global::<Servers>().set_add_message(if ok { "" } else { "Type its name in DNS or its address, such as 192.168.1.40." }.into());
+        if ok {
+            let name = if name.trim().is_empty() { address.clone() } else { name.trim().to_string() };
+            send(ServerClick::Added(Server { name, address }));
+        }
+        ok
+    });
+}

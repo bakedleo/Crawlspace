@@ -34,6 +34,13 @@ pub struct Peer {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
+pub struct Server {
+    pub name: String,
+    pub address: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Unifi {
     pub address: String,
     /// Encrypted, base64.
@@ -51,6 +58,12 @@ pub struct Settings {
     pub addresses: std::collections::BTreeMap<String, String>,
     /// The storage picked last for a new machine, by Place::key.
     pub storages: std::collections::BTreeMap<String, String>,
+    /// Ubuntu servers that are not on Proxmox.
+    pub servers: Vec<Server>,
+    /// The NAS of the last share that was mounted.
+    pub nas: String,
+    /// Updates without a snapshot before.
+    pub no_snapshots: bool,
     /// Optional, for the addresses and names of machines.
     pub unifi: Option<Unifi>,
     /// What every new Ubuntu server gets.
@@ -151,23 +164,28 @@ set -- --affinity "$cpus"; [ "$cpus" = all ] && set -- --delete affinity
 exec pvesh set "/nodes/${node%%/*}/qemu/$id/config" "$@""#;
 
 /// The command for the Proxmox shell. It makes (or updates) a role and a user, lets `key` (one
-/// line of a public key) set processor affinity, makes a new token with `suffix` in its name, and
-/// shows the token as one line to copy.
-pub fn proxmox_command(suffix: &str, key: &str) -> String {
+/// line of a public key) set processor affinity, and with a `suffix` it makes
+/// a new token with that in its name, and shows it as one line to copy.
+pub fn proxmox_command(suffix: Option<&str>, key: &str) -> String {
     let rights = RIGHTS.iter().flat_map(|(_, r)| r.split_whitespace()).collect::<Vec<_>>().join(",");
     let script = AFFINITY_SCRIPT.lines().map(|l| format!("'{l}'")).collect::<Vec<_>>().join(" ");
     let key = key.trim().replace('\'', "");
     // the part that is the key itself, without its kind and comment
     let bare = key.split_whitespace().nth(1).unwrap_or(&key).to_string();
+    let end = match suffix {
+        Some(s) => format!(
+            "pveum user token add crawlspace@pve app-{s} --privsep 0 --output-format json | \
+             perl -MJSON -0ne '$t = decode_json($_); print qq(\\n), $t->{{q(full-tokenid)}}, q(=), $t->{{value}}, qq(\\n\\n)'"
+        ),
+        None => "echo Done.".into(),
+    };
     format!(
         "pveum role add Crawlspace --privs \"{rights}\" 2>/dev/null || pveum role modify Crawlspace --privs \"{rights}\"; \
          pveum user add crawlspace@pve 2>/dev/null; \
          printf '%s\\n' {script} > /etc/pve/priv/crawlspace-affinity; \
          mkdir -p -m 700 /root/.ssh; grep -qsF '{bare}' /root/.ssh/authorized_keys || \
          printf '\\n%s\\n' 'restrict,command=\"bash /etc/pve/priv/crawlspace-affinity\" {key}' >> /root/.ssh/authorized_keys; \
-         pveum acl modify / --users crawlspace@pve --roles Crawlspace && \
-         pveum user token add crawlspace@pve app-{suffix} --privsep 0 --output-format json | \
-         perl -MJSON -0ne '$t = decode_json($_); print qq(\\n), $t->{{q(full-tokenid)}}, q(=), $t->{{value}}, qq(\\n\\n)'"
+         pveum acl modify / --users crawlspace@pve --roles Crawlspace && {end}"
     )
 }
 
@@ -195,12 +213,14 @@ mod tests {
 
     #[test]
     fn command_shows_the_token_as_one_line() {
-        let c = proxmox_command("1a2b", "ssh-ed25519 AAAAkey crawlspace\n");
+        let c = proxmox_command(Some("1a2b"), "ssh-ed25519 AAAAkey crawlspace\n");
         assert!(c.contains("app-1a2b --privsep 0"));
         assert!(c.contains("--privs \"VM.Audit,VM.GuestAgent.Audit,") && c.contains(",SDN.Use,VM.Snapshot,VM.Snapshot.Rollback\""), "{c}");
         assert_eq!(lacking(&["VM.Audit", "VM.GuestAgent.Audit", "Sys.Audit", "Datastore.Audit", "VM.PowerMgmt", "VM.Snapshot"].map(String::from)), ["create machines", "take snapshots"]);
         assert!(c.ends_with(r"print qq(\n), $t->{q(full-tokenid)}, q(=), $t->{value}, qq(\n\n)'"), "{c}");
         assert!(!c.contains('\n'));
+        let again = proxmox_command(None, "ssh-ed25519 AAAAkey crawlspace\n");
+        assert!(again.ends_with("&& echo Done.") && !again.contains("token add"));
     }
 
     /// Runs the command in a folder of its own, with made-up Proxmox programs.
@@ -224,7 +244,7 @@ mod tests {
         let path = format!("{d}/bin:{}", std::env::var("PATH").unwrap());
         // twice: the key must be there once
         for _ in 0..2 {
-            Command::new("bash").args(["-c", &here(&proxmox_command("1a2b", "ssh-ed25519 AAAAkey crawlspace\n"))]).env("PATH", &path).output().unwrap();
+            Command::new("bash").args(["-c", &here(&proxmox_command(Some("1a2b"), "ssh-ed25519 AAAAkey crawlspace\n"))]).env("PATH", &path).output().unwrap();
         }
         let keys = std::fs::read_to_string(dir.join("root/.ssh/authorized_keys")).unwrap();
         assert_eq!(keys, format!("\nrestrict,command=\"bash {d}/etc/pve/priv/crawlspace-affinity\" ssh-ed25519 AAAAkey crawlspace\n"));

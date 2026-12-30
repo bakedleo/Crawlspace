@@ -110,6 +110,17 @@ pub fn affinity_args(address: &str, key: &str, vmid: u32, cpus: &str) -> Option<
     Some(a)
 }
 
+/// The same key asks for something that the script there refuses: that shows whether it is there.
+/// None when nobody knows, such as when SSH does not answer.
+pub fn affinity_ready(code: Option<i32>, stderr: &str) -> Option<bool> {
+    match code {
+        Some(255) | None => (key_state(code, stderr) == KeyState::NotThere).then_some(false),
+        Some(2) => Some(true),
+        // (a key without its script)
+        Some(_) => Some(false),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyState {
     Works,
@@ -173,6 +184,9 @@ mod tests {
     #[test]
     fn messages_of_ssh() {
         assert_eq!(key_state(Some(0), ""), KeyState::Works);
+        assert_eq!(affinity_ready(Some(2), "not allowed"), Some(true));
+        assert_eq!(affinity_ready(Some(255), "root@x: Permission denied (publickey,password)."), Some(false));
+        assert_eq!(affinity_ready(Some(255), "ssh: connect to host x port 22: Connection refused"), None);
         assert_eq!(key_state(Some(42), ""), KeyState::SudoAsks);
         assert_eq!(key_state(Some(255), "alex@x: Permission denied (publickey,password)."), KeyState::NotThere);
         assert_eq!(key_state(Some(255), "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @"), KeyState::HostChanged);

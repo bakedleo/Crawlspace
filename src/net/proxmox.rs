@@ -30,8 +30,8 @@ impl Error {
         match self {
             Error::NoAnswer => "The server does not answer. Crawlspace keeps trying.",
             Error::CertificateChanged => "The server's certificate has changed. If you installed it again, press Trust New Certificate.",
-            Error::TokenRefused => "The server does not accept the token. Run the command again and paste the new token.",
-            Error::NotAllowed => "The token lacks a right. Run the command again and paste the new token.",
+            Error::TokenRefused => "The server does not accept the token. Replace it with a new one.",
+            Error::NotAllowed => "The token lacks a right. The Connections page says what to do.",
             Error::Refused(_) => "The server could not do this. The log says why.",
         }
     }
@@ -495,6 +495,11 @@ impl Client {
     /// Asks for the change and waits until Proxmox is done with it.
     pub async fn act(&self, node: &str, vmid: u32, action: Action) -> Result<(), Error> {
         self.ask(reqwest::Method::POST, node, &format!("qemu/{vmid}/status/{}", action.verb()), &[], 600).await
+    }
+
+    /// Reads something about the node.
+    pub(crate) async fn ask_now<T: DeserializeOwned>(&self, node: &str, path: &str) -> Result<T, Error> {
+        self.get(&format!("/nodes/{node}/{path}")).await
     }
 
     /// Starts something that Proxmox does as a task on the node, and waits until it is done, for

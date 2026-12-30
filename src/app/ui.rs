@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+mod care;
+
 /// Everything that can happen.
 pub enum Cmd {
     TrayClick,
@@ -34,6 +36,10 @@ pub enum Cmd {
     Read(String, u64, Result<Reading, Error>),
     Acted(String, u32, Action, Result<(), Error>),
     KeyChecked(String, KeyState),
+    /// Whether a Proxmox server lets the app set processor affinity.
+    Affinity(String, bool),
+    /// About a server, by user@host.
+    Care(String, care::News),
     /// What UniFi answered, with its address.
     Unifi(String, Result<Facts, String>),
     /// The private key has been in the clipboard long enough.
@@ -53,6 +59,7 @@ pub enum Click {
     Console(String, u32),
     Address(String, u32, String),
     SaveUnifi,
+    Server(care::ServerClick),
     RemoveUnifi,
     ClosePanel,
     OpenMain(i32),
@@ -61,7 +68,9 @@ pub enum Click {
     Edit(String),
     Remove(String),
     Trust(String),
-    CopyCommand,
+    /// With a new token, or without.
+    CopyCommand(bool),
+    Add,
     Save,
     MakeKey,
     CopyKey,
@@ -157,6 +166,14 @@ struct App {
     unifi_facts: Arc<Mutex<Option<Arc<Facts>>>>,
     unifi: Option<(Arc<Mutex<PinState>>, tokio::task::JoinHandle<()>)>,
     unifi_state: Option<Result<String, String>>,
+    /// By connection: whether the server lets the app set processor affinity.
+    affinity: HashMap<String, bool>,
+    /// The connections whose token the server refuses.
+    bad_token: Vec<String>,
+    /// What is known of the Ubuntu servers, by user@host.
+    care: HashMap<String, care::Care>,
+    /// The ones that wait for their updates, by connection and number.
+    updating: Vec<(String, u32)>,
     /// The private key is in the clipboard under this number.
     secret: Option<u32>,
     typed_known: HashMap<String, (bool, Instant)>,
@@ -198,6 +215,10 @@ impl App {
             unifi_facts: Arc::default(),
             unifi: None,
             unifi_state: None,
+            affinity: HashMap::new(),
+            bad_token: vec![],
+            care: HashMap::new(),
+            updating: vec![],
             secret: None,
             typed_known: HashMap::new(),
             key_error: String::new(),
@@ -248,7 +269,7 @@ impl App {
                 }
                 self.runs.remove(&c.id);
                 if let Some(h) = self.host(&c.id) {
-                    h.link = Link::Failed("The saved token can't be read. Run the command again and paste the new token.".into());
+                    h.link = Link::Failed("The saved token can't be read. Replace it with a new one.".into());
                 }
                 return;
             }
@@ -306,6 +327,10 @@ impl App {
                         self.save();
                     }
                 }
+                self.bad_token.retain(|x| x != &id);
+                if !self.affinity.contains_key(&id) {
+                    self.check_affinity(&id);
+                }
                 if let Some(h) = self.host(&id) {
                     if h.link != Link::Connected {
                         log::info!("{id}: connected, Proxmox {}, {} machines", reading.version, reading.machines.len());
@@ -314,10 +339,17 @@ impl App {
                     h.reading = reading;
                     self.put_typed();
                 }
+                if self.main.as_ref().is_some_and(|w| w.get_page() == 6 && w.window().is_visible()) {
+                    // one that has just started
+                    self.check_servers(false);
+                }
             }
             Err(e) => {
                 if e == Error::CertificateChanged && !self.new_certificate.contains(&id) {
                     self.new_certificate.push(id.clone());
+                }
+                if e == Error::TokenRefused && !self.bad_token.contains(&id) {
+                    self.bad_token.push(id.clone());
                 }
                 let link = Link::Failed(e.for_people().into());
                 if let Some(h) = self.host(&id) {
@@ -422,10 +454,20 @@ impl App {
         }
         if let Some(w) = &self.main {
             view::machines(&w.global::<Machines>(), &self.hosts);
-            w.set_connections(view::connections(&self.hosts, |id| self.new_certificate.iter().any(|x| x == id)));
+            let more = |id: &str| {
+                let c = self.settings.connections.iter().find(|c| c.id == id);
+                (c.map(|c| c.token_id.clone()).unwrap_or_default(), self.bad_token.iter().any(|x| x == id), self.affinity.get(id) == Some(&false))
+            };
+            let rows = view::connections(&self.hosts, |id| self.new_certificate.iter().any(|x| x == id), more);
+            use slint::Model;
+            if let Some(r) = rows.iter().find(|r| r.id == self.editing.as_str()) {
+                w.set_c_row(r);
+            }
+            w.set_connections(rows);
             view::unifi(w, self.settings.unifi.as_ref().map(|u| u.address.as_str()), self.unifi_state.as_ref());
         }
         self.show_keys();
+        self.show_servers();
     }
 
     fn restyle(&self) {
@@ -746,12 +788,29 @@ impl App {
         let c = self.settings.connections.iter().find(|c| c.id == id).cloned().unwrap_or_default();
         self.editing = c.id.clone();
         if let Some(w) = &self.main {
-            w.set_editing(c.id.into());
+            w.set_c_form(if c.id.is_empty() { 0 } else { 2 });
+            w.set_c_replacing(false);
             w.set_c_name(c.name.into());
             w.set_c_address(c.address.into());
             w.set_c_token(SharedString::new());
             w.set_c_message(SharedString::new());
         }
+        self.show_state();
+    }
+
+    /// Finds out whether the server lets the app set processor affinity.
+    fn check_affinity(&self, id: &str) {
+        let Some(run) = self.runs.get(id).filter(|_| !self.demo) else { return };
+        let (id, address) = (id.to_string(), run.client.address());
+        self.rt.spawn_blocking(move || {
+            let ready = match sys::affinity_key().map(|(file, _)| ssh::affinity_args(&address, &file.to_string_lossy(), 0, "check")) {
+                Ok(Some(args)) => sys::ssh_quiet(&args).ok().and_then(|(code, said)| ssh::affinity_ready(code, &said)),
+                _ => None,
+            };
+            if let Some(ready) = ready {
+                push(Cmd::Affinity(id, ready));
+            }
+        });
     }
 
     /// Reads UniFi every minute, if there is a connection to it.
@@ -864,6 +923,9 @@ impl App {
     // ------------------------------------------------------------ SSH
 
     fn target(&self, id: &str, vmid: u32) -> Option<String> {
+        if id == care::OWN {
+            return ssh::target(&self.settings.ssh_user, &self.settings.servers.get(vmid as usize)?.address);
+        }
         let m = self.hosts.iter().find(|h| h.id == id)?.machine(vmid)?;
         ssh::target(&self.settings.ssh_user, m.address()?)
     }
@@ -899,33 +961,38 @@ impl App {
         }
     }
 
+    /// Where SSH can go: connection, number, name and address.
+    fn with_ssh(&self) -> Vec<(String, u32, String, String)> {
+        let machines = machines::shown(&self.hosts).flat_map(|h| h.reading.machines.iter().filter(|m| m.can_ssh()).map(|m| (h.id.clone(), m.vmid, m.name.clone(), m.address().unwrap_or_default().to_string())));
+        let own = self.settings.servers.iter().enumerate().map(|(i, s)| (care::OWN.to_string(), i as u32, s.name.clone(), s.address.clone()));
+        machines.chain(own).collect()
+    }
+
     /// Finds out on which servers the key works.
     fn check_keys(&mut self) {
         if sys::public_key().is_none() && !self.demo {
             return self.show_keys();
         }
-        for h in machines::shown(&self.hosts) {
-            for m in h.reading.machines.iter().filter(|m| m.can_ssh()) {
-                let Some(t) = self.target(&h.id, m.vmid) else { continue };
-                if self.checking.contains(&t) {
-                    continue;
-                }
-                if self.demo {
-                    self.keys.entry(t).or_insert(if m.vmid == 102 { KeyState::NotThere } else if m.name == "files" { KeyState::SudoAsks } else { KeyState::Works });
-                    continue;
-                }
-                self.checking.push(t.clone());
-                self.rt.spawn_blocking(move || {
-                    let state = match sys::ssh_quiet(&ssh::check_args(&t)) {
-                        Ok((code, messages)) => ssh::key_state(code, &messages),
-                        Err(e) => {
-                            log::error!("ssh: {e}");
-                            KeyState::NoAnswer
-                        }
-                    };
-                    push(Cmd::KeyChecked(t, state));
-                });
+        for (id, vmid, name, _) in self.with_ssh() {
+            let Some(t) = self.target(&id, vmid) else { continue };
+            if self.checking.contains(&t) {
+                continue;
             }
+            if self.demo {
+                self.keys.entry(t).or_insert(if vmid == 102 { KeyState::NotThere } else if name == "files" { KeyState::SudoAsks } else { KeyState::Works });
+                continue;
+            }
+            self.checking.push(t.clone());
+            self.rt.spawn_blocking(move || {
+                let state = match sys::ssh_quiet(&ssh::check_args(&t)) {
+                    Ok((code, messages)) => ssh::key_state(code, &messages),
+                    Err(e) => {
+                        log::error!("ssh: {e}");
+                        KeyState::NoAnswer
+                    }
+                };
+                push(Cmd::KeyChecked(t, state));
+            });
         }
         self.show_keys();
     }
@@ -944,38 +1011,36 @@ impl App {
         w.set_ssh_message(self.key_error.as_str().into());
         w.set_ssh_user_bad(!self.settings.ssh_user.is_empty() && !ssh::valid_user(&self.settings.ssh_user));
         let mut rows = vec![];
-        for h in machines::shown(&self.hosts) {
-            for m in h.reading.machines.iter().filter(|m| m.can_ssh()) {
-                let t = self.target(&h.id, m.vmid);
-                let state = t.as_ref().and_then(|t| self.keys.get(t));
-                let checking = t.as_ref().is_some_and(|t| self.checking.contains(t));
-                let (dot, text) = match state {
-                    _ if checking => (1, "Checking…"),
-                    Some(KeyState::Works) => (0, "Key works"),
-                    Some(KeyState::SudoAsks) => (1, "Sudo asks"),
-                    Some(KeyState::NotThere) => (3, "No key yet"),
-                    Some(KeyState::HostChanged) => (2, "Server changed"),
-                    Some(KeyState::NoAnswer) => (2, "No answer"),
-                    None => (3, "Not checked"),
-                };
-                let mut details = t.unwrap_or_else(|| m.address().unwrap_or_default().to_string());
-                if state == Some(&KeyState::HostChanged) {
-                    details += ". Another server answers here now. If you installed it again, Open SSH shows how to forget the old one";
-                }
-                if state == Some(&KeyState::SudoAsks) {
-                    details += ". The key works, but sudo asks for a password";
-                }
-                rows.push(SshRow {
-                    host: h.id.as_str().into(),
-                    vmid: m.vmid as i32,
-                    name: m.name.as_str().into(),
-                    details: details.into(),
-                    state: dot,
-                    state_text: text.into(),
-                    can_put: state == Some(&KeyState::NotThere) && !checking,
-                    can_free: state == Some(&KeyState::SudoAsks) && !checking,
-                });
+        for (id, vmid, name, address) in self.with_ssh() {
+            let t = self.target(&id, vmid);
+            let state = t.as_ref().and_then(|t| self.keys.get(t));
+            let checking = t.as_ref().is_some_and(|t| self.checking.contains(t));
+            let (dot, text) = match state {
+                _ if checking => (1, "Checking…"),
+                Some(KeyState::Works) => (0, "Key works"),
+                Some(KeyState::SudoAsks) => (1, "Sudo asks"),
+                Some(KeyState::NotThere) => (3, "No key yet"),
+                Some(KeyState::HostChanged) => (2, "Server changed"),
+                Some(KeyState::NoAnswer) => (2, "No answer"),
+                None => (3, "Not checked"),
+            };
+            let mut details = t.unwrap_or(address);
+            if state == Some(&KeyState::HostChanged) {
+                details += ". Another server answers here now. If you installed it again, Open SSH shows how to forget the old one";
             }
+            if state == Some(&KeyState::SudoAsks) {
+                details += ". The key works, but sudo asks for a password";
+            }
+            rows.push(SshRow {
+                host: id.into(),
+                vmid: vmid as i32,
+                name: name.into(),
+                details: details.into(),
+                state: dot,
+                state_text: text.into(),
+                can_put: state == Some(&KeyState::NotThere) && !checking,
+                can_free: state == Some(&KeyState::SudoAsks) && !checking,
+            });
         }
         use slint::Model;
         if !w.get_ssh_rows().iter().eq(rows.iter().cloned()) {
@@ -1022,6 +1087,11 @@ impl App {
             }
             Cmd::Read(id, number, r) => self.on_read(id, number, r),
             Cmd::Acted(id, vmid, a, r) => self.on_acted(id, vmid, a, r),
+            Cmd::Affinity(id, ready) => {
+                self.affinity.insert(id, ready);
+                self.show_state();
+            }
+            Cmd::Care(target, news) => self.on_care(target, news),
             Cmd::Unifi(address, r) => {
                 let Some(u) = self.settings.unifi.as_mut().filter(|u| u.address == address) else { return };
                 if let (Ok(_), Some((pins, _))) = (&r, &self.unifi) {
@@ -1114,7 +1184,15 @@ impl App {
             Click::PageShown(page) => {
                 match page {
                     1 => self.check_keys(),
-                    6 => self.show_keys(),
+                    2 => {
+                        for id in self.settings.connections.iter().map(|c| c.id.clone()).collect::<Vec<_>>() {
+                            self.check_affinity(&id);
+                        }
+                    }
+                    6 => {
+                        self.show_keys();
+                        self.open_servers();
+                    }
                     _ => {}
                 }
             }
@@ -1134,10 +1212,16 @@ impl App {
                 }
                 self.show_state();
             }
-            Click::CopyCommand => {
+            Click::Add => {
+                self.edit("");
+                if let Some(w) = &self.main {
+                    w.set_c_form(1);
+                }
+            }
+            Click::CopyCommand(token) => {
                 let suffix = format!("{:04x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() & 0xffff));
                 let key = if self.demo { Ok("ssh-ed25519 AAAA crawlspace-affinity".to_string()) } else { sys::affinity_key().map(|(_, public)| public) };
-                match key.and_then(|k| sys::copy_text(&proxmox_command(&suffix, &k))) {
+                match key.and_then(|k| sys::copy_text(&proxmox_command(token.then_some(suffix.as_str()), &k))) {
                     Ok(()) => {
                         if let Some(w) = &self.main {
                             w.set_c_copied(true);
@@ -1152,6 +1236,7 @@ impl App {
                     }
                 }
             }
+            Click::Server(c) => self.on_server_click(c),
             Click::SaveUnifi => {
                 let r = self.save_unifi();
                 if let Some(w) = &self.main {
@@ -1354,7 +1439,9 @@ fn wire_main(w: &MainWindow) {
     w.on_edit_connection(|id| click(Click::Edit(id.into())));
     w.on_remove_connection(|id| click(Click::Remove(id.into())));
     w.on_trust_certificate(|id| click(Click::Trust(id.into())));
-    w.on_copy_command(|| click(Click::CopyCommand));
+    w.on_copy_command(|token| click(Click::CopyCommand(token)));
+    w.on_add_connection(|| click(Click::Add));
+    care::wire(w);
     w.on_save_unifi(|| click(Click::SaveUnifi));
     w.on_remove_unifi(|| click(Click::RemoveUnifi));
     w.on_save_connection(|| click(Click::Save));

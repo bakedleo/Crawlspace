@@ -1,0 +1,248 @@
+// The page of the Ubuntu servers: their updates, their shares, and the setup that all of them get.
+import { Button, LineEdit, Switch } from "std-widgets.slint";
+import { Look, Icon, Ic, IconButton, Page, Gap, Mid, State, Card, Hint, SectionTitle, SettingCard } from "shared.slint";
+
+// action: what its button does: "Mount", "Remove", "Take Over" or ""
+export struct ShareRow { source: string, target: string, state: int, state-text: string, action: string }
+export struct DifferenceRow { title: string, change: string }
+export struct ServerRow {
+    host: string, vmid: int, name: string, details: string, state: int, state-text: string, problem: string,
+    // a job is running or waiting; checked: there is something to show below
+    busy: bool, checked: bool, own: bool,
+    // "Update Now", "Restart" or ""
+    action: string,
+    shares: [ShareRow], differences: [DifferenceRow], fstab: string,
+}
+
+export global Servers {
+    in property <[ServerRow]> rows;
+    in-out property <string> nas;
+    in-out property <string> path;
+    in-out property <string> name;
+    in-out property <bool> read-only;
+    in property <string> share-message;
+    in property <bool> can-update-all;
+    in-out property <bool> snapshot;
+    in property <string> add-message;
+    // the opened server, and what is open in it: 0 nothing, 1 the form for a share, 2 fstab
+    in-out property <string> opened;
+    in-out property <int> inside;
+    callback check(string, int);
+    callback check-all();
+    callback update-all();
+    callback act(string, int);
+    callback share(string, int, string, string);
+    callback apply(string, int, int);
+    callback mount(string, int);
+    callback add(string, string) -> bool;
+    callback forget(int);
+    callback snapshot-edited();
+}
+
+// A line in an opened server, with one button that can ask first.
+component Line inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> sub;
+    in property <int> state;
+    in property <string> state-text;
+    in property <string> action;
+    // asked before the button does it, or ""
+    in property <string> question;
+    in property <bool> enabled: true;
+    property <bool> asking;
+    callback act();
+    spacing: 14px;
+    VerticalLayout {
+        horizontal-stretch: 1;
+        alignment: center;
+        spacing: 1px;
+        Text { text: root.title; font-size: 14px; color: Look.text; overflow: elide; }
+        Text { text: root.asking ? root.question : root.sub; font-size: 12px; color: root.asking ? Look.text : Look.text-dim; wrap: word-wrap; }
+    }
+    if root.state-text != "" && !root.asking: State { state: root.state; text: root.state-text; width: 104px; }
+    if root.action != "": HorizontalLayout {
+        alignment: end;
+        spacing: 8px;
+        min-width: 92px;
+        Mid { Button {
+            text: root.action;
+            accessible-label: root.action + " " + root.title;
+            primary: root.asking;
+            enabled: root.enabled;
+            clicked => {
+                if (root.question != "" && !root.asking) {
+                    root.asking = true;
+                } else {
+                    root.asking = false;
+                    root.act();
+                }
+            }
+        } }
+        if root.asking: Mid { Button { text: "Cancel"; clicked => { root.asking = false; } } }
+    }
+}
+
+component ServerCard inherits Card {
+    in property <ServerRow> r;
+    property <string> me: root.r.host + "/" + root.r.vmid;
+    property <bool> open: Servers.opened == root.me;
+    VerticalLayout {
+        HorizontalLayout {
+            padding: 12px;
+            padding-left: 18px;
+            padding-right: 18px;
+            spacing: 14px;
+            Mid { Icon { text: Ic.server; width: 20px; font-size: 18px; } }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 2px;
+                Text { text: root.r.name; font-size: 14px; color: Look.text; overflow: elide; }
+                Text { text: root.r.details; font-size: 12px; color: Look.text-dim; wrap: word-wrap; }
+            }
+            State { state: root.r.state; text: root.r.state-text; width: 112px; }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                min-width: 150px;
+                if root.r.action != "": Mid { Button { text: root.r.action; accessible-label: root.r.action + " " + root.r.name; enabled: !root.r.busy; clicked => { Servers.act(root.r.host, root.r.vmid); } } }
+                Mid { IconButton {
+                    icon: root.open ? Ic.up : Ic.down;
+                    label: (root.open ? "Fewer options for " : "More options for ") + root.r.name;
+                    clicked => { Servers.inside = 0; Servers.opened = root.open ? "" : root.me; }
+                } }
+            }
+        }
+        if root.r.problem != "": HorizontalLayout {
+            padding-left: 52px;
+            padding-right: 18px;
+            padding-bottom: 12px;
+            Text { text: root.r.problem; font-size: 12px; color: Look.bad; wrap: word-wrap; }
+        }
+        if root.open: Rectangle { height: 1px; background: Look.card-border; }
+        if root.open: VerticalLayout {
+            padding: 14px;
+            padding-left: 52px;
+            padding-right: 18px;
+            spacing: 12px;
+            if root.r.checked && root.r.differences.length > 0: SectionTitle { text: "Differs From the Standard Setup"; }
+            if root.r.checked: VerticalLayout {
+                spacing: 12px;
+                for d[i] in root.r.differences: Line {
+                    title: d.title;
+                    sub: d.change;
+                    action: "Apply";
+                    question: d.title == "Unused Disk Space" ? "The volume can't be made smaller again. Go on?" : "";
+                    enabled: !root.r.busy;
+                    act => { Servers.apply(root.r.host, root.r.vmid, i); }
+                }
+            }
+            if root.r.checked && root.r.differences.length == 0: Hint { text: "It has the whole standard setup."; }
+            if root.r.checked: SectionTitle { text: "Mounted Shares"; }
+            if root.r.checked && root.r.shares.length == 0: Hint { text: "No NFS or SMB shares in fstab."; }
+            if root.r.checked: VerticalLayout {
+                spacing: 12px;
+                for s in root.r.shares: Line {
+                    title: s.target;
+                    sub: s.source;
+                    state: s.state;
+                    state-text: s.state-text;
+                    action: s.action;
+                    question: s.action == "Remove" ? "Take it off this server? The files stay on the NAS." : s.action == "Take Over" ? "Crawlspace marks this line as its own, so that you can remove it here. The line stays the same." : "";
+                    enabled: !root.r.busy;
+                    act => { Servers.share(root.r.host, root.r.vmid, s.target, s.action); }
+                }
+            }
+            HorizontalLayout {
+                alignment: start;
+                spacing: 8px;
+                if root.r.checked: Button { text: "Mount a Share"; enabled: !root.r.busy; clicked => { Servers.inside = Servers.inside == 1 ? 0 : 1; } }
+                Button { text: "Check Now"; accessible-label: "Check " + root.r.name; enabled: !root.r.busy; clicked => { Servers.check(root.r.host, root.r.vmid); } }
+                if root.r.checked: Button { text: Servers.inside == 2 ? "Hide fstab" : "Show fstab"; clicked => { Servers.inside = Servers.inside == 2 ? 0 : 2; } }
+                if root.r.own: Button { text: "Take Off the List"; clicked => { Servers.forget(root.r.vmid); } }
+            }
+            if Servers.inside == 1 && root.r.checked: VerticalLayout {
+                spacing: 8px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    LineEdit { horizontal-stretch: 1; accessible-label: "NAS"; placeholder-text: "truenas.home.arpa"; text <=> Servers.nas; }
+                    LineEdit { horizontal-stretch: 1; accessible-label: "Path on the NAS"; placeholder-text: "/mnt/tank/videos"; text <=> Servers.path; }
+                    LineEdit { horizontal-stretch: 1; accessible-label: "Name on the Server"; placeholder-text: "videos"; text <=> Servers.name; }
+                }
+                Hint { text: "The name or address of the NAS, the path of its NFS share, and the name under /mnt on this server."; }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 12px;
+                    Mid { Switch { text: "Read Only"; checked <=> Servers.read-only; } }
+                    Button { text: "Mount"; primary: true; enabled: !root.r.busy; clicked => { Servers.mount(root.r.host, root.r.vmid); } }
+                }
+                if Servers.share-message != "": Text { text: Servers.share-message; font-size: 12px; color: Look.bad; wrap: word-wrap; }
+            }
+            if Servers.inside == 2 && root.r.checked: Text { text: root.r.fstab; font-family: "Consolas"; font-size: 12px; color: Look.text-dim; wrap: word-wrap; }
+        }
+    }
+}
+
+export component UbuntuPage inherits Page {
+    in-out property <string> user;
+    in property <bool> user-bad;
+    in property <bool> has-key;
+    in-out property <string> time-zone;
+    in-out property <string> packages;
+    in-out property <bool> security-updates;
+    in property <string> message;
+    property <bool> adding;
+    property <string> new-name;
+    property <string> new-address;
+    callback edited();
+    callback user-edited();
+    callback keys();
+    title: "Ubuntu Servers";
+    action: root.adding ? "" : "Add a Server";
+    act => { root.adding = true; }
+    if root.adding: Card {
+        VerticalLayout {
+            padding: 18px;
+            spacing: 8px;
+            Text { text: "Add a Server That Is Not on Proxmox"; font-size: 14px; color: Look.text; }
+            HorizontalLayout {
+                spacing: 8px;
+                LineEdit { horizontal-stretch: 1; accessible-label: "Name of the Server"; placeholder-text: "garage-pi"; text <=> root.new-name; }
+                LineEdit { horizontal-stretch: 1; accessible-label: "Address of the Server"; placeholder-text: "garage-pi.home.arpa"; text <=> root.new-address; }
+                Button { text: "Add"; accessible-label: "Add Server"; primary: true; clicked => {
+                    if (Servers.add(root.new-name, root.new-address)) {
+                        root.adding = false;
+                        root.new-name = "";
+                        root.new-address = "";
+                    }
+                } }
+                Button { text: "Cancel"; clicked => { root.adding = false; } }
+            }
+            if Servers.add-message != "": Text { text: Servers.add-message; font-size: 12px; color: Look.bad; wrap: word-wrap; }
+        }
+    }
+    if Servers.rows.length == 0: Hint { text: "Running Ubuntu machines whose address is known appear here."; }
+    for r in Servers.rows: ServerCard { r: r; }
+    if Servers.rows.length > 0: HorizontalLayout {
+        alignment: start;
+        spacing: 8px;
+        Button { text: "Update All"; enabled: Servers.can-update-all; clicked => { Servers.update-all(); } }
+        Button { text: "Check Now"; accessible-label: "Check All"; clicked => { Servers.check-all(); } }
+    }
+    SettingCard { icon: Ic.camera; title: "Take a Snapshot Before Updates"; description: "For servers on Proxmox. Kept for 7 days"; control-width: 120px; Switch { accessible-label: "Take a Snapshot Before Updates"; checked <=> Servers.snapshot; toggled => { Servers.snapshot-edited(); } } }
+    Gap { }
+    SectionTitle { text: "Standard Setup"; }
+    Hint { text: "Every Ubuntu server that Crawlspace makes gets this. For the others, the list above shows what differs, and nothing changes until you press Apply."; }
+    SettingCard {
+        icon: Ic.person;
+        title: "User";
+        description: root.user-bad ? "Use small letters, digits, - and _ only." : "The same on every server. Signs in with your key, not a password";
+        fill: true;
+        LineEdit { accessible-label: "User"; placeholder-text: "alex"; text <=> root.user; edited => { root.user-edited(); } }
+    }
+    SettingCard { icon: Ic.key; title: "SSH Key"; description: root.has-key ? "The key of this PC" : "This PC has no key yet"; control-width: 120px; Button { text: root.has-key ? "Show" : "Create Key"; clicked => { root.keys(); } } }
+    SettingCard { icon: Ic.globe; title: "Time Zone"; description: "Leave it empty for UTC"; fill: true; LineEdit { accessible-label: "Time Zone"; placeholder-text: "Europe/Amsterdam"; text <=> root.time-zone; edited => { root.edited(); } } }
+    SettingCard { icon: Ic.download; title: "Extra Packages"; description: "The guest agent and NFS support are always there"; fill: true; LineEdit { accessible-label: "Extra Packages"; placeholder-text: "curl htop"; text <=> root.packages; edited => { root.edited(); } } }
+    SettingCard { icon: Ic.shield; title: "Install Security Updates by Itself"; description: "Every day, without a restart"; control-width: 120px; Switch { accessible-label: "Install Security Updates by Itself"; checked <=> root.security-updates; toggled => { root.edited(); } } }
+    if root.message != "": Text { text: root.message; color: Look.bad; wrap: word-wrap; }
+}

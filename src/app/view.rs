@@ -103,7 +103,9 @@ pub fn machines(m: &Machines, hosts: &[Host]) {
     }
 }
 
-pub fn connections(hosts: &[Host], new_certificate: impl Fn(&str) -> bool) -> ModelRc<ConnectionRow> {
+/// `more` says of a connection the token's name, whether the server refused it, and whether it
+/// lacks the key for processor affinity.
+pub fn connections(hosts: &[Host], new_certificate: impl Fn(&str) -> bool, more: impl Fn(&str) -> (String, bool, bool)) -> ModelRc<ConnectionRow> {
     let rows = hosts.iter().map(|h| {
         let (dot, text, problem) = match &h.link {
             Link::Connecting => (Dot::Busy, "Connecting…", ""),
@@ -121,12 +123,17 @@ pub fn connections(hosts: &[Host], new_certificate: impl Fn(&str) -> bool) -> Mo
         } else if h.link == Link::Connected && !r.instead.is_empty() {
             details += &format!(". It does not answer, so Crawlspace uses {}", r.instead);
         }
-        let problem = match r.lacking.as_slice() {
-            what if h.link == Link::Connected && !what.is_empty() => {
-                format!("Crawlspace may not yet {}. Press Copy Command below and run it in the Shell of this server, once for a whole cluster. Keep the token you have.", what.join(", "))
+        let (token_id, bad_token, no_affinity) = more(&h.id);
+        let mut todo = String::new();
+        if h.link == Link::Connected && same_as(hosts, h).is_none() {
+            if !r.lacking.is_empty() {
+                todo = format!("Crawlspace may not yet {}.", r.lacking.join(", "));
             }
-            _ => problem.to_string(),
-        };
+            if no_affinity {
+                todo += if todo.is_empty() { "" } else { " " };
+                todo += "Processor affinity is not set up yet.";
+            }
+        }
         ConnectionRow {
             id: h.id.as_str().into(),
             name: h.name.as_str().into(),
@@ -135,6 +142,9 @@ pub fn connections(hosts: &[Host], new_certificate: impl Fn(&str) -> bool) -> Mo
             state_text: text.into(),
             problem: problem.into(),
             new_certificate: new_certificate(&h.id),
+            todo: todo.into(),
+            token_id: token_id.into(),
+            bad_token,
         }
     });
     ModelRc::new(VecModel::from(rows.collect::<Vec<_>>()))

@@ -1,0 +1,173 @@
+// The Connections page: the list, and a view of its own for adding a server and for editing one.
+import { Button, LineEdit } from "std-widgets.slint";
+import { Look, Icon, Ic, Page, Gap, Mid, Card, Hint, SectionTitle, SettingCard, RowCard } from "shared.slint";
+
+// todo: what the token or the server still lacks, or ""
+export struct ConnectionRow { id: string, name: string, details: string, state: int, state-text: string, problem: string, new-certificate: bool, todo: string, token-id: string, bad-token: bool }
+
+component Copy inherits SettingCard {
+    in property <bool> copied;
+    in property <string> what: "Copy Command";
+    callback copy();
+    icon: Ic.console;
+    control-width: 180px;
+    Button { text: root.copied ? "Copied" : root.what; clicked => { root.copy(); } }
+}
+
+component TokenField inherits SettingCard {
+    in-out property <string> text;
+    icon: Ic.key;
+    title: "Token";
+    description: "The line that the command shows, starting with crawlspace@pve";
+    control-width: 300px;
+    fill: true;
+    LineEdit { accessible-label: "Token"; input-type: password; placeholder-text: "crawlspace@pve!app-…"; text <=> root.text; }
+}
+
+export component ConnectionsPage inherits Page {
+    in property <[ConnectionRow]> rows;
+    // 0 the list, 1 adding a server, 2 editing one
+    in property <int> form;
+    // the one that is edited
+    in property <ConnectionRow> current;
+    in-out property <string> name;
+    in-out property <string> address;
+    in-out property <string> token;
+    in property <string> message;
+    in property <bool> copied;
+    // a new token replaces the saved one
+    in-out property <bool> replacing;
+    // asked before a server is taken off the list
+    property <bool> removing;
+    property <bool> new-token: root.replacing || root.current.bad-token;
+    // details is "" without a connection to UniFi
+    in property <ConnectionRow> unifi;
+    in-out property <string> u-address;
+    in-out property <string> u-key;
+    in property <string> u-message;
+    property <bool> removing-unifi;
+    callback save-unifi();
+    callback remove-unifi();
+    callback add();
+    callback edit(string);
+    callback back();
+    callback remove(string);
+    callback trust(string);
+    // true: with a new token
+    callback copy-command(bool);
+    callback save();
+    changed form => { root.removing = false; }
+    title: root.form == 1 ? "Add a Proxmox Server" : root.form == 2 ? "Edit " + root.current.name : "Connections";
+    action: root.form == 0 ? "Add a Proxmox Server" : "";
+    act => { root.add(); }
+
+    // ---- the list
+    if root.form == 0: SectionTitle { text: "Proxmox"; }
+    if root.form == 0 && root.rows.length == 0: Hint { text: "No server yet. Press Add a Proxmox Server."; }
+    for r in root.form == 0 ? root.rows : []: VerticalLayout {
+        spacing: 6px;
+        RowCard {
+            icon: Ic.server;
+            title: r.name;
+            sub: r.details;
+            state: r.state;
+            state-text: r.state-text;
+            state-width: 116px;
+            Mid { Button { text: "Edit"; accessible-label: "Edit " + r.name; clicked => { root.edit(r.id); } } }
+        }
+        if r.problem != "": HorizontalLayout {
+            padding-left: 18px;
+            padding-right: 18px;
+            padding-bottom: 6px;
+            spacing: 14px;
+            Text { text: r.problem; horizontal-stretch: 1; vertical-alignment: center; font-size: 12px; color: Look.bad; wrap: word-wrap; }
+            if r.new-certificate: Mid { Button { text: "Trust New Certificate"; clicked => { root.trust(r.id); } } }
+            if r.bad-token: Mid { Button { text: "Replace Token"; clicked => { root.edit(r.id); } } }
+        }
+        if r.todo != "": HorizontalLayout {
+            padding-left: 18px;
+            padding-right: 18px;
+            padding-bottom: 6px;
+            spacing: 14px;
+            Text { text: r.todo; horizontal-stretch: 1; vertical-alignment: center; font-size: 12px; color: Look.text-dim; wrap: word-wrap; }
+            Mid { Button { text: "Set Up"; accessible-label: "Set Up " + r.name; clicked => { root.edit(r.id); } } }
+        }
+    }
+
+    // ---- adding
+    if root.form == 1: Hint { text: "Of a cluster, add one host. Crawlspace finds the others and uses them when this one is off."; }
+    if root.form == 1: Gap { }
+    if root.form == 1: SectionTitle { text: "1. Run a Command on the Server"; }
+    if root.form == 1: Copy {
+        title: "Command for the Server";
+        description: "Paste it in the Shell of the server on the Proxmox web page, once for a whole cluster. It makes a user with only the needed rights, and shows its token";
+        copied: root.copied;
+        copy => { root.copy-command(true); }
+    }
+    if root.form == 1: Gap { }
+    if root.form == 1: SectionTitle { text: "2. Paste the Token"; }
+    if root.form == 1: TokenField { text <=> root.token; }
+    if root.form == 1: Gap { }
+    if root.form == 1: SectionTitle { text: "3. Say Where the Server Is"; }
+
+    // ---- both
+    if root.form != 0: SettingCard { icon: Ic.globe; title: "Address"; description: "Its name in DNS or its address in your network"; control-width: 300px; fill: true; LineEdit { accessible-label: "Address"; placeholder-text: "192.168.1.10"; text <=> root.address; } }
+    if root.form != 0: SettingCard { icon: Ic.tag; title: "Name"; description: "As you want to see it in Crawlspace"; control-width: 300px; fill: true; LineEdit { accessible-label: "Name"; placeholder-text: "Attic"; text <=> root.name; } }
+
+    // ---- editing
+    if root.form == 2: Gap { }
+    if root.form == 2: SectionTitle { text: "Token"; }
+    if root.form == 2 && !root.new-token: SettingCard { icon: Ic.key; title: "Saved Token"; description: root.current.token-id; control-width: 180px; Button { text: "Replace Token"; clicked => { root.replacing = true; } } }
+    if root.form == 2 && root.new-token: Copy {
+        title: "Command for a New Token";
+        description: "Paste it in the Shell of the server on the Proxmox web page, once for a whole cluster. Then paste the token it shows below and press Save";
+        copied: root.copied;
+        copy => { root.copy-command(true); }
+    }
+    if root.form == 2 && root.new-token: TokenField { text <=> root.token; }
+    if root.form == 2 && !root.new-token && root.current.todo != "": Gap { }
+    if root.form == 2 && !root.new-token && root.current.todo != "": SectionTitle { text: "Still to Set Up"; }
+    if root.form == 2 && !root.new-token && root.current.todo != "": Copy {
+        title: "Command for the Server";
+        description: root.current.todo + " Paste this in the Shell of the server, once for a whole cluster. The token stays the same";
+        copied: root.copied;
+        copy => { root.copy-command(false); }
+    }
+    if root.message != "": Text { text: root.message; color: Look.bad; wrap: word-wrap; }
+    if root.form != 0: HorizontalLayout {
+        padding-top: 4px;
+        spacing: 8px;
+        Button { text: root.form == 1 ? "Save and Connect" : "Save"; primary: true; clicked => { root.save(); } }
+        Button { text: "Cancel"; clicked => { root.back(); } }
+        Rectangle { horizontal-stretch: 1; }
+        if root.form == 2 && root.removing: Text { text: "Take it off this list?"; color: Look.text; vertical-alignment: center; }
+        if root.form == 2: Button { text: root.removing ? "Yes, Remove" : "Remove"; clicked => { if (root.removing) { root.remove(root.current.id); } else { root.removing = true; } } }
+        if root.form == 2 && root.removing: Button { text: "Keep"; clicked => { root.removing = false; } }
+    }
+
+    // ---- UniFi
+    if root.form == 0: Gap { }
+    if root.form == 0: SectionTitle { text: "UniFi (Optional)"; }
+    if root.form == 0: Hint { text: "Finds the address of a machine without a guest agent by its MAC address, and takes names from UniFi's DNS page. Crawlspace only reads from UniFi."; }
+    if root.form == 0 && root.unifi.details != "": RowCard {
+        icon: Ic.globe;
+        title: "UniFi";
+        sub: root.unifi.details;
+        state: root.unifi.state;
+        state-text: root.unifi.state-text;
+        state-width: 116px;
+        if !root.removing-unifi: Mid { Button { text: "Remove"; accessible-label: "Remove UniFi"; clicked => { root.removing-unifi = true; } } }
+        if root.removing-unifi: Text { text: "Forget the address and the key?"; color: Look.text; vertical-alignment: center; }
+        if root.removing-unifi: Mid { Button { text: "Remove"; primary: true; clicked => { root.removing-unifi = false; root.remove-unifi(); } } }
+        if root.removing-unifi: Mid { Button { text: "Cancel"; clicked => { root.removing-unifi = false; } } }
+    }
+    if root.form == 0 && root.unifi.problem != "": Text { text: root.unifi.problem; font-size: 12px; color: Look.bad; wrap: word-wrap; }
+    if root.form == 0 && root.unifi.details == "": SettingCard { icon: Ic.globe; title: "UniFi Address"; description: "The gateway or console, without https"; control-width: 300px; fill: true; LineEdit { accessible-label: "UniFi Address"; placeholder-text: "192.168.1.1"; text <=> root.u-address; } }
+    if root.form == 0 && root.unifi.details == "": SettingCard { icon: Ic.key; title: "API Key"; description: "Made in UniFi under Settings, Integrations. It can do more than read, so it is kept encrypted"; control-width: 300px; fill: true; LineEdit { accessible-label: "UniFi API Key"; input-type: password; text <=> root.u-key; } }
+    if root.form == 0 && root.u-message != "": Text { text: root.u-message; color: Look.bad; wrap: word-wrap; }
+    if root.form == 0 && root.unifi.details == "": HorizontalLayout {
+        padding-top: 4px;
+        alignment: start;
+        Button { text: "Connect UniFi"; clicked => { root.save-unifi(); } }
+    }
+}

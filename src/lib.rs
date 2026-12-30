@@ -15,6 +15,7 @@ pub mod net {
     pub mod names;
     pub mod proxmox;
     pub mod tls;
+    pub mod ubuntu;
     pub mod unifi;
 }
 

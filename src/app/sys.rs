@@ -362,13 +362,13 @@ pub struct WindowsSsh;
 impl crawlspace::net::create::Ssh for WindowsSsh {
     fn run(&self, args: &[String], input: &str) -> std::io::Result<crawlspace::net::create::Said> {
         use std::process::Stdio;
-        let mut c = Command::new(openssh("ssh.exe")).args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).creation_flags(CREATE_NO_WINDOW).spawn()?;
+        let mut c = Command::new(openssh("ssh.exe")).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(CREATE_NO_WINDOW).spawn()?;
         if let Some(mut i) = c.stdin.take() {
             // (ssh that ended already says why itself)
             let _ = i.write_all(input.as_bytes());
         }
         let out = c.wait_with_output()?;
-        Ok(crawlspace::net::create::Said { code: out.status.code(), messages: String::from_utf8_lossy(&out.stderr).into_owned() })
+        Ok(crawlspace::net::create::Said { code: out.status.code(), messages: String::from_utf8_lossy(&out.stderr).into_owned(), output: String::from_utf8_lossy(&out.stdout).into_owned() })
     }
 
     fn forget(&self, address: &str) {
