@@ -1,8 +1,8 @@
 //! The page of the Ubuntu servers: which there are, what is known of each, and the jobs on them.
 
 use super::*;
-use crate::{DifferenceRow, ServerRow, Servers, ShareRow};
-use crawlspace::core::settings::Server;
+use crate::{DifferenceRow, ServerRow, Servers, ShareChoice, ShareRow};
+use crawlspace::core::settings::{NasShare, Server};
 use crawlspace::core::ubuntu::{MountState, Report, Share};
 use crawlspace::net::ubuntu::{self, Around, Job, Machine};
 
@@ -199,7 +199,8 @@ impl App {
                         g.set_path(SharedString::new());
                         g.set_name(SharedString::new());
                         self.settings.nas = s.server.clone();
-                        self.save();
+                        let s = s.clone();
+                        self.remember_share(&s);
                     }
                 }
                 if job == Job::Update {
@@ -287,6 +288,33 @@ impl App {
         }
     }
 
+    /// Keeps a share, so that it can be picked for the next machine.
+    pub fn remember_share(&mut self, s: &Share) {
+        let one = NasShare { server: s.server.clone(), path: s.path.trim_end_matches('/').into(), name: s.name.clone() };
+        if !self.settings.shares.contains(&one) {
+            self.settings.shares.push(one);
+        }
+        self.settings.nas = s.server.clone();
+        self.save();
+    }
+
+    /// The shares to pick from: the ones used before, and those that the checked servers have.
+    pub fn show_shares(&self, w: &NewWindow) {
+        let mut all = self.settings.shares.clone();
+        for m in self.care.values().filter_map(|c| c.report.as_ref()).flat_map(|r| &r.mounts).filter(|m| m.kind.starts_with("nfs")) {
+            let (Some((server, path)), Some(name)) = (m.source.split_once(':'), m.target.strip_prefix("/mnt/")) else { continue };
+            let s = Share { server: server.to_lowercase(), path: path.replace(r"\040", " ").trim_end_matches('/').into(), name: name.trim_end_matches('/').into(), read_only: true };
+            let known = all.iter().any(|o| o.server == s.server && o.path == s.path);
+            if s.problem().is_none() && !known {
+                all.push(NasShare { server: s.server, path: s.path, name: s.name });
+            }
+        }
+        all.sort_by_key(|s| s.name.to_lowercase());
+        let rows: Vec<ShareChoice> = all.iter().map(|s| ShareChoice { name: s.name.as_str().into(), source: format!("{}:{}", s.server, s.path).into(), how: 0 }).collect();
+        w.set_shares(ModelRc::new(VecModel::from(rows)));
+        w.set_nas(self.settings.nas.as_str().into());
+    }
+
     /// Fills in the page when it opens.
     pub fn open_servers(&mut self) {
         if let Some(w) = &self.main {
@@ -298,6 +326,44 @@ impl App {
         }
         self.check_servers(false);
     }
+}
+
+/// The shares that the user picked for a new machine.
+pub fn picked(w: &NewWindow) -> Vec<Share> {
+    use slint::Model;
+    let one = |c: ShareChoice| {
+        let (server, path) = c.source.split_once(':')?;
+        Some(Share { server: server.into(), path: path.into(), name: c.name.as_str().into(), read_only: c.how != 2 })
+    };
+    w.get_shares().iter().filter(|c| c.how > 0).filter_map(one).collect()
+}
+
+pub fn wire_new(w: &NewWindow) {
+    use slint::Model;
+    let weak = w.as_weak();
+    w.on_share_how(move |i, how| {
+        let Some(rows) = weak.upgrade().map(|w| w.get_shares()) else { return };
+        if let Some(c) = rows.row_data(i as usize) {
+            rows.set_row_data(i as usize, ShareChoice { how, ..c });
+        }
+    });
+    let weak = w.as_weak();
+    w.on_add_share(move |nas, path, name| {
+        let Some(w) = weak.upgrade() else { return SharedString::new() };
+        let s = Share { server: nas.trim().to_lowercase(), path: path.trim().trim_end_matches('/').into(), name: name.trim().into(), read_only: true };
+        if let Some(p) = s.problem() {
+            return p.into();
+        }
+        let mut rows: Vec<ShareChoice> = w.get_shares().iter().collect();
+        let source = SharedString::from(format!("{}:{}", s.server, s.path));
+        rows.retain(|r| r.source != source);
+        if rows.iter().any(|r| r.name == s.name.as_str()) {
+            return format!("There is a share called {} already. Pick another name.", s.name).into();
+        }
+        rows.push(ShareChoice { name: s.name.into(), source, how: 1 });
+        w.set_shares(ModelRc::new(VecModel::from(rows)));
+        SharedString::new()
+    });
 }
 
 pub enum ServerClick {

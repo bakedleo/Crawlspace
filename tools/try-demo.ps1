@@ -138,6 +138,13 @@ try {
   Press "Processor 4"
   Press "Processor 5"
   Shot "8-new-machine-filled"
+  Scroll "New Virtual Machine" -40
+  Fill "NAS" "truenas.home.arpa"
+  Fill "Path on the NAS" "/mnt/tank/videos"
+  Fill "Name on the Server" "videos"
+  Press "Add Share"
+  [void](Find "Share videos")
+  Shot "8-new-machine-share"
   Press "Create"
   Start-Sleep 1
   Shot "9-making"

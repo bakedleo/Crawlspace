@@ -50,6 +50,16 @@ pub struct Server {
     pub address: String,
 }
 
+/// A share of a NAS that some server mounts, to pick it for the next one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NasShare {
+    pub server: String,
+    pub path: String,
+    /// It is mounted at /mnt/name.
+    pub name: String,
+}
+
 /// A new machine that did not get through all steps. Something of it may be there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -77,6 +87,7 @@ pub struct Settings {
     pub unfinished: Vec<Unfinished>,
     /// The NAS of the last share that was mounted.
     pub nas: String,
+    pub shares: Vec<NasShare>,
     /// Updates without a snapshot before.
     pub no_snapshots: bool,
     /// How machines are named.

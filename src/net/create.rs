@@ -1,7 +1,8 @@
 //! Makes a virtual machine, step by step: Proxmox makes and starts it, and over SSH it gets the
 //! standard setup. After a failure the same `Making` goes on where it stopped.
 
-use crate::core::create::{image_file, image_url, ranges, setup_script, Plan, Step, System, NO_PACKAGES, WRONG_MACHINE};
+use crate::core::create::{image_file, image_url, ranges, setup_script, Plan, Step, System, NO_PACKAGES, RESTART, WRONG_MACHINE};
+use crate::core::ubuntu::{add, fstab_script, why, Change, Share};
 use crate::core::ssh;
 use crate::net::proxmox::{Client, Error};
 use crate::net::unifi::{Fault, Reservation, Unifi};
@@ -40,6 +41,8 @@ pub struct Making {
     pub by_hand: Option<String>,
     /// Why it runs on all processors although some were picked. It is finished without that.
     pub no_affinity: Option<String>,
+    /// The shares that are not mounted, and why. It is finished without them.
+    pub no_shares: Vec<String>,
     /// Its number, once it exists.
     pub vmid: Option<u32>,
     /// How many of its steps are done.
@@ -203,6 +206,19 @@ async fn run(m: &mut Making, step: Step, client: &Client, shell: &Arc<dyn Ssh>, 
             log::warn!("{why}");
             Err(why)
         }
+        Step::Shares => {
+            let target = target(&plan)?;
+            m.no_shares.clear();
+            for s in &plan.shares {
+                if let Err(why) = mount(shell, &target, s).await {
+                    m.no_shares.push(format!("{}: {why}", s.name));
+                }
+            }
+            if let Err(e) = talk(shell, ssh::run_args(&target, "sudo -n bash -s"), format!("{RESTART}exit 0\n")).await {
+                log::warn!("restart after the shares: {e}");
+            }
+            Ok(())
+        }
         Step::SetUp => {
             let said = talk(shell, ssh::run_args(&target(&plan)?, "sudo -n bash -s"), setup_script(&plan)).await?;
             if said.code == Some(0) {
@@ -217,6 +233,21 @@ async fn run(m: &mut Making, step: Step, client: &Client, shell: &Arc<dyn Ssh>, 
             })
         }
     }
+}
+
+/// Mounts a share now and at every start.
+async fn mount(shell: &Arc<dyn Ssh>, target: &str, s: &Share) -> Result<(), String> {
+    let said = talk(shell, ssh::run_args(target, "cat /etc/fstab"), String::new()).await?;
+    if said.code != Some(0) {
+        return Err(why(said.code).into());
+    }
+    let new = add(&said.output, s)?;
+    let done = talk(shell, ssh::run_args(target, "sudo -n bash -s"), fstab_script(&said.output, &new, Change::Add, &s.target())).await?;
+    if done.code == Some(0) {
+        return Ok(());
+    }
+    log::warn!("share {}: {:?} {}", s.name, done.code, done.messages);
+    Err(why(done.code).into())
 }
 
 /// Lets the machine run only on the picked processors. That counts from its next start.
@@ -281,7 +312,7 @@ mod tests {
     }
 
     fn making() -> Making {
-        Making { plan: plan(), image_storage: "local".into(), server: "pve1.home.arpa:8006".into(), affinity_key: "key".into(), by_hand: None, no_affinity: None, vmid: None, done: 0, failed: None }
+        Making { plan: plan(), image_storage: "local".into(), server: "pve1.home.arpa:8006".into(), affinity_key: "key".into(), by_hand: None, no_affinity: None, no_shares: vec![], vmid: None, done: 0, failed: None }
     }
 
     type Asked = Arc<Mutex<Vec<String>>>;
@@ -374,6 +405,19 @@ mod tests {
         let again: Arc<dyn Ssh> = shell.clone();
         assert_eq!(set_affinity(&m, &again).await, Ok(()));
         assert_eq!(shell.asked.lock().unwrap().last().unwrap(), "root@pve1.home.arpa affinity 104 4-7 <0");
+    }
+
+    #[tokio::test]
+    async fn a_share_that_fails_does_not_stop_it() {
+        let c = proxmox(Asked::default(), "[]").await;
+        let shell = Arc::new(Shell::default());
+        let mut m = making();
+        m.plan.shares = vec![Share { server: "nas.lan".into(), path: "/mnt/tank/videos".into(), name: "videos".into(), read_only: true }];
+        assert_eq!((step(&mut m, Step::Shares, &c, &shell).await, m.no_shares.len()), (Ok(()), 0));
+        assert_eq!(shell.asked.lock().unwrap().len(), 3);
+        *shell.code.lock().unwrap() = 32;
+        assert_eq!(step(&mut m, Step::Shares, &c, &shell).await, Ok(()));
+        assert!(m.no_shares[0].starts_with("videos: The NAS did not give"));
     }
 
     #[tokio::test]

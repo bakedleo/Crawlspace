@@ -1,6 +1,7 @@
 //! A new virtual machine: what a Proxmox node offers, what the user picked, and what that means
 //! for Proxmox and for Ubuntu. The steps are carried out in net/create.rs.
 
+use crate::core::ubuntu::Share;
 use crate::core::ssh::{valid_host, valid_user};
 
 const GB: u64 = 1024 * 1024 * 1024;
@@ -178,6 +179,8 @@ pub struct Plan {
     /// The public key of this PC, as one line.
     pub key: String,
     pub setup: Setup,
+    /// Mounted at the end.
+    pub shares: Vec<Share>,
 }
 
 impl Plan {
@@ -223,13 +226,21 @@ impl Plan {
         if !self.ip.is_empty() && !self.ip.parse::<std::net::Ipv4Addr>().is_ok_and(|i| i.is_private()) {
             return Some("The IP address does not look right. Leave it empty if your network gives out addresses and DNS names by itself.".into());
         }
+        for (i, s) in self.shares.iter().enumerate() {
+            if let Some(p) = s.problem() {
+                return Some(p.into());
+            }
+            if self.shares[..i].iter().any(|o| o.name == s.name) {
+                return Some(format!("Two of the shares are called {}. Pick one of them.", s.name));
+            }
+        }
         self.setup.problem().map(|p| format!("{p} It is on the Ubuntu Servers page."))
     }
 
     pub fn steps(&self) -> Vec<Step> {
         use Step::*;
-        let all = if self.is_ubuntu() { vec![Download, Reserve, Make, Size, Affinity, Name, Start, Wait, SetUp] } else { vec![Make, Affinity, Start] };
-        all.into_iter().filter(|s| (*s != Affinity || !self.affinity.is_empty()) && (*s != Name || !self.ip.is_empty()) && (*s != Reserve || self.unifi && !self.ip.is_empty())).collect()
+        let all = if self.is_ubuntu() { vec![Download, Reserve, Make, Size, Affinity, Name, Start, Wait, SetUp, Shares] } else { vec![Make, Affinity, Start] };
+        all.into_iter().filter(|s| (*s != Affinity || !self.affinity.is_empty()) && (*s != Shares || !self.shares.is_empty()) && (*s != Name || !self.ip.is_empty()) && (*s != Reserve || self.unifi && !self.ip.is_empty())).collect()
     }
 
     /// The machine as Proxmox takes it. `image` is the volume of the system image, for Ubuntu.
@@ -319,6 +330,7 @@ pub enum Step {
     Start,
     Wait,
     SetUp,
+    Shares,
 }
 
 impl Step {
@@ -333,6 +345,7 @@ impl Step {
             Step::Start => "Start it".into(),
             Step::Wait => format!("Wait for {}", p.dns),
             Step::SetUp => "Do the standard setup".into(),
+            Step::Shares => format!("Mount {}", p.shares.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")),
         }
     }
 
@@ -352,12 +365,17 @@ impl Step {
 pub const WRONG_MACHINE: i32 = 90;
 pub const NO_PACKAGES: i32 = 91;
 
+/// The updates may have brought a new kernel.
+pub const RESTART: &str = "if [ -e /var/run/reboot-required ]; then systemd-run --quiet --on-active=2 systemctl reboot; fi\n";
+
 /// What runs as root on a new Ubuntu server, over SSH.
 pub fn setup_script(p: &Plan) -> String {
     let s = &p.setup;
     let zone = if s.time_zone.is_empty() { String::new() } else { format!("timedatectl set-timezone {}\n", s.time_zone) };
     let packages = ["qemu-guest-agent", "nfs-common", "unattended-upgrades"].into_iter().chain(s.packages.split_whitespace()).collect::<Vec<_>>().join(" ");
     let on = s.security_updates as u8;
+    // (the shares are mounted first)
+    let restart = if p.shares.is_empty() { RESTART } else { "" };
     format!(
         r#"set -u
 {{ # (read whole before it runs, so that no program in it takes the rest as its input)
@@ -369,9 +387,7 @@ export DEBIAN_FRONTEND=noninteractive
 $apt update >&2 && $apt install {packages} >&2 || exit {NO_PACKAGES}
 printf 'APT::Periodic::Update-Package-Lists "{on}";\nAPT::Periodic::Unattended-Upgrade "{on}";\n' > /etc/apt/apt.conf.d/20auto-upgrades
 systemctl start qemu-guest-agent
-# the updates may have brought a new kernel
-if [ -e /var/run/reboot-required ]; then systemd-run --quiet --on-active=2 systemctl reboot; fi
-exit 0
+{restart}exit 0
 }} </dev/null
 "#,
         mac = p.mac.to_lowercase(),
@@ -420,7 +436,22 @@ pub(crate) mod tests {
             user: "alex".into(),
             key: "ssh-ed25519 AAAA+/= crawlspace".into(),
             setup: Setup { time_zone: "Europe/Amsterdam".into(), ..Default::default() },
+            shares: vec![],
         }
+    }
+
+    #[test]
+    fn shares_come_last_and_the_restart_after_them() {
+        assert!(!plan().steps().contains(&Step::Shares) && setup_script(&plan()).contains("reboot-required"));
+        let s = Share { server: "nas.lan".into(), path: "/mnt/tank/videos".into(), name: "videos".into(), read_only: true };
+        let mut p = Plan { shares: vec![s.clone()], ..plan() };
+        assert_eq!(p.steps().last(), Some(&Step::Shares));
+        assert!(!setup_script(&p).contains("reboot-required"));
+        let place = demo_places().remove(0);
+        p.storage = place.storages[0].name.clone();
+        assert_eq!(p.problem(&place, &[]), None);
+        p.shares.push(Share { path: "/mnt/tank/other".into(), ..s });
+        assert!(p.problem(&place, &[]).unwrap().contains("called videos"));
     }
 
     #[test]

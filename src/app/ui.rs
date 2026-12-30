@@ -669,6 +669,7 @@ impl App {
         w.set_affinity(false);
         w.set_setting_affinity(false);
         w.set_cleaning(0);
+        self.show_shares(w);
         w.set_mac(create::mac_of(random()).into());
         w.set_waiting("Asking your servers what they offer…".into());
         if self.demo {
@@ -865,8 +866,11 @@ impl App {
             k => k.unwrap_or_default().trim().to_string(),
         };
         w.set_unifi(self.settings.unifi.is_some());
-        let plan = view::plan(w, p, &self.settings.ssh_user, &key, &self.settings.setup);
+        let mut plan = view::plan(w, p, &self.settings.ssh_user, &key, &self.settings.setup);
         let names: Vec<String> = self.hosts.iter().filter(|h| h.id == p.host).flat_map(|h| h.reading.machines.iter().map(|m| m.name.clone())).collect();
+        if plan.is_ubuntu() {
+            plan.shares = care::picked(w);
+        }
         let mut problem = plan.problem(p, &names);
         if w.get_vmid_bad() {
             problem = problem.or(Some(w.get_vmid_note().into()));
@@ -891,7 +895,7 @@ impl App {
         // (any host of a cluster can set the affinity for all: the one that answers)
         let server = self.runs.get(&p.host).map(|r| r.client.address()).unwrap_or_default();
         let storage = (p.key(), plan.storage.clone());
-        let m = Making { image_storage: p.image_storage(&plan.storage).into(), plan, server, affinity_key, by_hand: None, no_affinity: None, vmid: None, done: 0, failed: None };
+        let m = Making { image_storage: p.image_storage(&plan.storage).into(), plan, server, affinity_key, by_hand: None, no_affinity: None, no_shares: vec![], vmid: None, done: 0, failed: None };
         self.making_on = p.host.clone();
         self.settings.storages.insert(storage.0, storage.1);
         self.save();
@@ -929,6 +933,9 @@ impl App {
         if m.finished() {
             if let Some(t) = ssh::target(&m.plan.user, &m.plan.dns).filter(|_| m.plan.is_ubuntu()) {
                 self.keys.insert(t, KeyState::Works);
+            }
+            for s in &m.plan.shares {
+                self.remember_share(s);
             }
             let (demo, on) = (self.demo, self.making_on.clone());
             if let Some(h) = self.host(&on).filter(|_| demo) {
@@ -1839,6 +1846,7 @@ fn wire_new(w: &NewWindow) {
     w.on_start_over(|| click(Click::StartOver));
     w.on_open(|| click(Click::OpenMade));
     tidy::wire_new(w);
+    care::wire_new(w);
 }
 
 fn wire_machines(m: &Machines) {

@@ -105,6 +105,9 @@ component Footer inherits VerticalLayout {
     }
 }
 
+// a share of a NAS: how is 0 not at all, 1 read only, 2 read and change
+export struct ShareChoice { name: string, source: string, how: int }
+
 export component NewWindow inherits Window {
     changed width => { Look.window-width = self.width + 210px; }
     init => { Look.window-width = self.width + 210px; }
@@ -140,6 +143,16 @@ export component NewWindow inherits Window {
     // the same, found out while a machine was made: why it runs on all processors
     in property <string> no-affinity;
     in property <bool> setting-affinity;
+    in property <[ShareChoice]> shares;
+    in-out property <string> nas;
+    property <string> share-path;
+    property <string> share-name;
+    property <string> share-message;
+    callback share-how(int, int);
+    // says what is wrong, or ""
+    callback add-share(string, string, string) -> string;
+    // the ones that are not mounted, and why
+    in property <string> no-shares;
     callback copy-command();
     callback check-affinity();
     callback set-affinity-again();
@@ -234,6 +247,14 @@ export component NewWindow inherits Window {
                     }
                 }
             }
+            if root.finished && root.no-shares != "": Card {
+                VerticalLayout {
+                    padding: 14px;
+                    padding-left: 18px;
+                    padding-right: 18px;
+                    Line { icon: Ic.storage; title: "Not All Shares Are Mounted"; description: root.no-shares + "\nOnce that is solved, mount it on the Ubuntu Servers page."; }
+                }
+            }
             Gap { }
             for s in root.steps: RowCard { icon: s.state == 0 ? Ic.check : ""; title: s.title; sub: s.hint; state: s.state; state-text: s.state-text; }
         }
@@ -291,6 +312,44 @@ export component NewWindow inherits Window {
             CopyLine { icon: Ic.plug; title: "MAC Address"; description: root.mac; copied: root.copied == 1; copy => { root.copy-line(1); } }
             if root.ubuntu && root.ip == "" && !root.unifi: Hint { text: "Without an IP address nothing is reserved. Your network has to give the machine an address and its DNS name by itself."; }
             if root.ubuntu && root.ip != "": Hint { text: root.unifi ? "After Create, Crawlspace reserves this address in UniFi and adds the DNS name." : "Reserve the IP address for this MAC address in your router and give it the DNS name, now or after pressing Create. The machine starts once DNS knows the name."; }
+            if root.ubuntu: Gap { }
+            if root.ubuntu: SectionTitle { text: "Shares (Optional)"; }
+            if root.ubuntu: Hint { text: "NFS shares of your NAS, mounted under /mnt at the end of the setup. The NAS must allow this machine."; }
+            if root.ubuntu: VerticalLayout {
+                spacing: 6px;
+                for s[i] in root.shares: SettingCard {
+                    icon: Ic.storage;
+                    title: s.name;
+                    description: s.source;
+                    control-width: 180px;
+                    fill: true;
+                    ComboBox { accessible-label: "Share " + s.name; model: ["Not Mounted", "Read Only", "Read and Change"]; current-index: s.how; selected => { root.message = ""; root.share-how(i, self.current-index); } }
+                }
+            }
+            if root.ubuntu: Card {
+                VerticalLayout {
+                    padding: 14px;
+                    padding-left: 18px;
+                    padding-right: 18px;
+                    spacing: 8px;
+                    Text { text: "Another Share"; font-size: 14px; color: Look.text; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit { horizontal-stretch: 1; min-width: 60px; accessible-label: "NAS"; placeholder-text: "truenas.lan"; text <=> root.nas; }
+                        LineEdit { horizontal-stretch: 1; min-width: 60px; accessible-label: "Path on the NAS"; placeholder-text: "/mnt/tank/videos"; text <=> root.share-path; }
+                        LineEdit { horizontal-stretch: 1; min-width: 60px; accessible-label: "Name on the Server"; placeholder-text: "videos"; text <=> root.share-name; }
+                        Button {
+                            text: "Add";
+                            accessible-label: "Add Share";
+                            clicked => {
+                                root.share-message = root.add-share(root.nas, root.share-path, root.share-name);
+                                if (root.share-message == "") { root.share-path = ""; root.share-name = ""; }
+                            }
+                        }
+                    }
+                    if root.share-message != "": Text { text: root.share-message; font-size: 12px; color: Look.bad; wrap: word-wrap; }
+                }
+            }
         }
         Footer {
             message: root.message;

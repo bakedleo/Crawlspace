@@ -205,7 +205,7 @@ fn main() {
             w.show().unwrap();
             shot.take(w.window(), 384, 560, dark, name);
         }
-        for (name, width, height) in [("new-machine", 700, 1100), ("new-machine-small", 560, 600), ("new-machine-no-affinity", 700, 1100), ("making", 700, 1010), ("making-failed", 700, 880), ("making-clean-up", 700, 700), ("making-done", 700, 880), ("making-done-no-affinity", 700, 960)] {
+        for (name, width, height) in [("new-machine", 700, 1500), ("new-machine-small", 560, 600), ("new-machine-no-affinity", 700, 1100), ("making", 700, 1010), ("making-failed", 700, 880), ("making-clean-up", 700, 700), ("making-done", 700, 880), ("making-done-no-affinity", 700, 960)] {
             let w = NewWindow::new().unwrap();
             w.global::<Look>().set_icon_font(icon_font.as_str().into());
             view::look(&w.global::<Look>(), &shot.palette(dark), &ICONS[0]);
@@ -231,12 +231,17 @@ fn main() {
             w.set_vmid_note("150 is free.".into());
             w.set_ip("192.168.1.23".into());
             w.set_ip_note("A suggestion: DNS has no name for it and nothing answers there. A reservation without a name can't be seen.".into());
+            w.set_shares(ModelRc::new(VecModel::from(vec![
+                ShareChoice { name: "videos".into(), source: "truenas.home.arpa:/mnt/tank/videos".into(), how: 1 },
+                ShareChoice { name: "photos".into(), source: "truenas.home.arpa:/mnt/tank/photos".into(), how: 0 },
+            ])));
             w.set_unifi(name == "new-machine" || name.starts_with("making"));
             if name.starts_with("making") {
                 let plan = view::plan(&w, &place, "alex", "key", &Default::default());
                 let done = plan.steps().len();
-                let mut m = Making { plan, image_storage: "local".into(), server: "pve1.home.arpa".into(), affinity_key: String::new(), by_hand: None, no_affinity: None, vmid: Some(104), done, failed: None };
+                let mut m = Making { plan, image_storage: "local".into(), server: "pve1.home.arpa".into(), affinity_key: String::new(), by_hand: None, no_affinity: None, no_shares: vec![], vmid: Some(104), done, failed: None };
                 if name == "making-done-no-affinity" {
+                    m.no_shares = vec!["videos: The NAS did not give this share. Check the path, and that the NAS allows this server.".into()];
                     m.no_affinity = Some("Proxmox does not let Crawlspace set it yet. Copy the command and run it on this server, once for a whole cluster.".into());
                 }
                 if name == "making" {

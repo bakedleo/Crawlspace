@@ -275,6 +275,7 @@ pub fn plan(w: &NewWindow, p: &Place, user: &str, key: &str, setup: &Setup) -> P
         user: user.into(),
         key: key.into(),
         setup: setup.clone(),
+        shares: vec![],
     }
 }
 
@@ -304,11 +305,13 @@ pub fn making(w: &NewWindow, m: &Making, server: &str) {
         // (this one was left to the user)
         let (dot, text) = if s == Step::Reserve && i < m.done && m.by_hand.is_some() { (Dot::Problem, "By hand") } else { (dot, text) };
         let (dot, text) = if s == Step::Affinity && i < m.done && m.no_affinity.is_some() { (Dot::Problem, "Not set") } else { (dot, text) };
+        let (dot, text) = if s == Step::Shares && i < m.done && !m.no_shares.is_empty() { (Dot::Problem, "Not mounted") } else { (dot, text) };
         StepRow { title: s.title(&m.plan).into(), hint: if now && m.failed.is_none() { s.hint() } else { "" }.into(), state: dot as i32, state_text: text.into() }
     });
     w.set_steps(ModelRc::new(VecModel::from(rows.collect::<Vec<_>>())));
     w.set_failed(m.failed.as_deref().unwrap_or_default().into());
     w.set_by_hand(m.by_hand.as_deref().unwrap_or_default().into());
+    w.set_no_shares(m.no_shares.join("\n").into());
     w.set_no_affinity(m.no_affinity.as_deref().unwrap_or_default().into());
     w.set_finished(m.finished());
     w.set_can_ssh(m.plan.is_ubuntu());
