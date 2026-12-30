@@ -66,20 +66,54 @@ pub struct Machine {
     pub node: String,
     pub name: String,
     pub running: bool,
+    /// Its host does not answer, so nobody knows its state.
+    pub away: bool,
     pub cpus: u32,
     pub memory: u64,
     pub guest: Guest,
+    /// Its name in DNS, once that is known to lead to it.
+    pub dns: Option<String>,
+    /// The address that the user typed for it, and whether DNS knows it.
+    pub typed: Option<(String, bool)>,
 }
 
-/// One Proxmox server (or cluster), as read at one moment.
+/// One host: a server of its own, or a part of a cluster.
 #[derive(Debug, Clone, PartialEq, Default)]
-pub struct Reading {
-    pub version: String,
+pub struct Node {
+    pub name: String,
+    pub address: Option<String>,
+    pub online: bool,
     pub memory_used: u64,
     pub memory: u64,
     pub storage_used: u64,
     pub storage: u64,
+}
+
+/// One Proxmox server or cluster, as read at one moment.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Reading {
+    pub version: String,
+    /// Different for every cluster and for every server of its own.
+    pub id: String,
+    /// The name of the cluster; empty for a server of its own.
+    pub cluster: String,
+    /// Too few hosts of the cluster are on, and Proxmox refuses every change.
+    pub no_majority: bool,
+    pub nodes: Vec<Node>,
     pub machines: Vec<Machine>,
+    /// The hosts of the cluster with their certificates, for when this one is off.
+    pub peers: Vec<crate::core::settings::Peer>,
+    /// The host that answered, when it is not the one from the settings.
+    pub instead: String,
+}
+
+/// A heading in the windows with its machines below: one host.
+pub struct Part<'a> {
+    pub title: String,
+    pub summary: String,
+    pub memory: String,
+    pub failed: bool,
+    pub machines: Vec<&'a Machine>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -133,6 +167,12 @@ impl Host {
         self.reading.machines.iter().find(|m| m.vmid == vmid)
     }
 
+    /// The name under which the settings keep something about a machine. The same through every
+    /// host of a cluster.
+    pub fn key(&self, vmid: u32) -> String {
+        format!("{}/{vmid}", if self.reading.id.is_empty() { &self.id } else { &self.reading.id })
+    }
+
     pub fn note(&self, vmid: u32) -> Option<&Progress> {
         self.notes.iter().find(|n| n.vmid == vmid).map(|n| &n.what)
     }
@@ -153,41 +193,70 @@ impl Host {
         match self.note(m.vmid) {
             Some(Progress::Busy(a)) => (Dot::Busy, a.busy_text()),
             Some(Progress::Failed(_)) => (Dot::Problem, "Problem"),
-            None if self.link != Link::Connected => (Dot::Idle, "Not known"),
+            None if self.link != Link::Connected || m.away => (Dot::Idle, "Not known"),
             None if m.running => (Dot::Good, "Running"),
             None => (Dot::Idle, "Stopped"),
         }
     }
 
-    /// The line under the server's name.
-    pub fn summary(&self) -> String {
-        match &self.link {
-            Link::Connecting => format!("Connecting to {}…", self.address),
-            Link::Failed(why) => why.clone(),
-            Link::Connected => {
-                let r = &self.reading;
-                let mut s = format!("Proxmox {} at {}.", r.version, self.address);
-                if r.memory > 0 {
-                    s += &format!(" Using {} of {} memory", number(r.memory_used, r.memory), size(r.memory));
-                    if r.storage > 0 {
-                        s += &format!(" and {} of {} storage", size(r.storage_used), size(r.storage));
-                    }
-                    s.push('.');
-                }
-                s
-            }
-        }
+    /// Whether something can be asked of the machine now.
+    pub fn usable(&self, m: &Machine) -> bool {
+        self.link == Link::Connected && !self.is_busy(m.vmid) && !m.away && !self.reading.no_majority
     }
 
-    pub fn memory_line(&self) -> String {
+    /// The hosts with their machines. A server of its own goes by the name the user gave it, the
+    /// hosts of a cluster by their own.
+    pub fn parts(&self) -> Vec<Part<'_>> {
         let r = &self.reading;
-        match self.link {
-            Link::Connected if r.memory > 0 => format!("{} of {} memory", number(r.memory_used, r.memory), size(r.memory)),
-            Link::Connected => String::new(),
-            Link::Connecting => "Connecting…".into(),
-            Link::Failed(_) => "Not connected".into(),
+        let whole = |summary: String, memory: &str, failed| vec![Part { title: self.name.clone(), summary, memory: memory.into(), failed, machines: r.machines.iter().collect() }];
+        match &self.link {
+            Link::Connecting => return whole(format!("Connecting to {}…", self.address), "Connecting…", false),
+            Link::Failed(why) => return whole(why.clone(), "Not connected", true),
+            Link::Connected => {}
         }
+        let several = r.nodes.len() > 1;
+        r.nodes
+            .iter()
+            .map(|n| {
+                let address = n.address.as_ref().filter(|_| several).unwrap_or(&self.address);
+                let mut summary = format!("Proxmox {} at {address}.", r.version);
+                let mut memory = String::new();
+                if !n.online {
+                    summary = format!("This host at {address} does not answer.");
+                    memory = "Not connected".into();
+                } else if n.memory > 0 {
+                    memory = format!("{} of {} memory", number(n.memory_used, n.memory), size(n.memory));
+                    summary += &format!(" Using {memory}");
+                    if n.storage > 0 {
+                        summary += &format!(" and {} of {} storage", size(n.storage_used), size(n.storage));
+                    }
+                    summary.push('.');
+                }
+                if n.online && r.no_majority {
+                    summary = "Too few hosts of the cluster are on, so Proxmox allows no changes until more of them are back.".into();
+                }
+                Part {
+                    title: if several { n.name.clone() } else { self.name.clone() },
+                    summary,
+                    memory,
+                    failed: !n.online || r.no_majority,
+                    machines: r.machines.iter().filter(|m| m.node == n.name).collect(),
+                }
+            })
+            .collect()
     }
+}
+
+/// The connection that stands for the same cluster as this one, if that is another one. A cluster
+/// that is connected through two of its hosts is shown once: by the first that answers.
+pub fn same_as<'a>(hosts: &'a [Host], h: &Host) -> Option<&'a Host> {
+    let same = || hosts.iter().filter(|o| !h.reading.id.is_empty() && o.reading.id == h.reading.id);
+    same().find(|o| o.link == Link::Connected).or(same().next()).filter(|o| o.id != h.id)
+}
+
+/// The connections without those that show the same machines again.
+pub fn shown(hosts: &[Host]) -> impl Iterator<Item = &Host> {
+    hosts.iter().filter(|h| same_as(hosts, h).is_none())
 }
 
 impl Machine {
@@ -195,14 +264,36 @@ impl Machine {
     pub fn details(&self) -> String {
         let mut parts: Vec<String> = vec![];
         parts.extend(self.guest.system.clone());
-        parts.extend(self.guest.address.clone());
+        parts.extend(self.address().map(String::from));
         parts.push(if self.cpus == 1 { "1 CPU".into() } else { format!("{} CPUs", self.cpus) });
         parts.push(size(self.memory));
         parts.join(", ")
     }
 
+    /// Where it is reached: at the address the user typed, unless DNS does not know that one, or
+    /// at its name, or else at its IP address.
+    pub fn address(&self) -> Option<&str> {
+        let typed = self.typed.as_ref().filter(|(_, known)| *known).map(|(a, _)| a.as_str());
+        typed.or(self.dns.as_deref()).or(self.guest.address.as_deref())
+    }
+
+    /// The line about that, when the machine is opened in the list.
+    pub fn about_address(&self) -> String {
+        let ip = self.guest.address.as_deref();
+        match (&self.typed, self.address(), ip) {
+            (Some((t, false)), Some(a), _) => format!("DNS does not know {t}, so SSH goes to {a}."),
+            (Some((t, false)), None, _) => format!("DNS does not know {t}."),
+            (_, Some(a), Some(ip)) if a != ip => format!("SSH goes to {a}, which is {ip} now."),
+            (_, Some(a), None) => format!("SSH goes to {a}."),
+            (_, Some(a), _) => format!("SSH goes to {a}. DNS has no name for it."),
+            (_, None, _) if self.running => "Proxmox knows no address for it. It has one once its guest agent runs, or type it here.".into(),
+            _ => String::new(),
+        }
+    }
+
     pub fn can_ssh(&self) -> bool {
-        self.running && self.guest.linux && self.guest.address.is_some()
+        let typed = self.typed.as_ref().is_some_and(|(_, known)| *known);
+        self.running && (typed || self.guest.linux && self.guest.address.is_some())
     }
 }
 
@@ -211,12 +302,16 @@ pub fn overview(hosts: &[Host]) -> (Dot, String) {
     if hosts.is_empty() {
         return (Dot::Idle, "Not set up yet".into());
     }
-    let failed: Vec<&Host> = hosts.iter().filter(|h| matches!(h.link, Link::Failed(_))).collect();
+    let hosts: Vec<&Host> = shown(hosts).collect();
+    let failed: Vec<&&Host> = hosts.iter().filter(|h| matches!(h.link, Link::Failed(_))).collect();
     if let [one] = failed[..] {
         return (Dot::Problem, format!("{} is not connected", one.name));
     }
     if !failed.is_empty() {
         return (Dot::Problem, format!("{} of {} servers are not connected", failed.len(), hosts.len()));
+    }
+    if let Some(n) = hosts.iter().flat_map(|h| &h.reading.nodes).find(|n| !n.online) {
+        return (Dot::Problem, format!("{} does not answer", n.name));
     }
     if hosts.iter().any(|h| h.link == Link::Connecting) {
         return (Dot::Busy, "Connecting…".into());
@@ -273,13 +368,22 @@ pub fn demo() -> Vec<Host> {
         node: "pve".into(),
         name: name.into(),
         running,
+        away: false,
         cpus,
         memory: gb(memory),
         guest: Guest { address: (running && last > 0).then(|| format!("192.168.1.{last}")), system: system.map(String::from), linux: system.is_some_and(|s| s.starts_with("Ubuntu")) },
+        dns: (running && last > 0).then(|| format!("{name}.home.arpa")),
+        typed: None,
     };
     let host = |id: &str, name: &str, last: u8, mem: (u64, u64), disk: (u64, u64), machines| Host {
         link: Link::Connected,
-        reading: Reading { version: "9.3".into(), memory_used: gb(mem.0), memory: gb(mem.1), storage_used: gb(disk.0), storage: gb(disk.1), machines },
+        reading: Reading {
+            version: "9.3".into(),
+            id: id.into(),
+            nodes: vec![Node { name: "pve".into(), address: None, online: true, memory_used: gb(mem.0), memory: gb(mem.1), storage_used: gb(disk.0), storage: gb(disk.1) }],
+            machines,
+            ..Default::default()
+        },
         ..Host::new(id, name, &format!("192.168.1.{last}"))
     };
     vec![
@@ -318,9 +422,12 @@ pub fn demo_made(host: &mut Host, p: &crate::core::create::Plan) {
         node: p.node.clone(),
         name: p.name.clone(),
         running: true,
+        away: false,
         cpus: p.cpus,
         memory: p.memory_gb as u64 * GB as u64,
         guest: Guest { address: ubuntu.then(|| p.address.clone()), system: ubuntu.then(|| p.system.label()), linux: ubuntu },
+        dns: None,
+        typed: None,
     });
 }
 
@@ -341,8 +448,8 @@ mod tests {
     #[test]
     fn lines_of_the_demo() {
         let h = &demo()[0];
-        assert_eq!(h.summary(), "Proxmox 9.3 at 192.168.1.10. Using 18 of 64 GB memory and 310 GB of 1.8 TB storage.");
-        assert_eq!(h.reading.machines[0].details(), "Ubuntu 26.04 LTS, 192.168.1.21, 4 CPUs, 8 GB");
+        assert_eq!(h.parts()[0].summary, "Proxmox 9.3 at 192.168.1.10. Using 18 of 64 GB memory and 310 GB of 1.8 TB storage.");
+        assert_eq!(h.reading.machines[0].details(), "Ubuntu 26.04 LTS, media-server.home.arpa, 4 CPUs, 8 GB");
         assert_eq!(h.reading.machines[2].details(), "2 CPUs, 4 GB");
         assert!(h.reading.machines[0].can_ssh() && !h.reading.machines[1].can_ssh());
     }
@@ -360,11 +467,73 @@ mod tests {
         assert_eq!(overview(&[]).0, Dot::Idle);
     }
 
+    /// One cluster of two hosts, connected through each of them.
+    fn cluster() -> Vec<Host> {
+        let mut all = demo();
+        let mut one = all.remove(0);
+        let other = all.remove(0);
+        one.reading.id = "c1".into();
+        one.reading.nodes[0].name = "pve1".into();
+        one.reading.nodes.push(Node { name: "pve2".into(), address: Some("192.168.1.11".into()), ..other.reading.nodes[0].clone() });
+        one.reading.machines.iter_mut().for_each(|m| m.node = "pve1".into());
+        one.reading.machines.push(Machine { vmid: 201, node: "pve2".into(), ..other.reading.machines[0].clone() });
+        let two = Host { reading: one.reading.clone(), ..other };
+        vec![one, two]
+    }
+
+    #[test]
+    fn a_cluster_is_shown_once_with_a_heading_for_each_host() {
+        let mut hosts = cluster();
+        assert_eq!(shown(&hosts).map(|h| h.id.as_str()).collect::<Vec<_>>(), ["attic"]);
+        assert_eq!(same_as(&hosts, &hosts[1]).unwrap().name, "Attic");
+        assert_eq!(overview(&hosts).1, "3 of 4 machines running");
+        let parts = hosts[0].parts();
+        assert_eq!(parts.iter().map(|p| (p.title.as_str(), p.machines.len())).collect::<Vec<_>>(), [("pve1", 3), ("pve2", 1)]);
+        assert!(parts[1].summary.starts_with("Proxmox 9.3 at 192.168.1.11."));
+        // the first way is lost: the second one stands for the cluster
+        hosts[0].link = Link::Failed("No answer.".into());
+        assert_eq!(shown(&hosts).map(|h| h.id.as_str()).collect::<Vec<_>>(), ["basement"]);
+        assert_eq!(overview(&hosts).0, Dot::Good);
+        // servers whose number is not known are never taken for the same
+        hosts.iter_mut().for_each(|h| h.reading.id.clear());
+        assert_eq!(shown(&hosts).count(), 2);
+    }
+
+    #[test]
+    fn a_host_that_is_off_and_a_lost_majority() {
+        let mut h = cluster().remove(0);
+        h.reading.nodes[1].online = false;
+        h.reading.machines[3].away = true;
+        assert_eq!(h.state(&h.reading.machines[3]), (Dot::Idle, "Not known"));
+        assert!(!h.usable(&h.reading.machines[3]) && h.usable(&h.reading.machines[0]));
+        assert!(h.parts()[1].failed && !h.parts()[0].failed);
+        assert_eq!(overview(&[h.clone()]), (Dot::Problem, "pve2 does not answer".into()));
+        h.reading.no_majority = true;
+        assert!(!h.usable(&h.reading.machines[0]) && h.parts()[0].summary.contains("no changes"));
+    }
+
     #[test]
     fn a_machine_of_a_lost_server_is_not_called_running() {
         let mut h = demo().remove(0);
         h.link = Link::Failed("No answer.".into());
         assert_eq!(h.state(&h.reading.machines[0]), (Dot::Idle, "Not known"));
+    }
+
+    #[test]
+    fn a_name_comes_before_an_address() {
+        let mut m = demo()[0].reading.machines[0].clone();
+        assert_eq!(m.about_address(), "SSH goes to media-server.home.arpa, which is 192.168.1.21 now.");
+        m.typed = Some(("media".into(), true));
+        assert_eq!(m.address(), Some("media"));
+        m.typed = Some(("wrong".into(), false));
+        assert_eq!(m.about_address(), "DNS does not know wrong, so SSH goes to media-server.home.arpa.");
+        m.dns = None;
+        assert_eq!(m.address(), Some("192.168.1.21"));
+        // a typed address makes up for a guest agent that is not there
+        let mut m = demo()[0].reading.machines[1].clone();
+        assert!(!m.can_ssh());
+        m.typed = Some(("ha".into(), true));
+        assert!(m.can_ssh());
     }
 
     #[test]

@@ -55,6 +55,10 @@ pub async fn make(mut m: Making, client: Arc<Client>, shell: Arc<dyn Ssh>, repor
     m.failed = None;
     report(m.clone());
     let steps = m.plan.steps();
+    if m.plan.is_ubuntu() && m.vmid.is_none() && tokio::net::lookup_host((m.plan.address.as_str(), 22)).await.map_or(true, |mut a| a.next().is_none()) {
+        m.failed = Some(format!("DNS does not know {} yet. Give the reserved address this name in UniFi, or start over with the IP address.", m.plan.address));
+        return report(m);
+    }
     // nothing of ours can be there before the machine is started
     if m.plan.is_ubuntu() && steps[m.done] <= Step::Start && answers(&m.plan.address).await {
         m.failed = Some(format!("Something at {} answers already. Reserve another address for this machine.", m.plan.address));
@@ -80,7 +84,7 @@ async fn answers(address: &str) -> bool {
 fn told(step: Step, e: Error) -> String {
     log::warn!("new machine, {step:?}: {e}");
     match (&e, step) {
-        (Error::NotAllowed, _) => "The token lacks a right. On the Connections page copy the command and run it on this server again, then try again.".into(),
+        (Error::NotAllowed, _) => "The token lacks a right. On the Connections page copy the command and run it on this server again, once for a whole cluster, then try again.".into(),
         (Error::Refused(_), Step::Download) => "The server could not download Ubuntu. The log says why.".into(),
         (Error::NoAnswer, _) => "The server does not answer.".into(),
         _ => e.for_people().into(),
@@ -124,7 +128,7 @@ async fn run(m: &mut Making, step: Step, client: &Client, shell: &Arc<dyn Ssh>) 
             }
             log::warn!("affinity: {:?} {}", said.code, said.messages);
             Err(match ssh::key_state(false, &said.messages) {
-                ssh::KeyState::NotThere => "The server does not let Crawlspace set the affinity yet. On the Connections page copy the command and run it on this server again, then try again.",
+                ssh::KeyState::NotThere => "The server does not let Crawlspace set the affinity yet. On the Connections page copy the command and run it on this server again, once for a whole cluster, then try again.",
                 ssh::KeyState::HostChanged => "The server has another SSH key than before. Open SSH to it once to see how to forget the old one.",
                 ssh::KeyState::NoAnswer | ssh::KeyState::Works => "The server did not set the affinity. The log says why.",
             }

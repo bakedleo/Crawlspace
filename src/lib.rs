@@ -11,6 +11,7 @@ pub mod core {
 
 pub mod net {
     pub mod create;
+    pub mod names;
     pub mod proxmox;
     pub mod tls;
 }

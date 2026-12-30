@@ -163,7 +163,7 @@ export component NewWindow inherits Window {
         SectionTitle { text: "Network"; }
         if root.networks.length > 1: SettingCard { icon: Ic.plug; title: "Bridge"; description: "What most machines of this server use comes first"; fill: true; ComboBox { accessible-label: "Bridge"; model: root.networks; current-index <=> root.network; } }
         SettingCard { icon: Ic.globe; title: "MAC Address"; description: root.mac + ". Reserve an address for it in UniFi"; control-width: 160px; Button { text: root.copied ? "Copied" : "Copy"; accessible-label: "Copy MAC Address"; clicked => { root.copy-mac(); } } }
-        if root.ubuntu: SettingCard { icon: Ic.link; title: "Reserved Address"; description: "Crawlspace looks for the machine here"; fill: true; LineEdit { accessible-label: "Reserved Address"; placeholder-text: "192.168.1.23"; text <=> root.address; } }
+        if root.ubuntu: SettingCard { icon: Ic.link; title: "Reserved Address"; description: "Or its name in DNS. Crawlspace looks for the machine there"; fill: true; LineEdit { accessible-label: "Reserved Address"; placeholder-text: "192.168.1.23"; text <=> root.address; } }
         if root.message != "": Text { text: root.message; color: Look.bad; wrap: word-wrap; }
         HorizontalLayout {
             padding-top: 8px;

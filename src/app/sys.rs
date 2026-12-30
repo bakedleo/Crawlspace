@@ -301,6 +301,23 @@ pub fn ssh_quiet(args: &[String]) -> Result<(bool, String)> {
     Ok((out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned()))
 }
 
+/// Asks DNS the way Windows is set up to.
+pub struct WindowsDns;
+
+impl crawlspace::net::names::Dns for WindowsDns {
+    fn name(&self, ip: std::net::IpAddr) -> Option<String> {
+        use windows::Win32::Networking::WinSock::{GetNameInfoW, NI_NAMEREQD, SOCKADDR, SOCKADDR_IN, AF_INET, IN_ADDR, IN_ADDR_0};
+        // (Rust starts Windows' network functions at its first own use of them)
+        static START: std::sync::Once = std::sync::Once::new();
+        START.call_once(|| drop(std::net::UdpSocket::bind("127.0.0.1:0")));
+        let std::net::IpAddr::V4(ip) = ip else { return None };
+        let a = SOCKADDR_IN { sin_family: AF_INET, sin_addr: IN_ADDR { S_un: IN_ADDR_0 { S_addr: u32::from_ne_bytes(ip.octets()) } }, ..Default::default() };
+        let mut name = [0u16; 256];
+        let r = unsafe { GetNameInfoW(&a as *const _ as *const SOCKADDR, windows::Win32::Networking::WinSock::socklen_t(std::mem::size_of::<SOCKADDR_IN>() as i32), Some(&mut name), None, NI_NAMEREQD as i32) };
+        (r == 0).then(|| String::from_utf16_lossy(&name[..name.iter().position(|c| *c == 0).unwrap_or(0)]))
+    }
+}
+
 /// Windows' ssh, for making a machine.
 pub struct WindowsSsh;
 
@@ -327,7 +344,7 @@ impl crawlspace::net::create::Ssh for WindowsSsh {
 /// The key that may set processor affinity on the Proxmox servers and nothing else: its file, and
 /// the public half as one line. Made at first use.
 pub fn affinity_key() -> Result<(PathBuf, String)> {
-    let file = config_dir().join("affinity_key");
+    let file = config_dir().join("cluster_affinity_key");
     let public = file.with_extension("pub");
     if !file.exists() || !public.exists() {
         let _ = std::fs::remove_file(&file);

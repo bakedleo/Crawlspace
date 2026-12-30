@@ -20,6 +20,16 @@ pub struct Connection {
     pub token_secret_enc: String,
     /// SHA-256 of the certificate seen at first contact, hex.
     pub fingerprint: String,
+    /// The hosts of its cluster, to use when this one is off.
+    pub peers: Vec<Peer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Peer {
+    pub name: String,
+    pub address: String,
+    pub fingerprint: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -28,6 +38,8 @@ pub struct Settings {
     pub connections: Vec<Connection>,
     /// The user of the Ubuntu servers, for SSH.
     pub ssh_user: String,
+    /// Addresses typed by hand, by "id of the server or cluster/number of the machine".
+    pub addresses: std::collections::BTreeMap<String, String>,
     /// What every new Ubuntu server gets.
     pub setup: Setup,
     pub appearance: Appearance,
@@ -98,6 +110,8 @@ Datastore.AllocateSpace,Datastore.AllocateTemplate,Sys.AccessNetwork,SDN.Use";
 
 /// The one thing that Proxmox lets only root do. The app's key for the Proxmox server starts this
 /// script, whatever it asks for, and the script takes nothing but this one request.
+/// It is kept in /etc/pve, which all hosts of a cluster share, as they share the keys of root and
+/// the tokens: running the command on one host is enough.
 /// (No single quotes in it: the command puts each line in a pair.)
 const AFFINITY_SCRIPT: &str = r#"#!/bin/bash
 # Made by Crawlspace. Sets which processors a machine runs on, and nothing else.
@@ -120,9 +134,9 @@ pub fn proxmox_command(suffix: &str, key: &str) -> String {
     format!(
         "pveum role add Crawlspace --privs \"{RIGHTS}\" 2>/dev/null || pveum role modify Crawlspace --privs \"{RIGHTS}\"; \
          pveum user add crawlspace@pve 2>/dev/null; \
-         printf '%s\\n' {script} > /usr/local/sbin/crawlspace-affinity; chmod 755 /usr/local/sbin/crawlspace-affinity; \
+         printf '%s\\n' {script} > /etc/pve/priv/crawlspace-affinity; \
          mkdir -p -m 700 /root/.ssh; grep -qsF '{bare}' /root/.ssh/authorized_keys || \
-         printf '\\n%s\\n' 'restrict,command=\"/usr/local/sbin/crawlspace-affinity\" {key}' >> /root/.ssh/authorized_keys; \
+         printf '\\n%s\\n' 'restrict,command=\"bash /etc/pve/priv/crawlspace-affinity\" {key}' >> /root/.ssh/authorized_keys; \
          pveum acl modify / --users crawlspace@pve --roles Crawlspace && \
          pveum user token add crawlspace@pve app-{suffix} --privsep 0 --output-format json | \
          perl -MJSON -0ne '$t = decode_json($_); print qq(\\n), $t->{{q(full-tokenid)}}, q(=), $t->{{value}}, qq(\\n\\n)'"
@@ -167,7 +181,7 @@ mod tests {
         use std::process::Command;
         let dir = std::env::temp_dir().join(format!("crawlspace-command-{}", std::process::id()));
         let d = dir.to_str().unwrap();
-        for sub in ["bin", "usr/local/sbin", "etc/pve/nodes/pve2/qemu-server"] {
+        for sub in ["bin", "etc/pve/priv", "etc/pve/nodes/pve2/qemu-server"] {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
         }
         std::fs::write(dir.join("etc/pve/nodes/pve2/qemu-server/104.conf"), "").unwrap();
@@ -176,17 +190,17 @@ mod tests {
             std::fs::write(&f, format!("#!/bin/bash\necho {name} \"$@\" >> {d}/calls\n")).unwrap();
             std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let here = |s: &str| s.replace("/usr/local", &format!("{d}/usr/local")).replace("/root/", &format!("{d}/root/")).replace("/etc/pve", &format!("{d}/etc/pve"));
+        let here = |s: &str| s.replace("/root/", &format!("{d}/root/")).replace("/etc/pve", &format!("{d}/etc/pve"));
         let path = format!("{d}/bin:{}", std::env::var("PATH").unwrap());
         // twice: the key must be there once
         for _ in 0..2 {
             Command::new("bash").args(["-c", &here(&proxmox_command("1a2b", "ssh-ed25519 AAAAkey crawlspace\n"))]).env("PATH", &path).output().unwrap();
         }
         let keys = std::fs::read_to_string(dir.join("root/.ssh/authorized_keys")).unwrap();
-        assert_eq!(keys, format!("\nrestrict,command=\"{d}/usr/local/sbin/crawlspace-affinity\" ssh-ed25519 AAAAkey crawlspace\n"));
+        assert_eq!(keys, format!("\nrestrict,command=\"bash {d}/etc/pve/priv/crawlspace-affinity\" ssh-ed25519 AAAAkey crawlspace\n"));
         let ask = |what: &str| {
             let _ = std::fs::remove_file(dir.join("calls"));
-            let o = Command::new(dir.join("usr/local/sbin/crawlspace-affinity")).env("PATH", &path).env("SSH_ORIGINAL_COMMAND", what).output().unwrap();
+            let o = Command::new("bash").arg(dir.join("etc/pve/priv/crawlspace-affinity")).env("PATH", &path).env("SSH_ORIGINAL_COMMAND", what).output().unwrap();
             (o.status.code().unwrap(), std::fs::read_to_string(dir.join("calls")).unwrap_or_default())
         };
         let ok = |args: &str| (0, format!("pvesh set /nodes/pve2/qemu/104/config {args}\n").replace("/etc/pve", &format!("{d}/etc/pve")));

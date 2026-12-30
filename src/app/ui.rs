@@ -10,6 +10,7 @@ use crawlspace::core::machines::{self, overview, Action, Host, Link, Progress, R
 use crawlspace::core::settings::{clean_address, proxmox_command, split_token, Connection, Settings};
 use crawlspace::core::ssh::{self, KeyState};
 use crawlspace::net::create::{make, Making};
+use crawlspace::net::names::{Dns, Names};
 use crawlspace::net::proxmox::{Client, Error};
 use crawlspace::net::tls::PinState;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
@@ -32,6 +33,8 @@ pub enum Cmd {
     Read(String, u64, Result<Reading, Error>),
     Acted(String, u32, Action, Result<(), Error>),
     KeyChecked(String, KeyState),
+    /// Whether DNS knows an address that was typed.
+    Known(String, bool),
     KeyMade(Result<(), String>),
     /// What the servers offer for a new machine, or why there is nothing.
     Places(Result<Vec<Place>, String>),
@@ -43,6 +46,7 @@ pub enum Click {
     Act(String, u32, i32),
     Ssh(String, u32),
     Console(String, u32),
+    Address(String, u32, String),
     ClosePanel,
     OpenMain(i32),
     Quit,
@@ -141,6 +145,7 @@ struct App {
     /// By "user@address".
     keys: HashMap<String, KeyState>,
     checking: Vec<String>,
+    typed_known: HashMap<String, (bool, Instant)>,
     key_error: String,
     main: Option<MainWindow>,
     panel: Option<PanelWindow>,
@@ -176,6 +181,7 @@ impl App {
             new_certificate: vec![],
             keys: HashMap::new(),
             checking: vec![],
+            typed_known: HashMap::new(),
             key_error: String::new(),
             main: None,
             panel: None,
@@ -234,7 +240,7 @@ impl App {
             pins.pinned.insert(name, c.fingerprint.clone());
         }
         let pins = Arc::new(Mutex::new(pins));
-        let client = Arc::new(Client::new(&c.address, &c.token_id, &secret, pins.clone()));
+        let client = Arc::new(Client::new(&c.address, &c.peers, &c.token_id, &secret, pins.clone()));
         let wake = Arc::new(tokio::sync::Notify::new());
         self.next_run += 1;
         let number = self.next_run;
@@ -242,8 +248,20 @@ impl App {
             let (id, client, wake) = (c.id.clone(), client.clone(), wake.clone());
             async move {
                 let mut failures = 0;
+                let names = Arc::new(Names::default());
                 loop {
-                    let r = client.read().await;
+                    let mut r = client.read().await;
+                    if let Ok(reading) = &mut r {
+                        let (names, mut with) = (names.clone(), std::mem::take(reading));
+                        let with = tokio::task::spawn_blocking(move || {
+                            names.fill(&sys::WindowsDns, &mut with);
+                            with
+                        });
+                        match with.await {
+                            Ok(with) => *reading = with,
+                            Err(_) => return,
+                        }
+                    }
                     failures = if r.is_ok() { 0 } else { failures + 1 };
                     push(Cmd::Read(id.clone(), number, r));
                     // soon at first, then less often
@@ -260,10 +278,12 @@ impl App {
         match r {
             Ok(reading) => {
                 // the certificate of a server that took the token is the right one from now on
-                let seen = run.pins.lock().unwrap().pinned.values().next().cloned();
+                let address = self.hosts.iter().find(|h| h.id == id).map(|h| h.address.split(':').next().unwrap_or_default().to_string()).unwrap_or_default();
+                let seen = run.pins.lock().unwrap().pinned.get(&address).cloned();
                 if let (Some(fp), Some(c)) = (seen, self.settings.connections.iter_mut().find(|c| c.id == id)) {
-                    if c.fingerprint != fp {
+                    if c.fingerprint != fp || c.peers != reading.peers {
                         c.fingerprint = fp;
+                        c.peers = reading.peers.clone();
                         self.save();
                     }
                 }
@@ -273,6 +293,7 @@ impl App {
                     }
                     h.link = Link::Connected;
                     h.reading = reading;
+                    self.put_typed();
                 }
             }
             Err(e) => {
@@ -291,13 +312,41 @@ impl App {
         self.show_state();
     }
 
+    /// Puts the typed addresses into the machines, and asks DNS about the ones it was not asked yet.
+    fn put_typed(&mut self) {
+        for h in &mut self.hosts {
+            for vmid in h.reading.machines.iter().map(|m| m.vmid).collect::<Vec<_>>() {
+                let typed = self.settings.addresses.get(&h.key(vmid)).cloned();
+                let known = typed.as_ref().is_some_and(|t| t.parse::<std::net::IpAddr>().is_ok() || self.typed_known.get(t).is_some_and(|(k, _)| *k));
+                if let Some(m) = h.reading.machines.iter_mut().find(|m| m.vmid == vmid) {
+                    m.typed = typed.map(|t| (t, known));
+                }
+            }
+        }
+        if self.demo {
+            return;
+        }
+        for t in self.settings.addresses.values().cloned().collect::<Vec<_>>() {
+            let old = self.typed_known.get(&t).map_or(true, |(k, at)| at.elapsed() > Duration::from_secs(if *k { 600 } else { 30 }));
+            if old && ssh::valid_host(&t) && t.parse::<std::net::IpAddr>().is_err() {
+                // (asked once at a time; what was known before counts until the answer)
+                let known = self.typed_known.get(&t).is_some_and(|(k, _)| *k);
+                self.typed_known.insert(t.clone(), (known, Instant::now()));
+                self.rt.spawn_blocking(move || {
+                    let known = !sys::WindowsDns.addresses(&t).is_empty();
+                    push(Cmd::Known(t, known));
+                });
+            }
+        }
+    }
+
     fn act(&mut self, id: String, vmid: u32, action: i32) {
         let Some(action) = Action::from_index(action) else { return };
         let demo = self.demo;
         let Some(h) = self.host(&id) else { return };
         let Some(m) = h.machine(vmid).cloned() else { return };
         // (a second click, or a machine that changed in the meantime)
-        if h.is_busy(vmid) || h.link != Link::Connected || !action.fits(m.running) {
+        if !h.usable(&m) || !action.fits(m.running) {
             return;
         }
         h.set_note(vmid, Some(Progress::Busy(action)));
@@ -485,7 +534,7 @@ impl App {
             return push(Cmd::Places(Ok(create::demo_places())));
         }
         let asked: Vec<(String, String, Arc<Client>)> =
-            self.hosts.iter().filter(|h| h.link == Link::Connected).filter_map(|h| Some((h.id.clone(), h.name.clone(), self.runs.get(&h.id)?.client.clone()))).collect();
+            machines::shown(&self.hosts).filter(|h| h.link == Link::Connected).filter_map(|h| Some((h.id.clone(), h.name.clone(), self.runs.get(&h.id)?.client.clone()))).collect();
         self.rt.spawn(async move {
             let mut places = vec![];
             let mut why = "No server is connected. See the Connections page.".to_string();
@@ -553,7 +602,8 @@ impl App {
         if problem.is_some() {
             return;
         }
-        let server = self.hosts.iter().find(|h| h.id == p.host).map(|h| h.address.clone()).unwrap_or_default();
+        // (any host of a cluster can set the affinity for all: the one that answers)
+        let server = self.runs.get(&p.host).map(|r| r.client.address()).unwrap_or_default();
         let m = Making { plan, image_storage: p.image_storage.clone().unwrap_or_default(), server, affinity_key, vmid: None, done: 0, failed: None };
         self.making_on = p.host.clone();
         self.go_on(m);
@@ -703,6 +753,7 @@ impl App {
         }
         if c.address != address {
             c.fingerprint.clear();
+            c.peers.clear();
         }
         c.name = name;
         c.address = address;
@@ -738,7 +789,7 @@ impl App {
 
     fn target(&self, id: &str, vmid: u32) -> Option<String> {
         let m = self.hosts.iter().find(|h| h.id == id)?.machine(vmid)?;
-        ssh::target(&self.settings.ssh_user, m.guest.address.as_deref()?)
+        ssh::target(&self.settings.ssh_user, m.address()?)
     }
 
     fn open_ssh(&mut self, id: &str, vmid: u32) {
@@ -771,7 +822,7 @@ impl App {
         if sys::public_key().is_none() && !self.demo {
             return self.show_keys();
         }
-        for h in &self.hosts {
+        for h in machines::shown(&self.hosts) {
             for m in h.reading.machines.iter().filter(|m| m.can_ssh()) {
                 let Some(t) = self.target(&h.id, m.vmid) else { continue };
                 if self.checking.contains(&t) {
@@ -811,7 +862,7 @@ impl App {
         w.set_ssh_message(self.key_error.as_str().into());
         w.set_ssh_user_bad(!self.settings.ssh_user.is_empty() && !ssh::valid_user(&self.settings.ssh_user));
         let mut rows = vec![];
-        for h in &self.hosts {
+        for h in machines::shown(&self.hosts) {
             for m in h.reading.machines.iter().filter(|m| m.can_ssh()) {
                 let t = self.target(&h.id, m.vmid);
                 let state = t.as_ref().and_then(|t| self.keys.get(t));
@@ -824,7 +875,7 @@ impl App {
                     Some(KeyState::NoAnswer) => (2, "No answer"),
                     None => (3, "Not checked"),
                 };
-                let mut details = t.unwrap_or_else(|| m.guest.address.clone().unwrap_or_default());
+                let mut details = t.unwrap_or_else(|| m.address().unwrap_or_default().to_string());
                 if state == Some(&KeyState::HostChanged) {
                     details += ". Another server answers here now. If you installed it again, Open SSH shows how to forget the old one";
                 }
@@ -884,6 +935,11 @@ impl App {
             }
             Cmd::Read(id, number, r) => self.on_read(id, number, r),
             Cmd::Acted(id, vmid, a, r) => self.on_acted(id, vmid, a, r),
+            Cmd::Known(t, known) => {
+                self.typed_known.insert(t, (known, Instant::now()));
+                self.put_typed();
+                self.show_state();
+            }
             Cmd::KeyChecked(t, state) => {
                 self.checking.retain(|x| x != &t);
                 self.keys.insert(t, state);
@@ -912,11 +968,22 @@ impl App {
             Click::Console(id, vmid) => {
                 if let Some(h) = self.hosts.iter().find(|h| h.id == id) {
                     if let Some(m) = h.machine(vmid).filter(|_| !self.demo) {
-                        let port = if h.address.contains(':') { "" } else { ":8006" };
-                        sys::open_url(&format!("https://{}{port}/?console=kvm&novnc=1&vmid={vmid}&node={}&resize=scale", h.address, m.node));
+                        let address = self.runs.get(&id).map_or(h.address.clone(), |r| r.client.address());
+                        let port = if address.contains(':') { "" } else { ":8006" };
+                        sys::open_url(&format!("https://{address}{port}/?console=kvm&novnc=1&vmid={vmid}&node={}&resize=scale", m.node));
                     }
                 }
                 self.hide_panel();
+            }
+            Click::Address(id, vmid, typed) => {
+                let Some(key) = self.hosts.iter().find(|h| h.id == id).map(|h| h.key(vmid)) else { return };
+                match typed.trim() {
+                    "" => self.settings.addresses.remove(&key),
+                    t => self.settings.addresses.insert(key, t.to_lowercase()),
+                };
+                self.save();
+                self.put_typed();
+                self.show_state();
             }
             Click::ClosePanel => self.hide_panel(),
             Click::OpenMain(page) => self.open_main(page),
@@ -1125,6 +1192,7 @@ fn wire_machines(m: &Machines) {
     m.on_create(|| click(Click::NewMachine));
     m.on_act(|id, vmid, a| click(Click::Act(id.into(), vmid as u32, a)));
     m.on_ssh(|id, vmid| click(Click::Ssh(id.into(), vmid as u32)));
+    m.on_address(|id, vmid, t| click(Click::Address(id.into(), vmid as u32, t.into())));
     m.on_console(|id, vmid| click(Click::Console(id.into(), vmid as u32)));
 }
 

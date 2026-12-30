@@ -5,7 +5,7 @@ use crate::{ConnectionRow, HostRow, IconTile, Look, MachineRow, Machines, MainWi
 use crawlspace::core::appearance::{Appearance, Palette, ThemeMode};
 use crawlspace::core::icon::{icon_style, render_icon, IconStyle, ICONS};
 use crawlspace::core::create::{Place, Plan, Setup, System};
-use crawlspace::core::machines::{overview, size, Dot, Host, Link, Progress};
+use crawlspace::core::machines::{overview, same_as, shown, size, Part, Dot, Host, Link, Progress};
 use crawlspace::net::create::Making;
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedPixelBuffer, SharedString, VecModel};
 
@@ -47,8 +47,8 @@ pub fn set_widget_accent(w: &slint::Window, c: u32) {
     slint::private_unstable_api::re_exports::WindowInner::from_pub(w).context().set_accent_color(rgb(c));
 }
 
-fn host_row(h: &Host) -> HostRow {
-    let machines = h.reading.machines.iter().map(|m| {
+fn host_row(h: &Host, p: Part) -> HostRow {
+    let machines = p.machines.iter().map(|m| {
         let (dot, text) = h.state(m);
         MachineRow {
             vmid: m.vmid as i32,
@@ -57,21 +57,23 @@ fn host_row(h: &Host) -> HostRow {
             state: dot as i32,
             state_text: text.into(),
             running: m.running,
-            usable: h.link == Link::Connected && !h.is_busy(m.vmid),
+            usable: h.usable(m),
             ssh: m.can_ssh(),
             problem: match h.note(m.vmid) {
                 Some(Progress::Failed(a)) => a.failed_text().into(),
                 _ => SharedString::new(),
             },
+            typed: m.typed.as_ref().map(|(t, _)| t.as_str()).unwrap_or_default().into(),
+            about_address: m.about_address().into(),
         }
     });
     HostRow {
         id: h.id.as_str().into(),
-        name: h.name.as_str().into(),
-        summary: h.summary().into(),
-        memory: h.memory_line().into(),
-        failed: matches!(h.link, Link::Failed(_)),
         machines: ModelRc::new(VecModel::from(machines.collect::<Vec<_>>())),
+        name: p.title.into(),
+        summary: p.summary.into(),
+        memory: p.memory.into(),
+        failed: p.failed,
     }
 }
 
@@ -80,9 +82,9 @@ pub fn machines(m: &Machines, hosts: &[Host]) {
     m.set_state(dot as i32);
     m.set_state_text(text.into());
     // the same rows stay in place, so that a click or the keyboard focus is not lost
-    let rows: Vec<HostRow> = hosts.iter().map(host_row).collect();
+    let rows: Vec<HostRow> = shown(hosts).flat_map(|h| h.parts().into_iter().map(move |p| host_row(h, p))).collect();
     let old = m.get_hosts();
-    let same = old.row_count() == rows.len() && old.iter().zip(&rows).all(|(a, b)| a.id == b.id && a.machines.iter().map(|m| m.vmid).eq(b.machines.iter().map(|m| m.vmid)));
+    let same = old.row_count() == rows.len() && old.iter().zip(&rows).all(|(a, b)| a.id == b.id && a.name == b.name && a.machines.iter().map(|m| m.vmid).eq(b.machines.iter().map(|m| m.vmid)));
     if !same {
         m.set_hosts(ModelRc::new(VecModel::from(rows)));
         return;
@@ -108,11 +110,21 @@ pub fn connections(hosts: &[Host], new_certificate: impl Fn(&str) -> bool) -> Mo
             Link::Connected => (Dot::Good, "Connected", ""),
             Link::Failed(why) => (Dot::Problem, "Not connected", why.as_str()),
         };
-        let version = &h.reading.version;
+        let r = &h.reading;
+        let mut details = match (r.version.as_str(), r.nodes.len()) {
+            ("", _) => format!("Proxmox at {}", h.address),
+            (v, 0 | 1) => format!("Proxmox {v} at {}", h.address),
+            (v, n) => format!("Proxmox {v} at {}, with the {n} hosts of cluster {}", h.address, r.cluster),
+        };
+        if let Some(same) = same_as(hosts, h) {
+            details += &format!(". It is the same cluster as {}, so you can remove one of them", same.name);
+        } else if h.link == Link::Connected && !r.instead.is_empty() {
+            details += &format!(". It does not answer, so Crawlspace uses {}", r.instead);
+        }
         ConnectionRow {
             id: h.id.as_str().into(),
             name: h.name.as_str().into(),
-            details: if version.is_empty() { format!("Proxmox at {}", h.address) } else { format!("Proxmox {version} at {}", h.address) }.into(),
+            details: details.into(),
             state: dot as i32,
             state_text: text.into(),
             problem: problem.into(),

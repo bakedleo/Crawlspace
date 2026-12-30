@@ -54,8 +54,8 @@ component ConnectionsPage inherits Page {
     if root.rows.length > 0: Gap { }
     SectionTitle { text: root.editing == "" ? "Add a Proxmox Server" : "Edit " + root.name; }
     SettingCard { icon: Ic.tag; title: "Name"; description: "As you want to see it here"; control-width: 300px; fill: true; LineEdit { accessible-label: "Name"; placeholder-text: "Attic"; text <=> root.name; } }
-    SettingCard { icon: Ic.globe; title: "Address"; description: "LAN address or name of the Proxmox server"; control-width: 300px; fill: true; LineEdit { accessible-label: "Address"; placeholder-text: "192.168.1.10"; text <=> root.address; } }
-    SettingCard { icon: Ic.console; title: "Command for the Server"; description: "Paste it in the server’s Shell on the Proxmox web page. It makes a token with only the needed rights and shows it"; control-width: 180px; Button { text: root.copied ? "Copied" : "Copy Command"; clicked => { root.copy-command(); } } }
+    SettingCard { icon: Ic.globe; title: "Address"; description: "LAN address or name of the Proxmox server. Of a cluster, one host is enough"; control-width: 300px; fill: true; LineEdit { accessible-label: "Address"; placeholder-text: "192.168.1.10"; text <=> root.address; } }
+    SettingCard { icon: Ic.console; title: "Command for the Server"; description: "Paste it in the Shell of that server on the Proxmox web page, once for a whole cluster. It shows a token with only the needed rights"; control-width: 180px; Button { text: root.copied ? "Copied" : "Copy Command"; clicked => { root.copy-command(); } } }
     SettingCard { icon: Ic.key; title: "Token"; description: root.editing == "" ? "The line that the command shows" : "Leave this empty to keep the saved one"; control-width: 300px; fill: true; LineEdit { accessible-label: "Token"; input-type: password; placeholder-text: "crawlspace@pve!app-…"; text <=> root.token; } }
     if root.message != "": Text { text: root.message; color: Look.bad; wrap: word-wrap; }
     HorizontalLayout {

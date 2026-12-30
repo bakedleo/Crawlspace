@@ -1,8 +1,8 @@
 // The machines of the Proxmox servers, on their page and in the tray panel.
-import { Button, ScrollView, Palette } from "std-widgets.slint";
+import { Button, LineEdit, ScrollView, Palette } from "std-widgets.slint";
 import { Look, Icon, Ic, IconButton, Page, Gap, Mid, State, Card, Hint, SectionTitle, StatusDot } from "shared.slint";
 
-export struct MachineRow { vmid: int, name: string, details: string, state: int, state-text: string, running: bool, usable: bool, ssh: bool, problem: string }
+export struct MachineRow { vmid: int, name: string, details: string, state: int, state-text: string, running: bool, usable: bool, ssh: bool, problem: string, typed: string, about-address: string }
 export struct HostRow { id: string, name: string, summary: string, memory: string, failed: bool, machines: [MachineRow] }
 
 // What both windows show, and what a click asks for.
@@ -14,6 +14,8 @@ export global Machines {
     callback act(string, int, int);
     callback ssh(string, int);
     callback console(string, int);
+    // the address typed for a machine
+    callback address(string, int, string);
     // the window for a new machine
     callback create();
 }
@@ -61,6 +63,12 @@ component MachineMore inherits VerticalLayout {
         if root.m.running: Button { text: "Force Stop"; enabled: root.m.usable; clicked => { root.ask = 3; } }
         if !root.m.running: Button { text: "Start"; enabled: root.m.usable; clicked => { Machines.act(root.host, root.m.vmid, 0); } }
         Button { text: root.small ? "Console" : "Open Console"; clicked => { Machines.console(root.host, root.m.vmid); } }
+    }
+    if root.ask == 0 && !root.small: HorizontalLayout {
+        padding-top: 4px;
+        spacing: 12px;
+        LineEdit { width: 240px; accessible-label: "Address for SSH of " + root.m.name; placeholder-text: "Another address for SSH"; text: root.m.typed; edited(t) => { Machines.address(root.host, root.m.vmid, t); } }
+        Text { horizontal-stretch: 1; text: root.m.about-address; font-size: 12px; color: Look.text-dim; vertical-alignment: center; wrap: word-wrap; }
     }
     if root.ask != 0: VerticalLayout {
         spacing: 8px;

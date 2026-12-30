@@ -16,7 +16,7 @@ Planned next: Ubuntu updates and mounted shares, TrueNAS shares, and TrueNAS use
 
 Every build on the [Actions page](https://github.com/bakedleo/Crawlspace/actions) has a file named Crawlspace with the program in it. `crawlspace.exe --demo` shows it with made-up servers and saves nothing.
 
-To use it with your servers, open Connections and press Copy Command. The command makes a Proxmox user and a token with only the rights the app needs. It is written for Proxmox VE 9. After an update of the app, run it again if the app says that a right is missing.
+To use it with your servers, open Connections and press Copy Command. The command makes a Proxmox user and a token with only the rights the app needs. It is written for Proxmox VE 9. A cluster needs the command and the connection only once: the app shows the machines of all its hosts, and goes on through another host when the connected one is off. After an update of the app, run it again if the app says that a right is missing.
 
 Creating Ubuntu machines also needs a storage that may hold system images: on the Proxmox web page, Datacenter > Storage, edit `local` and add Import to its content.
 
@@ -24,6 +24,7 @@ Creating Ubuntu machines also needs a storage that may hold system images: on th
 
 - The token is encrypted for your Windows account, and never written to the log.
 - Processor affinity is the one thing Proxmox lets only root change. The command therefore also adds an SSH key of the app to the server, which can start one small script that sets affinity and nothing else. The key's file is in `%AppData%\Crawlspace`.
+- SSH goes to a machine's name in DNS, if the name leads to the address that Proxmox reports, and otherwise to that address. You can type another address for each machine.
 - A server's certificate is remembered at first contact. If it changes, the app stops and says so.
 - The app never sees the password of a server. When it puts a key there, you type the password into `ssh` itself.
 

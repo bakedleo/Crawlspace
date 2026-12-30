@@ -2,11 +2,13 @@
 //! It signs in with an API token, whose role holds only the rights needed.
 
 use crate::core::create::{Network, Place, Storage};
-use crate::core::machines::{Action, Guest, Machine, Reading};
+use crate::core::machines::{Action, Guest, Machine, Node, Reading};
+use crate::core::settings::Peer;
 use crate::net::tls::{pinned_config, PinState};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -62,7 +64,9 @@ struct Resource {
     node: String,
     status: String,
     storage: String,
-    shared: u8,
+    name: Option<String>,
+    vmid: Option<u32>,
+    template: u8,
     mem: u64,
     maxmem: u64,
     maxcpu: f64,
@@ -89,6 +93,27 @@ struct Volume {
 #[derive(Deserialize)]
 struct Bridge {
     iface: String,
+}
+
+/// One entry of /cluster/status: the cluster itself, or a node. A server on its own has one node.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Member {
+    r#type: String,
+    name: String,
+    ip: Option<String>,
+    online: Option<u8>,
+    quorate: Option<u8>,
+    local: Option<u8>,
+    #[serde(rename = "cluster-id")]
+    id: Option<String>,
+}
+
+/// One entry of /nodes/{node}/certificates/info.
+#[derive(Deserialize)]
+struct Certificate {
+    filename: String,
+    fingerprint: Option<String>,
 }
 
 /// One entry of /nodes/{node}/qemu.
@@ -147,8 +172,32 @@ struct Known {
     asked: std::time::Instant,
 }
 
-pub struct Client {
+/// A way to the server: "host" or "host:port" as in the settings, and the start of its API.
+#[derive(Clone)]
+struct Way {
+    address: String,
     base: String,
+}
+
+impl Way {
+    fn to(address: &str) -> Way {
+        let base = if address.contains(':') { format!("https://{address}/api2/json") } else { format!("https://{address}:8006/api2/json") };
+        Way { address: address.into(), base }
+    }
+
+    fn host(&self) -> &str {
+        self.address.split(':').next().unwrap_or_default()
+    }
+}
+
+/// One server, or one cluster: every host of a cluster answers for all of them, so when one is
+/// off the next one is asked.
+pub struct Client {
+    /// The one from the settings first, then the other hosts of its cluster.
+    ways: Mutex<Vec<Way>>,
+    now: AtomicUsize,
+    peers: Mutex<Vec<Peer>>,
+    peers_read: Mutex<Option<std::time::Instant>>,
     auth: String,
     http: reqwest::Client,
     pins: Arc<Mutex<PinState>>,
@@ -156,13 +205,15 @@ pub struct Client {
 }
 
 impl Client {
-    /// `address` is host or host:port; `pins` holds the certificate seen before, if any.
-    pub fn new(address: &str, token_id: &str, secret: &str, pins: Arc<Mutex<PinState>>) -> Client {
-        let base = if address.contains(':') { format!("https://{address}/api2/json") } else { format!("https://{address}:8006/api2/json") };
-        Client::with_base(base, token_id, secret, pins)
+    /// `address` is host or host:port; `pins` holds the certificate seen before, if any; `peers`
+    /// are the other hosts of the cluster, as known from last time.
+    pub fn new(address: &str, peers: &[Peer], token_id: &str, secret: &str, pins: Arc<Mutex<PinState>>) -> Client {
+        let c = Client::with_ways(vec![Way::to(address)], token_id, secret, pins);
+        c.use_peers(peers.to_vec());
+        c
     }
 
-    fn with_base(base: String, token_id: &str, secret: &str, pins: Arc<Mutex<PinState>>) -> Client {
+    fn with_ways(ways: Vec<Way>, token_id: &str, secret: &str, pins: Arc<Mutex<PinState>>) -> Client {
         let tls = (*pinned_config(pins.clone())).clone();
         let http = reqwest::Client::builder()
             .use_preconfigured_tls(tls)
@@ -172,7 +223,71 @@ impl Client {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("http client");
-        Client { base, auth: format!("PVEAPIToken={token_id}={secret}"), http, pins, guests: Mutex::default() }
+        Client {
+            ways: Mutex::new(ways),
+            now: AtomicUsize::new(0),
+            peers: Mutex::default(),
+            peers_read: Mutex::default(),
+            auth: format!("PVEAPIToken={token_id}={secret}"),
+            http,
+            pins,
+            guests: Mutex::default(),
+        }
+    }
+
+    fn way(&self) -> Way {
+        let ways = self.ways.lock().unwrap();
+        ways[self.now.load(Ordering::Relaxed).min(ways.len() - 1)].clone()
+    }
+
+    /// The address that answers now.
+    pub fn address(&self) -> String {
+        self.way().address
+    }
+
+    /// Takes over the other hosts of the cluster and their certificates.
+    fn use_peers(&self, peers: Vec<Peer>) {
+        let now = self.way();
+        let mut ways = self.ways.lock().unwrap();
+        ways.truncate(1);
+        let mut pins = self.pins.lock().unwrap();
+        for p in &peers {
+            // (the one in use proves itself: its certificate is the pinned one already)
+            if p.address != now.host() {
+                pins.pinned.insert(p.address.clone(), p.fingerprint.clone());
+            }
+            if p.address != ways[0].host() {
+                ways.push(Way::to(&p.address));
+            }
+        }
+        // the list can have another order than before
+        self.now.store(ways.iter().position(|w| w.address == now.address).unwrap_or(0), Ordering::Relaxed);
+        *self.peers.lock().unwrap() = peers;
+    }
+
+    /// Asks for the certificates of the other hosts, over the connection that is trusted already.
+    /// Proxmox renews them now and then, so this is done again every hour.
+    async fn read_peers(&self, nodes: &[Node]) {
+        let known = self.peers.lock().unwrap().clone();
+        let new = nodes.iter().filter(|n| n.online).any(|n| n.address.as_ref().is_some_and(|a| known.iter().all(|p| &p.address != a)));
+        let fresh = self.peers_read.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(if new { 60 } else { 3600 }));
+        if nodes.len() < 2 || fresh {
+            return;
+        }
+        *self.peers_read.lock().unwrap() = Some(std::time::Instant::now());
+        let mut peers = vec![];
+        for n in nodes {
+            let Some(address) = n.address.clone().filter(|a| a.parse::<std::net::Ipv4Addr>().is_ok()) else { continue };
+            let before = known.iter().find(|p| p.address == address).cloned();
+            let all: Vec<Certificate> = if n.online { self.get(&format!("/nodes/{}/certificates/info", n.name)).await.unwrap_or_default() } else { vec![] };
+            // the user's own certificate, if there is one, is what the server shows
+            let one = ["pveproxy-ssl.pem", "pve-ssl.pem"].iter().find_map(|f| all.iter().find(|c| c.filename.ends_with(f)));
+            let fingerprint = one.and_then(|c| c.fingerprint.as_ref()).map(|f| f.replace(':', "").to_lowercase());
+            peers.extend(fingerprint.map(|fingerprint| Peer { name: n.name.clone(), address, fingerprint }).or(before));
+        }
+        if peers != known {
+            self.use_peers(peers);
+        }
     }
 
     async fn send<T: DeserializeOwned>(&self, req: reqwest::RequestBuilder) -> Result<T, Error> {
@@ -207,37 +322,78 @@ impl Client {
     }
 
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
-        self.send(self.http.get(format!("{}{path}", self.base))).await
+        self.send(self.http.get(format!("{}{path}", self.way().base))).await
     }
 
-    /// Reads everything the windows show.
+    /// Reads everything the windows show. When the server does not answer, another host of its
+    /// cluster is asked.
     pub async fn read(&self) -> Result<Reading, Error> {
-        let version: Version = self.get("/version").await?;
-        let all: Vec<Resource> = self.get("/cluster/resources").await?;
-        let mut r = Reading { version: version.version, ..Default::default() };
-        let mut shared = vec![];
-        for x in &all {
-            match x.r#type.as_str() {
-                "node" => {
-                    r.memory_used += x.mem;
-                    r.memory += x.maxmem;
-                }
-                "storage" => {
-                    // storage that several nodes share is listed once for each
-                    if x.shared == 1 {
-                        if shared.contains(&&x.storage) {
-                            continue;
-                        }
-                        shared.push(&x.storage);
-                    }
-                    r.storage_used += x.disk;
-                    r.storage += x.maxdisk;
-                }
-                _ => {}
+        let r = self.read_here().await;
+        let count = self.ways.lock().unwrap().len();
+        if r != Err(Error::NoAnswer) || count < 2 {
+            return r;
+        }
+        let was = self.now.load(Ordering::Relaxed);
+        for i in (1..count).map(|i| (was + i) % count) {
+            self.now.store(i, Ordering::Relaxed);
+            if self.get::<Version>("/version").await.is_ok() {
+                log::info!("another host of the cluster answers");
+                return self.read_here().await;
             }
         }
-        for node in all.iter().filter(|x| x.r#type == "node" && x.status == "online") {
-            let vms: Vec<Vm> = self.get(&format!("/nodes/{}/qemu", node.node)).await?;
+        self.now.store(was, Ordering::Relaxed);
+        r
+    }
+
+    async fn read_here(&self) -> Result<Reading, Error> {
+        let version: Version = self.get("/version").await?;
+        let members: Vec<Member> = self.get("/cluster/status").await?;
+        let all: Vec<Resource> = self.get("/cluster/resources").await?;
+        let cluster = members.iter().find(|m| m.r#type == "cluster");
+        let mut r = Reading {
+            version: version.version,
+            cluster: cluster.map(|c| c.name.clone()).unwrap_or_default(),
+            no_majority: cluster.is_some_and(|c| c.quorate == Some(0)),
+            // (without an id, the cluster's name and hosts tell it from another)
+            id: members.iter().find_map(|m| m.id.clone()).or(cluster.map(|c| {
+                let mut nodes: Vec<&str> = members.iter().filter(|m| m.r#type == "node").map(|m| m.name.as_str()).collect();
+                nodes.sort();
+                format!("{} {}", c.name, nodes.join(" "))
+            })).unwrap_or_default(),
+            ..Default::default()
+        };
+        for m in members.iter().filter(|m| m.r#type == "node") {
+            let mut n = Node { name: m.name.clone(), address: m.ip.clone(), online: m.online != Some(0), ..Default::default() };
+            for x in all.iter().filter(|x| x.node == m.name) {
+                match x.r#type.as_str() {
+                    "node" => (n.memory_used, n.memory) = (x.mem, x.maxmem),
+                    "storage" => {
+                        n.storage_used += x.disk;
+                        n.storage += x.maxdisk;
+                    }
+                    _ => {}
+                }
+            }
+            r.nodes.push(n);
+        }
+        r.nodes.sort_by_cached_key(|n| n.name.to_lowercase());
+        for n in &mut r.nodes {
+            let node = &n.name;
+            let vms = if n.online { self.get::<Vec<Vm>>(&format!("/nodes/{node}/qemu")).await } else { Err(Error::NoAnswer) };
+            let vms = match vms {
+                Ok(v) => v,
+                // one host that is off takes nothing from the others; the cluster still knows its machines
+                Err(Error::NoAnswer) if members.len() > 1 => {
+                    n.online = false;
+                    for x in all.iter().filter(|x| x.r#type == "qemu" && &x.node == node && x.template == 0) {
+                        let Some(vmid) = x.vmid else { continue };
+                        let name = x.name.clone().unwrap_or_else(|| format!("Machine {vmid}"));
+                        r.machines.push(Machine { vmid, node: node.clone(), name, away: true, cpus: x.maxcpu.max(1.0) as u32, memory: x.maxmem, ..Default::default() });
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             for vm in vms {
                 let is_template = matches!(&vm.template, Some(t) if t.as_u64() == Some(1) || t.as_str() == Some("1"));
                 let Some(vmid) = vm.vmid.as_u64().or_else(|| vm.vmid.as_str()?.parse().ok()) else { continue };
@@ -248,16 +404,22 @@ impl Client {
                 let running = vm.status == "running";
                 r.machines.push(Machine {
                     vmid,
-                    node: node.node.clone(),
+                    node: node.clone(),
                     name: vm.name.unwrap_or_else(|| format!("Machine {vmid}")),
                     running,
+                    away: false,
                     cpus: vm.cpus.max(1.0) as u32,
                     memory: vm.maxmem,
-                    guest: self.guest(&node.node, vmid, running, vm.uptime).await,
+                    guest: self.guest(node, vmid, running, vm.uptime).await,
+                    ..Default::default()
                 });
             }
         }
         r.machines.sort_by_cached_key(|m| m.name.to_lowercase());
+        self.read_peers(&r.nodes).await;
+        r.peers = self.peers.lock().unwrap().clone();
+        let here = members.iter().find(|m| m.local == Some(1)).map(|m| m.name.clone()).unwrap_or_default();
+        r.instead = if self.now.load(Ordering::Relaxed) == 0 { String::new() } else { here };
         Ok(r)
     }
 
@@ -311,7 +473,7 @@ impl Client {
     /// Starts something that Proxmox does as a task on the node, and waits until it is done, for
     /// that many seconds at most.
     pub(crate) async fn ask(&self, method: reqwest::Method, node: &str, path: &str, form: &[(&str, String)], limit: u64) -> Result<(), Error> {
-        let mut req = self.http.request(method, format!("{}/nodes/{node}/{path}", self.base));
+        let mut req = self.http.request(method, format!("{}/nodes/{node}/{path}", self.way().base));
         if !form.is_empty() {
             req = req.form(form);
         }
@@ -351,9 +513,9 @@ impl Client {
     /// What each node offers for a new machine. `host` and `name` are those of the connection.
     pub async fn places(&self, host: &str, name: &str) -> Result<Vec<Place>, Error> {
         let all: Vec<Resource> = self.get("/cluster/resources").await?;
-        let nodes: Vec<&Resource> = all.iter().filter(|x| x.r#type == "node" && x.status == "online").collect();
+        let nodes: Vec<&Resource> = all.iter().filter(|x| x.r#type == "node").collect();
         let mut out = vec![];
-        for n in &nodes {
+        for n in nodes.iter().filter(|n| n.status == "online") {
             let node = &n.node;
             let stores: Vec<StorageInfo> = self.get(&format!("/nodes/{node}/storage?enabled=1")).await?;
             let stores: Vec<&StorageInfo> = stores.iter().filter(|s| s.active == 1 && s.enabled == 1).collect();
@@ -374,7 +536,7 @@ impl Client {
             isos.retain(|v| v.to_lowercase().ends_with(".iso"));
             out.push(Place {
                 host: host.into(),
-                label: if nodes.len() == 1 { name.into() } else { format!("{name}, {node}") },
+                label: if nodes.len() == 1 { name.into() } else { node.clone() },
                 node: node.clone(),
                 cpus: n.maxcpu.max(1.0) as u32,
                 memory: n.maxmem,
@@ -459,7 +621,7 @@ pub(crate) mod tests {
                 });
             }
         });
-        Client::with_base(base, "crawlspace@pve!app", "secret", Arc::default())
+        Client::with_ways(vec![Way { address: "test".into(), base }], "crawlspace@pve!app", "secret", Arc::default())
     }
 
     #[tokio::test]
@@ -468,6 +630,13 @@ pub(crate) mod tests {
             assert!(text.to_lowercase().contains("authorization: pveapitoken=crawlspace@pve!app=secret"));
             let body = match line {
                 "GET /version" => r#"{"data":{"version":"9.3.1","release":"9.3"}}"#,
+                "GET /cluster/status" => {
+                    r#"{"data":[{"type":"cluster","name":"home","quorate":1,"cluster-id":"c1","nodes":2},
+                    {"type":"node","name":"b","online":0,"ip":"10.0.0.2","local":0},{"type":"node","name":"a","online":1,"ip":"10.0.0.1","local":1}]}"#
+                }
+                "GET /nodes/a/certificates/info" => {
+                    r#"{"data":[{"filename":"pve-root-ca.pem","fingerprint":"00:00"},{"filename":"pve-ssl.pem","fingerprint":"AB:CD"}]}"#
+                }
                 "GET /cluster/resources" => {
                     r#"{"data":[
                     {"type":"node","node":"a","status":"online","mem":10,"maxmem":100,"disk":1,"maxdisk":2},
@@ -475,6 +644,8 @@ pub(crate) mod tests {
                     {"type":"storage","node":"a","storage":"nas","shared":1,"disk":5,"maxdisk":50},
                     {"type":"storage","node":"b","storage":"nas","shared":1,"disk":5,"maxdisk":50},
                     {"type":"storage","node":"a","storage":"local","shared":0,"disk":1,"maxdisk":7},
+                    {"type":"qemu","node":"b","vmid":201,"name":"old","status":"unknown","template":0},
+                    {"type":"qemu","node":"b","vmid":202,"name":"base","status":"unknown","template":1},
                     {"type":"qemu","node":"a","vmid":101}]}"#
                 }
                 "GET /nodes/a/qemu" => {
@@ -497,12 +668,16 @@ pub(crate) mod tests {
         })
         .await;
         let r = c.read().await.unwrap();
-        assert_eq!((r.version.as_str(), r.memory_used, r.memory, r.storage_used, r.storage), ("9.3.1", 10, 100, 6, 57));
-        assert_eq!(r.machines.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Files", "web"]);
+        assert_eq!((r.version.as_str(), r.cluster.as_str(), r.id.as_str(), r.no_majority), ("9.3.1", "home", "c1", false));
+        let a = &r.nodes[0];
+        assert_eq!((a.name.as_str(), a.online, a.memory_used, a.memory, a.storage_used, a.storage), ("a", true, 10, 100, 6, 57));
+        assert!(!r.nodes[1].online);
+        assert_eq!(r.peers, [Peer { name: "a".into(), address: "10.0.0.1".into(), fingerprint: "abcd".into() }]);
+        assert_eq!(r.machines.iter().map(|m| (m.name.as_str(), m.away)).collect::<Vec<_>>(), [("Files", false), ("old", true), ("web", false)]);
         let m = &r.machines[0];
         assert_eq!((m.vmid, m.running, m.cpus), (101, true, 4));
         assert_eq!(m.guest, Guest { address: Some("192.168.1.31".into()), system: Some("Ubuntu 26.04 LTS".into()), linux: true });
-        assert!(!r.machines[1].running);
+        assert!(!r.machines[2].running);
     }
 
     #[tokio::test]
@@ -530,7 +705,8 @@ pub(crate) mod tests {
         let p = c.places("proxmox-1", "Attic").await.unwrap();
         assert_eq!(p.len(), 1);
         let p = &p[0];
-        assert_eq!((p.label.as_str(), p.cpus, p.memory_free), ("Attic", 16, 90));
+        // a host of a cluster goes by its own name
+        assert_eq!((p.label.as_str(), p.cpus, p.memory_free), ("a", 16, 90));
         assert_eq!(p.storages.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["big", "small"]);
         assert_eq!(p.networks.iter().map(|n| n.label()).collect::<Vec<_>>(), ["vmbr0, VLAN 2", "vmbr1", "vmbr0"]);
         assert_eq!((p.image_storage.as_deref(), p.images.len(), p.isos.len()), (Some("local"), 1, 1));
@@ -559,11 +735,43 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn another_host_of_the_cluster_takes_over() {
+        let c = server(|line, _| {
+            let body = match line {
+                "GET /version" => r#"{"version":"9.3.1"}"#,
+                "GET /cluster/status" => r#"[{"type":"node","name":"b","online":1,"local":1}]"#,
+                _ => "[]",
+            };
+            (200, format!(r#"{{"data":{body}}}"#))
+        })
+        .await;
+        // the first way leads nowhere
+        c.ways.lock().unwrap().insert(0, Way { address: "gone".into(), base: "http://127.0.0.1:1/api2/json".into() });
+        let r = c.read().await.unwrap();
+        assert_eq!((r.instead.as_str(), c.address().as_str()), ("b", "test"));
+    }
+
+    #[test]
+    fn peers_and_their_certificates_are_used() {
+        let pins: Arc<Mutex<PinState>> = Arc::default();
+        pins.lock().unwrap().pinned.insert("10.0.0.1".into(), "mine".into());
+        let peer = |n: &str, f: &str| Peer { name: n.into(), address: format!("10.0.0.{n}"), fingerprint: f.into() };
+        let c = Client::new("10.0.0.1", &[peer("1", "other"), peer("2", "two")], "x", "y", pins.clone());
+        assert_eq!(c.ways.lock().unwrap().iter().map(|w| w.address.clone()).collect::<Vec<_>>(), ["10.0.0.1", "10.0.0.2"]);
+        // nobody changes the pin of the host in use from the side
+        assert_eq!(pins.lock().unwrap().pinned["10.0.0.1"], "mine");
+        assert_eq!(pins.lock().unwrap().pinned["10.0.0.2"], "two");
+        c.now.store(1, Ordering::Relaxed);
+        c.use_peers(vec![peer("1", "renewed"), peer("3", "three"), peer("2", "two")]);
+        assert_eq!((c.address().as_str(), pins.lock().unwrap().pinned["10.0.0.1"].as_str()), ("10.0.0.2", "renewed"));
+    }
+
+    #[tokio::test]
     async fn errors_are_told_apart() {
         for (code, want) in [(401, Error::TokenRefused), (403, Error::NotAllowed), (595, Error::NoAnswer)] {
             assert_eq!(server(move |_, _| (code, String::new())).await.read().await, Err(want));
         }
-        let c = Client::with_base("http://127.0.0.1:1/api2/json".into(), "x", "y", Arc::default());
+        let c = Client::with_ways(vec![Way { address: "test".into(), base: "http://127.0.0.1:1/api2/json".into() }], "x", "y", Arc::default());
         assert_eq!(c.read().await, Err(Error::NoAnswer));
     }
 
@@ -596,7 +804,7 @@ pub(crate) mod tests {
     async fn another_certificate_is_refused_until_it_is_trusted() {
         let pins: Arc<Mutex<PinState>> = Arc::default();
         let ask = |port| {
-            let c = Client::new(&format!("127.0.0.1:{port}"), "crawlspace@pve!app", "secret", pins.clone());
+            let c = Client::new(&format!("127.0.0.1:{port}"), &[], "crawlspace@pve!app", "secret", pins.clone());
             async move { c.get::<Version>("/version").await.map(|v| v.version) }
         };
         let first = tls_server().await;

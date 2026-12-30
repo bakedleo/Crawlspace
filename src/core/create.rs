@@ -1,7 +1,7 @@
 //! A new virtual machine: what a Proxmox node offers, what the user picked, and what that means
 //! for Proxmox and for Ubuntu. The steps are carried out in net/create.rs.
 
-use crate::core::ssh::valid_user;
+use crate::core::ssh::{valid_host, valid_user};
 
 const GB: u64 = 1024 * 1024 * 1024;
 
@@ -166,7 +166,7 @@ impl Plan {
             return Some(format!("There is a machine called {} already.", self.name));
         }
         if place.networks.is_empty() {
-            return Some("This server has no network bridge that Crawlspace may use. On the Connections page copy the command and run it on this server again.".into());
+            return Some("This server has no network bridge that Crawlspace may use. On the Connections page copy the command and run it on this server again, once for a whole cluster.".into());
         }
         let Some(storage) = place.storages.iter().find(|s| s.name == self.storage) else {
             return Some("No storage of this server may hold the disks of machines.".into());
@@ -186,8 +186,11 @@ impl Plan {
         if self.key.is_empty() {
             return Some("This PC has no SSH key yet. Create one on the SSH Keys page first.".into());
         }
-        if self.address.parse::<std::net::Ipv4Addr>().map_or(true, |a| a.is_unspecified() || a.is_loopback() || a.is_multicast() || a.is_broadcast()) {
-            return Some("Type the address you reserved for this machine, such as 192.168.1.23.".into());
+        let ip = self.address.parse::<std::net::Ipv4Addr>();
+        // (what looks like a part of an address is not a name)
+        let numbers = self.address.chars().all(|c| c.is_ascii_digit() || c == '.');
+        if !valid_host(&self.address) || self.address.contains(':') || self.address == "localhost" || ip.as_ref().map_or(numbers, |a| a.is_unspecified() || a.is_loopback() || a.is_multicast() || a.is_broadcast()) {
+            return Some("Type the address you reserved for this machine, such as 192.168.1.23, or its name in DNS.".into());
         }
         self.setup.problem().map(|p| format!("{p} It is on the Ubuntu Servers page."))
     }
@@ -390,6 +393,8 @@ pub(crate) mod tests {
         assert!(bad(|p| p.name = "files".into()).contains("already"));
         assert!(bad(|p| p.disk_gb = 4000).contains("1.5 TB free"));
         assert!(bad(|p| p.address = "192.168.1".into()).contains("reserved"));
+        assert_eq!(Plan { address: "photo-server.home.arpa".into(), ..plan() }.problem(place, &[]), None);
+        assert!(bad(|p| p.address = "-oX".into()).contains("reserved"));
         assert!(bad(|p| p.user = "root".into()).contains("user"));
         assert!(bad(|p| p.key.clear()).contains("SSH key"));
         assert!(bad(|p| p.setup.packages = "curl; reboot".into()).contains("package"));
