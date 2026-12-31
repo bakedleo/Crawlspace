@@ -187,6 +187,7 @@ try {
   Press "Open videos"           # open to the whole network until now
   Choose "Who Can Connect" "{UP}{ENTER}"
   Shot "6-shares-closing"
+  Scroll "Crawlspace" -40 264
   [void](Find "Remove an NFS Share")
   Press "Cancel"
   Press "Open videos"
@@ -260,7 +261,7 @@ try {
   Press "Reset the Permissions"
   Shot "6-people-reset"
   Press "Reset"
-  [void](Find "The permissions of tank/archive on truenas.home.arpa are reset.")
+  [void](Find "The permissions of tank/archive on truenas.home.arpa are reset. TrueNAS has a snapshot from before, with crawlspace-before in its name.")
   Press "OK"
   Press "Virtual Machines"
   Press "Add a Machine on Attic"

@@ -3,6 +3,7 @@
 use crate::core::create::{Setup, WRONG_MACHINE};
 use crate::core::ssh::{self, KeyState};
 use crate::core::ubuntu::*;
+use crate::core::watch::Space;
 use crate::net::create::{talk, Ssh};
 use crate::net::nas::Nas;
 use crate::net::proxmox::{Client, Error};
@@ -99,6 +100,12 @@ fn guard(macs: &[String]) -> String {
 pub async fn compare(a: &Around, target: &str, s: &Share) -> Result<(String, bool), String> {
     a.watch_out().await?;
     compared(&root(a, compare_script(target, s)).await?).ok_or("The server gave an answer that Crawlspace does not understand.".into())
+}
+
+/// The shares and drives of a server now, without a sign of it anywhere.
+pub async fn watch(a: &Around) -> Option<Report> {
+    a.watch_out().await.ok()?;
+    read_report(&root(a, watch_script()).await.ok()?)
 }
 
 /// Does the job and checks the server afterwards. The second is what the check found, if it did.
@@ -328,8 +335,10 @@ pub fn demo(target: &str, setup: &Setup) -> Report {
         }
         (r.auto, r.unused) = (false, 30 << 30);
         (r.system, r.next) = ("Ubuntu 24.04.3 LTS".into(), "26.04.1 LTS".into());
+        r.drives = vec![Space { name: "/".into(), used: 24 << 30, total: 60 << 30 }];
     } else {
         (r.updates, r.security, r.restart) = (Some(0), 0, target.contains("web"));
+        r.drives = vec![Space { name: "/".into(), used: if target.contains("web") { 29 << 30 } else { 9 << 30 }, total: 32 << 30 }];
     }
     r
 }

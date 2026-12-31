@@ -2,6 +2,7 @@
 //! It signs in with an API token, whose role holds only the rights needed.
 
 use crate::core::create::{Network, Place, Storage};
+use crate::core::watch::Space;
 use crate::core::machines::{Action, Guest, Machine, Node, Reading};
 use crate::core::settings::Peer;
 use crate::net::tls::{pinned_config, PinState};
@@ -73,6 +74,8 @@ struct Resource {
     maxcpu: f64,
     disk: u64,
     maxdisk: u64,
+    plugintype: String,
+    shared: u8,
 }
 
 /// A machine or a container, and its network cards.
@@ -463,6 +466,10 @@ impl Client {
                     "storage" => {
                         n.storage_used += x.disk;
                         n.storage += x.maxdisk;
+                        let twice = x.shared == 1 && r.nodes.iter().any(|o: &Node| o.stores.iter().any(|s| s.name == x.storage));
+                        if x.maxdisk > 0 && !twice && !["nfs", "cifs"].contains(&x.plugintype.as_str()) {
+                            n.stores.push(Space { name: x.storage.clone(), used: x.disk, total: x.maxdisk });
+                        }
                     }
                     _ => {}
                 }

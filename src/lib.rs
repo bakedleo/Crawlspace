@@ -15,6 +15,7 @@ pub mod core {
     pub mod ssh;
     pub mod ubuntu;
     pub mod update;
+    pub mod watch;
 }
 
 pub mod net {

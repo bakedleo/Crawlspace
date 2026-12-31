@@ -2,6 +2,7 @@
 //! from one to the other. TrueNAS Scale 25.04 and later.
 
 use super::rights::Level;
+use super::watch::Space;
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 
@@ -91,6 +92,8 @@ pub struct Reading {
     pub on: Vec<String>,
     pub people: Vec<Person>,
     pub pools: Vec<String>,
+    /// How full each pool is. The total is what files can use, without what the drives keep twice.
+    pub space: Vec<Space>,
     /// Who is connected by NFS now: the address, and the path if TrueNAS knows it. It does not for
     /// NFS 4, which is what Ubuntu uses.
     pub guests: Vec<(String, Option<String>)>,
@@ -532,6 +535,7 @@ pub fn demo() -> Reading {
         nfs: vec![nfs(1, "videos"), Nfs { ro: false, networks: vec![], hosts: vec!["media-server.home.arpa".into()], ..nfs(2, "videos") }, nfs(3, "archive")],
         on: vec!["cifs".into(), "nfs".into()],
         pools: vec!["tank".into()],
+        space: vec![Space { name: "tank".into(), used: 4342 << 30, total: 7450 << 30 }],
         keys: String::new(),
         guests: vec![("192.168.1.21".into(), None), ("192.168.1.77".into(), None)],
         people: vec![Person { id: 1, name: "alex".into(), group: "alex".into(), uid: 3101 }, Person { id: 2, name: "media".into(), group: "media".into(), uid: 3102 }],

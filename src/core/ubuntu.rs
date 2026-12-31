@@ -3,6 +3,7 @@
 
 use crate::core::create::Setup;
 use crate::core::ssh::valid_host;
+use crate::core::watch::Space;
 use base64::Engine;
 
 const MARK: &str = "# Crawlspace:";
@@ -24,6 +25,8 @@ pub struct Mount {
     pub read_only: bool,
     /// Under a comment of Crawlspace.
     pub ours: bool,
+    /// Nothing mounts it but a person.
+    pub by_hand: bool,
     pub state: MountState,
 }
 
@@ -67,6 +70,7 @@ pub struct Report {
     pub unused: u64,
     pub fstab: String,
     pub mounts: Vec<Mount>,
+    pub drives: Vec<Space>,
 }
 
 /// Text for the shell in single quotes.
@@ -116,7 +120,19 @@ root=$(findmnt -no SOURCE /)
 if command -v lvs >/dev/null && group=$(lvs --noheadings -o vg_name "$root" 2>/dev/null); then
   echo "unused=$(vgs --noheadings --nosuffix --units b -o vg_free $group 2>/dev/null | tr -d ' ')"
 fi
-echo "fstab=$(base64 -w0 /etc/fstab)"
+@WATCH@echo end=1
+} </dev/null
+"#
+    .replace("@PACKAGES@", &packages.join(" "))
+    .replace("@WATCH@", WATCH)
+}
+
+/// Asks only for the shares and the drives, which is quick. The answer is a report, too.
+pub fn watch_script() -> String {
+    format!("{{\nexport LC_ALL=C\n{WATCH}echo end=1\n}} </dev/null\n")
+}
+
+const WATCH: &str = r#"echo "fstab=$(base64 -w0 /etc/fstab)"
 findmnt --fstab -rn -t nfs,nfs4,cifs -o TARGET | while read -r t; do
   d=$(printf '%b' "$t")
   # (this also makes systemd mount what is only mounted when used)
@@ -126,11 +142,8 @@ findmnt --fstab -rn -t nfs,nfs4,cifs -o TARGET | while read -r t; do
   else s=off; fi
   echo "mount=$s $t"
 done
-echo end=1
-} </dev/null
-"#
-    .replace("@PACKAGES@", &packages.join(" "))
-}
+df -lB1 -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs -x iso9660 -x udf -x vfat --output=used,avail,target 2>/dev/null | tail -n +2 | while read -r u a t; do echo "drive=$u $a $t"; done
+"#;
 
 /// None if the answer is not whole.
 pub fn read_report(text: &str) -> Option<Report> {
@@ -159,6 +172,13 @@ pub fn read_report(text: &str) -> Option<Report> {
             "unused" => r.unused = v.parse().unwrap_or(0),
             "fstab" => r.fstab = String::from_utf8_lossy(&base64::engine::general_purpose::STANDARD.decode(v).ok()?).into_owned(),
             "mount" => states.extend(v.split_once(' ').map(|(s, t)| (t.to_string(), s.to_string()))),
+            "drive" => {
+                let mut p = v.splitn(3, ' ').map(str::trim);
+                if let (Some(Ok(used)), Some(Ok(free)), Some(at)) = (p.next().map(str::parse::<u64>), p.next().map(str::parse::<u64>), p.next()) {
+                    // (what only root may fill is not free)
+                    r.drives.push(Space { name: at.into(), used, total: used + free });
+                }
+            }
             "end" => whole = true,
             _ => {}
         }
@@ -234,6 +254,9 @@ impl Report {
         }
         if !self.dead.is_empty() {
             parts.push(format!("{} gave nothing. If it is a source that you no longer need, take it out of /etc/apt", self.dead.join(" and ")));
+        }
+        if let Some(d) = self.drives.iter().max_by_key(|d| d.percent()).filter(|d| d.percent() >= 70) {
+            parts.push(format!("The drive at {} is {}% full", d.name, d.percent()));
         }
         if self.restart {
             parts.push("A restart finishes the last update".into());
@@ -378,7 +401,7 @@ pub fn mounts(fstab: &str) -> Vec<Mount> {
         let Some((source, target, kind, options)) = fields(line) else { continue };
         if matches!(kind, "nfs" | "nfs4" | "cifs") {
             let ours = i > 0 && lines[i - 1].starts_with(MARK);
-            out.push(Mount { source: source.into(), target: target.into(), kind: kind.into(), read_only: options.split(',').any(|o| o == "ro"), ours, state: MountState::NotMounted });
+            out.push(Mount { source: source.into(), target: target.into(), kind: kind.into(), read_only: options.split(',').any(|o| o == "ro"), ours, by_hand: options.split(',').any(|o| o == "noauto") && !options.contains("x-systemd.automount"), state: MountState::NotMounted });
         }
     }
     out

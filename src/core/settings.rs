@@ -132,6 +132,12 @@ pub struct Settings {
     pub unifi: Option<Unifi>,
     pub truenas: Vec<Truenas>,
     pub open_change: Option<OpenChange>,
+    pub warn: crate::core::watch::Warn,
+    /// What was told already, by Item::key.
+    pub warned: Vec<String>,
+    /// The Ubuntu servers that this PC's key opened, as user@host. Only these are asked in the
+    /// background.
+    pub known_servers: Vec<String>,
     /// The last number that a new person of the TrueNAS servers got.
     pub last_number: i64,
     /// The same for a new group.

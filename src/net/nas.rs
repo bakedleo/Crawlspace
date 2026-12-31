@@ -3,6 +3,7 @@
 
 use crate::core::accounts::Files;
 use crate::core::nas::{SERVERS, changes, has_key, Change, Dataset, Nfs, Person, Reading, Smb, Wish};
+use crate::core::watch::Space;
 use crate::core::rights::{Acl, Group, Level, Member, Rights, Who};
 use crate::net::tls::{pinned_config, PinState};
 use futures_util::{SinkExt, StreamExt};
@@ -339,6 +340,7 @@ struct Row {
     mountpoint: Option<String>,
     locked: Option<bool>,
     used: Value,
+    available: Value,
     service: String,
     state: String,
     username: String,
@@ -357,7 +359,21 @@ struct Row {
     name: String,
 }
 
+/// A property of a dataset that is a number of bytes.
+fn number(v: &Value) -> u64 {
+    v["parsed"].as_u64().or_else(|| v["rawvalue"].as_str()?.parse().ok()).unwrap_or(0)
+}
+
 impl Row {
+    fn dataset(self) -> Dataset {
+        Dataset {
+            id: self.id.as_str().unwrap_or_default().into(),
+            path: self.mountpoint.filter(|m| m.starts_with("/mnt/")).unwrap_or_default().trim_end_matches('/').into(),
+            used: number(&self.used),
+            locked: self.locked == Some(true),
+        }
+    }
+
     /// The name of a group.
     fn title(&self) -> &str {
         if self.name.is_empty() { self.group.as_str().unwrap_or_default() } else { &self.name }
@@ -407,7 +423,11 @@ impl Session {
     async fn read(&mut self, user: &str) -> Said<Reading> {
         let info = self.call("system.info", json!([])).await?;
         let version = info["version"].as_str().unwrap_or_default().trim_start_matches("TrueNAS-").trim_start_matches("SCALE-").to_string();
-        let all = self.datasets().await?;
+        let rows = self.dataset_rows().await?;
+        let mut space: Vec<Space> = rows.iter().filter(|r| r.id.as_str().is_some_and(|id| !id.contains('/') && id != "boot-pool")).map(|r| Space { name: r.id.as_str().unwrap_or_default().into(), used: number(&r.used), total: number(&r.used) + number(&r.available) }).filter(|s| s.total > 0).collect();
+        space.sort_by(|a, b| a.name.cmp(&b.name));
+        space.dedup_by(|a, b| a.name == b.name);
+        let all: Vec<Dataset> = rows.into_iter().map(Row::dataset).collect();
         let mut pools: Vec<String> = all.iter().filter(|d| !d.id.contains('/') && d.id != "boot-pool" && !d.locked).map(|d| d.id.clone()).collect();
         pools.sort();
         pools.dedup();
@@ -436,19 +456,16 @@ impl Session {
             .filter_map(|u| Some(Person { id: u.id.as_i64()?, group: u.group["bsdgrp_group"].as_str().unwrap_or_default().into(), uid: u.uid, name: u.username }))
             .collect();
         people.sort_by_key(|p| p.name.to_lowercase());
-        Ok(Reading { version, datasets, smb, nfs, on, people, pools, keys, guests })
+        Ok(Reading { version, datasets, smb, nfs, on, people, pools, space, keys, guests })
     }
 
     /// All of them, also whole pools and those that TrueNAS made for itself.
     async fn datasets(&mut self) -> Said<Vec<Dataset>> {
-        let rows = self.rows::<Row>("pool.dataset.query", json!([[["type", "=", "FILESYSTEM"]], { "extra": { "flat": true, "retrieve_user_props": false } }])).await?;
-        let one = |r: Row| Dataset {
-            id: r.id.as_str().unwrap_or_default().into(),
-            path: r.mountpoint.filter(|m| m.starts_with("/mnt/")).unwrap_or_default().trim_end_matches('/').into(),
-            used: r.used["parsed"].as_u64().or_else(|| r.used["rawvalue"].as_str()?.parse().ok()).unwrap_or(0),
-            locked: r.locked == Some(true),
-        };
-        Ok(rows.into_iter().map(one).collect())
+        Ok(self.dataset_rows().await?.into_iter().map(Row::dataset).collect())
+    }
+
+    async fn dataset_rows(&mut self) -> Said<Vec<Row>> {
+        self.rows::<Row>("pool.dataset.query", json!([[["type", "=", "FILESYSTEM"]], { "extra": { "flat": true, "retrieve_user_props": false } }])).await
     }
 
     /// Makes the NFS shares of these folders again what they were, so that no server loses its
@@ -1185,7 +1202,7 @@ mod tests {
             "auth.login_ex" => json!({ "response_type": "SUCCESS" }),
             "system.info" => json!({ "version": "TrueNAS-25.10.1" }),
             "pool.dataset.query" => json!([
-                { "id": "tank", "type": "FILESYSTEM", "mountpoint": "/mnt/tank", "used": { "parsed": 9 }, "locked": false },
+                { "id": "tank", "type": "FILESYSTEM", "mountpoint": "/mnt/tank", "used": { "parsed": 9 }, "available": { "rawvalue": "11" }, "locked": false },
                 { "id": "tank/music", "type": "FILESYSTEM", "mountpoint": "/mnt/tank/music", "used": { "parsed": 5, "rawvalue": "5" }, "locked": false },
                 { "id": "tank/secret", "type": "FILESYSTEM", "mountpoint": null, "used": { "rawvalue": "7" }, "locked": true },
                 { "id": "tank/.system", "type": "FILESYSTEM", "mountpoint": "legacy", "used": {}, "locked": false }]),
@@ -1231,7 +1248,7 @@ mod tests {
         })
         .await;
         let r = nas.read().await.unwrap();
-        assert_eq!(r.version, "25.10.1");
+        assert_eq!((r.version.as_str(), &r.space[..]), ("25.10.1", &[Space { name: "tank".into(), used: 9, total: 20 }][..]));
         assert_eq!(r.datasets.iter().map(|d| (d.name(), d.used, d.locked)).collect::<Vec<_>>(), [("music", 5, false), ("secret", 7, true)]);
         assert_eq!((r.on.len(), r.people.len(), r.people[0].group.as_str()), (1, 1, "media"));
         assert_eq!(r.guests, [("192.168.1.8".to_string(), Some("/mnt/tank/music".to_string())), ("192.168.1.9".into(), None)]);
