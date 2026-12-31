@@ -2,8 +2,7 @@
 import { Button, ComboBox, LineEdit, Switch, Palette } from "std-widgets.slint";
 import { Look, Icon, Ic, NavItem, Hint, PageTitle, SectionTitle, SettingCard, CreditCard, Card, StatusDot, Page, Gap, Mid, State, RowCard, EmptyCard, Heading, Nav } from "shared.slint";
 import { Machines, MachinesPage, PanelWindow } from "machines.slint";
-import { UbuntuPage, Servers } from "ubuntu.slint";
-import { UbuntuPage } from "ubuntu.slint";
+import { SetupPage, AddServer, Servers } from "ubuntu.slint";
 export { Servers, ServerRow, ShareRow, SourceRow, DifferenceRow } from "ubuntu.slint";
 import { Shares, SharesPage, NasRow, DatasetRow, ChangeRow, FoundRow } from "shares.slint";
 export { Shares, NasRow, DatasetRow, ChangeRow, FoundRow }
@@ -26,19 +25,13 @@ export { LeftoverRow } from "connections.slint";
 export { Look, Machines, PanelWindow, New, Nav, StepRow, ShareChoice }
 
 export struct IconTile { name: string, image: image }
-export struct SshRow { whole: string, host: string, vmid: int, name: string, details: string, state: int, state-text: string, can-put: bool, can-free: bool }
 
-component KeysPage inherits Rectangle {
-    // the page of the key is open
-    in-out property <bool> key-open;
+// The key with which this PC signs in to the servers.
+component KeyPage inherits Page {
     in property <bool> has-key;
-    in property <string> key-details;
+    in property <string> key-title;
     in property <bool> copied;
-    in-out property <string> user;
-    in property <bool> user-bad;
-    in property <[SshRow]> rows;
-    in property <string> left-out;
-    in property <string> message;
+    in property <string> about;
     in property <bool> private-copied;
     callback make-key();
     // an imported key is in use; and one that was just picked wants its passphrase
@@ -54,97 +47,48 @@ component KeysPage inherits Rectangle {
     callback use-own-key();
     callback copy-key();
     callback copy-private-key();
-    callback user-edited();
-    callback put(string, int);
-    callback check();
-    if !root.key-open: Page {
-        title: "SSH Keys";
-        message: root.message;
-        Heading { text: "This PC"; }
-        if root.has-key: RowCard {
-            icon: Ic.key;
-            title: root.imported ? "Your Imported Key" : "Key for This PC";
-            sub: root.key-details;
-            opens: true;
-            open => { root.key-open = true; }
-            Mid { Button { text: root.copied ? "Copied" : "Copy Public Key"; clicked => { root.copy-key(); } } }
-        }
-        if !root.has-key: RowCard {
-            icon: Ic.key;
-            title: "No Key Yet";
-            sub: "With a key, servers let this PC in without a password. You can also import one of your own";
-            opens: true;
-            open => { root.key-open = true; }
-            Mid { Button { text: "Create Key"; primary: true; clicked => { root.make-key(); } } }
-        }
-        SettingCard {
-            icon: Ic.person;
-            title: "User on the Servers";
-            description: root.user-bad ? "Use small letters, digits, - and _ only." : "The same on every Ubuntu server";
-            control-width: 240px;
-            fill: true;
-            LineEdit { accessible-label: "User on the Servers"; placeholder-text: "alex"; text <=> root.user; edited => { root.user-edited(); } }
-        }
-        Gap { }
-        Heading { text: "Servers"; hint: "Put Key on Server also lets this user use sudo there without a password"; Mid { Button { text: "Check Now"; enabled: root.has-key && root.user != "" && !root.user-bad; clicked => { root.check(); } } } }
-        if root.rows.length == 0: EmptyCard { icon: Ic.server; title: "No Server Yet"; sub: "Running Linux machines whose guest agent answers appear here"; }
-        for r in root.rows: RowCard {
-            icon: Ic.server;
-            title: r.name;
-            sub: r.details;
-            state: r.state;
-            state-text: r.state-text;
-            buttons: 218px;
-            if r.can-put: Mid { Button { text: "Put Key on Server"; clicked => { root.put(r.host, r.vmid); } } }
-            if r.can-free: Mid { Button { text: "Set Up Sudo"; clicked => { root.put(r.host, r.vmid); } } }
-            Mid { Button { text: "Open SSH"; enabled: root.user != "" && !root.user-bad; clicked => { Machines.ssh(r.host, r.vmid); } } }
-        }
-        if root.left-out != "": Hint { text: "Running machines that are not in this list:\n" + root.left-out; }
+    of: "Standard Setup";
+    title: root.key-title;
+    back => { root.passphrase = ""; root.cancel-import(); Servers.opened = "setup"; }
+    dirty: root.locked && root.passphrase != "";
+    message: root.import-bad ? root.import-message : root.about;
+    if root.has-key: RowCard {
+        icon: Ic.key;
+        title: "Public Key";
+        sub: "For servers. It is no secret";
+        Mid { Button { text: root.copied ? "Copied" : "Copy"; accessible-label: "Copy This Public Key"; clicked => { root.copy-key(); } } }
     }
-    if root.key-open: Page {
-        of: "SSH Keys";
-        title: root.imported ? "Your Imported Key" : "Key for This PC";
-        back => { root.passphrase = ""; root.cancel-import(); root.key-open = false; }
-        dirty: root.locked && root.passphrase != "";
-        message: root.import-bad ? root.import-message : root.message;
-        if root.has-key: RowCard {
-            icon: Ic.key;
-            title: "Public Key";
-            sub: "For servers. It is no secret";
-            Mid { Button { text: root.copied ? "Copied" : "Copy"; accessible-label: "Copy This Public Key"; clicked => { root.copy-key(); } } }
-        }
-        if !root.has-key: RowCard { icon: Ic.key; title: "No Key Yet"; sub: "Make one, or import your own below"; Mid { Button { text: "Create Key"; primary: true; clicked => { root.make-key(); } } } }
-        if root.has-key: RowCard {
-            icon: Ic.lock;
-            title: "Private Key";
-            sub: root.private-copied ? "Paste it in your password manager now. It leaves the clipboard after a minute" : "Whoever has it can sign in to all your servers. Copy it only to keep it in a password manager";
-            Mid { Button { text: root.private-copied ? "Copied" : "Copy"; accessible-label: "Copy Private Key"; clicked => { root.copy-private-key(); } } }
-        }
-        Gap { }
-        Heading { text: "Another Key"; }
-        RowCard {
-            icon: Ic.key;
-            title: "Import a Key";
-            sub: "A private key of your own, such as one from your password manager. The PC’s present key stays";
-            Mid { Button { text: "Choose File"; clicked => { root.import-file(); } } }
-            Mid { Button { text: "Paste"; accessible-label: "Paste Key"; clicked => { root.import-paste(); } } }
-        }
-        if root.locked: SettingCard {
-            icon: Ic.lock;
-            title: "Passphrase of the Key";
-            description: "Crawlspace signs in by itself, so it keeps its copy without the passphrase. Only your Windows account can read it";
-            control-width: 340px;
-            fill: true;
-            HorizontalLayout {
-                spacing: 8px;
-                LineEdit { horizontal-stretch: 1; min-width: 60px; accessible-label: "Passphrase"; input-type: password; text <=> root.passphrase; }
-                Button { text: "Import"; primary: true; clicked => { root.unlock(root.passphrase); root.passphrase = ""; } }
-                Button { text: "Cancel"; clicked => { root.passphrase = ""; root.cancel-import(); } }
-            }
-        }
-        if root.import-message != "" && !root.import-bad: Hint { text: root.import-message; }
-        if root.imported: RowCard { icon: Ic.restart; title: "Go Back to the PC’s Own Key"; sub: "The imported one is no longer used"; Mid { Button { text: "Use the PC’s Own Key"; clicked => { root.use-own-key(); } } } }
+    if !root.has-key: RowCard { icon: Ic.key; title: "No Key Yet"; sub: "Make one, or import your own below"; Mid { Button { text: "Create Key"; primary: true; clicked => { root.make-key(); } } } }
+    if root.has-key: RowCard {
+        icon: Ic.lock;
+        title: "Private Key";
+        sub: root.private-copied ? "Paste it in your password manager now. It leaves the clipboard after a minute" : "Whoever has it can sign in to all your servers. Copy it only to keep it in a password manager";
+        Mid { Button { text: root.private-copied ? "Copied" : "Copy"; accessible-label: "Copy Private Key"; clicked => { root.copy-private-key(); } } }
     }
+    Gap { }
+    Heading { text: "Another Key"; }
+    RowCard {
+        icon: Ic.key;
+        title: "Import a Key";
+        sub: "A private key of your own, such as one from your password manager. The PC’s present key stays";
+        Mid { Button { text: "Choose File"; clicked => { root.import-file(); } } }
+        Mid { Button { text: "Paste"; accessible-label: "Paste Key"; clicked => { root.import-paste(); } } }
+    }
+    if root.locked: SettingCard {
+        icon: Ic.lock;
+        title: "Passphrase of the Key";
+        description: "Crawlspace signs in by itself, so it keeps its copy without the passphrase. Only your Windows account can read it";
+        control-width: 340px;
+        fill: true;
+        HorizontalLayout {
+            spacing: 8px;
+            LineEdit { horizontal-stretch: 1; min-width: 60px; accessible-label: "Passphrase"; input-type: password; text <=> root.passphrase; }
+            Button { text: "Import"; primary: true; clicked => { root.unlock(root.passphrase); root.passphrase = ""; } }
+            Button { text: "Cancel"; clicked => { root.passphrase = ""; root.cancel-import(); } }
+        }
+    }
+    if root.import-message != "" && !root.import-bad: Hint { text: root.import-message; }
+    if root.imported: RowCard { icon: Ic.restart; title: "Go Back to the PC’s Own Key"; sub: "The imported one is no longer used"; Mid { Button { text: "Use the PC’s Own Key"; clicked => { root.use-own-key(); } } } }
 }
 
 component AppearancePage inherits Page {
@@ -280,7 +224,7 @@ export component MainWindow inherits Window {
     min-width: 780px;
     min-height: 480px;
     background: Look.page;
-    // 0 machines, 1 SSH keys, 2 connections, 3 general, 4 appearance, 5 about, 6 Ubuntu servers, 7 shares, 8 users and groups, 9 updates
+    // 0 machines, 2 connections, 3 general, 4 appearance, 5 about, 7 shares, 8 users and groups, 9 updates
     in-out property <int> page <=> Nav.page;
     in property <bool> demo;
     property <int> going <=> Nav.going;
@@ -291,9 +235,12 @@ export component MainWindow inherits Window {
     }
     // the page of a machine, from the list or from the tray panel
     public function visit-machine(key: string) {
-        if (key == root.opened && !New.open) { return; }
+        if (key == root.opened && !New.open && Servers.opened == "") { return; }
         if (Nav.dirty) { Nav.to = 0; Nav.asking = true; return; }
+        if (Machines.selecting) { Machines.select(false); }
         root.ask = 0;
+        Servers.opened = "";
+        Servers.inside = 0;
         New.open = false;
         root.opened = key;
     }
@@ -309,7 +256,7 @@ export component MainWindow inherits Window {
         root.opened = "";
         root.ask = 0;
         New.open = false;
-        root.key-open = false;
+        if (Machines.selecting) { Machines.select(false); }
         if (root.c-form != 0) { root.edit-connection(""); root.c-form = 0; }
         if (Shares.opened != "") { Shares.cancel(); Shares.opened = ""; }
         if (Shares.selecting) { Shares.select(false); }
@@ -323,7 +270,6 @@ export component MainWindow inherits Window {
         Servers.inside = 0;
     }
     in property <string> c-address-was;
-    in-out property <bool> key-open;
     // the machine that is open on the first page
     in-out property <string> opened;
     in-out property <int> ask;
@@ -339,8 +285,6 @@ export component MainWindow inherits Window {
     callback cancel-import();
     callback use-own-key();
     in property <[ConnectionRow]> connections;
-    // machines that are not on the page of the keys, and why
-    in property <string> left-out;
     in-out property <int> c-form;
     in property <ConnectionRow> c-row;
     in-out property <bool> c-replacing;
@@ -374,15 +318,12 @@ export component MainWindow inherits Window {
     in property <bool> key-copied;
     in-out property <string> ssh-user;
     in property <bool> ssh-user-bad;
-    in property <[SshRow]> ssh-rows;
     in property <string> ssh-message;
     in property <bool> private-copied;
     callback copy-private-key();
     callback make-key();
     callback copy-key();
     callback ssh-user-edited();
-    callback put-key(string, int);
-    callback check-keys();
     callback page-shown(int);
     changed page => { root.page-shown(root.page); }
 
@@ -441,11 +382,9 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
-                NavItem { icon: Ic.desktop; text: "Virtual Machines"; selected: root.page == 0; clicked => { root.visit(0); } }
-                NavItem { icon: Ic.server; text: "Ubuntu Servers"; selected: root.page == 6; clicked => { root.visit(6); } }
+                NavItem { icon: Ic.desktop; text: "Machines"; selected: root.page == 0; clicked => { root.visit(0); } }
                 NavItem { icon: Ic.share; text: "Shares"; selected: root.page == 7; clicked => { root.visit(7); } }
                 NavItem { icon: Ic.person; text: "Users and Groups"; selected: root.page == 8; clicked => { root.visit(8); } }
-                NavItem { icon: Ic.key; text: "SSH Keys"; selected: root.page == 1; clicked => { root.visit(1); } }
                 NavItem { icon: Ic.plug; text: "Connections"; selected: root.page == 2; clicked => { root.visit(2); } }
                 NavItem { icon: Ic.gear; text: "General"; selected: root.page == 3; clicked => { root.visit(3); } }
                 NavItem { icon: Ic.color; text: "Appearance"; selected: root.page == 4; clicked => { root.visit(4); } }
@@ -462,17 +401,30 @@ export component MainWindow inherits Window {
         Rectangle {
             horizontal-stretch: 1;
             clip: true;
-            if root.page == 0: MachinesPage { opened <=> root.opened; ask <=> root.ask; connections => { root.go(2); } }
-            if root.page == 1: KeysPage {
-                key-open <=> root.key-open;
-                has-key: root.has-key;
-                key-details: root.key-details;
-                copied: root.key-copied;
+            property <string> key-title: root.key-imported ? "Your Imported Key" : "SSH Key of This PC";
+            if root.page == 0 && Servers.opened == "": MachinesPage { opened <=> root.opened; ask <=> root.ask; connections => { root.go(2); } }
+            if root.page == 0 && Servers.opened == "add": AddServer { }
+            if root.page == 0 && Servers.opened == "setup": SetupPage {
                 user <=> root.ssh-user;
                 user-bad: root.ssh-user-bad;
-                rows: root.ssh-rows;
-                left-out: root.left-out;
-                message: root.ssh-message;
+                has-key: root.has-key;
+                key-title: parent.key-title;
+                key-details: root.key-details;
+                copied: root.key-copied;
+                time-zone <=> root.time-zone;
+                packages <=> root.packages;
+                security-updates <=> root.security-updates;
+                message: root.setup-message != "" ? root.setup-message : root.ssh-message;
+                edited => { root.setup-edited(); }
+                user-edited => { root.ssh-user-edited(); }
+                copy-key => { root.copy-key(); }
+                make-key => { root.make-key(); }
+            }
+            if root.page == 0 && Servers.opened == "key": KeyPage {
+                has-key: root.has-key;
+                key-title: parent.key-title;
+                copied: root.key-copied;
+                about: root.ssh-message;
                 private-copied: root.private-copied;
                 copy-private-key => { root.copy-private-key(); }
                 make-key => { root.make-key(); }
@@ -486,9 +438,6 @@ export component MainWindow inherits Window {
                 cancel-import => { root.cancel-import(); }
                 use-own-key => { root.use-own-key(); }
                 copy-key => { root.copy-key(); }
-                user-edited => { root.ssh-user-edited(); }
-                put(h, m) => { root.put-key(h, m); }
-                check => { root.check-keys(); }
             }
             if root.page == 2: ConnectionsPage {
                 rows: root.connections;
@@ -544,18 +493,6 @@ export component MainWindow inherits Window {
                 tray-preview: root.tray-preview;
                 save-appearance => { root.save-appearance(); }
                 pick-icon(i) => { root.pick-icon(i); }
-            }
-            if root.page == 6: UbuntuPage {
-                user <=> root.ssh-user;
-                user-bad: root.ssh-user-bad;
-                has-key: root.has-key;
-                time-zone <=> root.time-zone;
-                packages <=> root.packages;
-                security-updates <=> root.security-updates;
-                message: root.setup-message;
-                edited => { root.setup-edited(); }
-                user-edited => { root.ssh-user-edited(); }
-                keys => { root.go(1); }
             }
             if root.page == 7: SharesPage { connections => { root.go(2); } }
             if root.page == 8: PeoplePage { connections => { root.go(2); } }

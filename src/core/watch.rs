@@ -95,7 +95,7 @@ pub fn share(on: &str, m: &Mount, w: &Warn) -> Option<Item> {
     let from = m.source.replace(r"\040", " ");
     let (state, text) = match m.state {
         MountState::Mounted => (State::Fine, String::new()),
-        MountState::NotMounted => (State::Bad, format!("{at} should show {from}. Open {on} on the Ubuntu Servers page and press Mount.")),
+        MountState::NotMounted => (State::Bad, format!("{at} should show {from}. Open {on} under Machines and press Mount.")),
         MountState::NoAnswer => (State::Bad, format!("{at} shows {from}, which does not answer. Check that the NAS is on and still lets this server in.")),
     };
     Some(Item { key: format!("share {on} {at}"), state, title: format!("{on} Lost a Share"), text })

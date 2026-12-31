@@ -113,7 +113,7 @@ impl App {
     fn new_key_counts(&mut self) {
         self.keys.clear();
         self.key_error.clear();
-        self.check_keys();
+        self.check_keys(true);
     }
 
     fn say_import(&self, text: &str, bad: bool) {

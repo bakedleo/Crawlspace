@@ -2,7 +2,7 @@
 //! draws the same windows into picture files.
 
 use crawlspace::core::copies::{Copy, Went};
-use crate::{CopyRow, PoolRow, ConnectionRow, DatasetRow, AccountRow, NumberRow, People, PickRow, WhoRow, NasRow, Shares, FirstIp, HostRow, IconTile, Look, MachineRow, Machines, MainWindow, New, StepRow};
+use crate::{BulkRow, CopyRow, PoolRow, ConnectionRow, DatasetRow, AccountRow, NumberRow, People, PickRow, WhoRow, NasRow, Shares, FirstIp, HostRow, IconTile, Look, MachineRow, Machines, MainWindow, New, StepRow};
 use crawlspace::core::appearance::{Appearance, Palette, ThemeMode};
 use crawlspace::core::icon::{icon_style, render_icon, IconStyle, ICONS};
 use crawlspace::core::create::{Place, Plan, Setup, Step, System};
@@ -10,7 +10,8 @@ use crawlspace::core::nas::{Dataset, Reading};
 use crawlspace::core::pattern::Pattern;
 use crawlspace::core::accounts::{self, Account, All};
 use crawlspace::core::rights::{Level, Who};
-use crawlspace::core::machines::{keys_of, overview, shown, size, used, Dot, Host, Link, Part, Progress};
+use crawlspace::core::machines::{keys_of, overview, shown, size, used, Dot, Host, Link, Machine, Part, Progress};
+use crawlspace::core::ssh::KeyState;
 use crawlspace::net::create::Making;
 use std::collections::BTreeMap;
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedPixelBuffer, SharedString, VecModel};
@@ -53,10 +54,66 @@ pub fn set_widget_accent(w: &slint::Window, c: u32) {
     slint::private_unstable_api::re_exports::WindowInner::from_pub(w).context().set_accent_color(rgb(c));
 }
 
-fn host_row(h: &Host, p: Part) -> HostRow {
+/// What the list of the main window knows of a machine besides what Proxmox says.
+#[derive(Default)]
+pub struct Known {
+    /// user@host, if SSH goes there.
+    pub target: String,
+    pub key: Option<KeyState>,
+    /// From its updates: the system, a word with its dot, and what is wrong.
+    pub system: String,
+    pub word: Option<(i32, String)>,
+    pub problem: String,
+    /// A job runs there or waits, so its word comes first.
+    pub busy: bool,
+    pub picked: bool,
+}
+
+/// Puts what is known into the row of a machine that is on and answers.
+fn know(mut r: MachineRow, k: Known) -> MachineRow {
+    r.picked = k.picked;
+    if !k.system.is_empty() {
+        r.system = k.system.into();
+    }
+    let by_key = match k.key {
+        Some(KeyState::NotThere) => Some((3, "No key yet")),
+        Some(KeyState::SudoAsks) => Some((1, "Sudo asks")),
+        Some(KeyState::HostChanged) => Some((2, "Server changed")),
+        Some(KeyState::NoAnswer) => Some((2, "No answer")),
+        Some(KeyState::Works) | None => None,
+    };
+    let word = by_key.filter(|_| !k.busy).map(|(d, t)| (d, t.to_string())).or(k.word);
+    if let Some((dot, text)) = word.filter(|_| r.running && r.state == Dot::Good as i32) {
+        (r.word_state, r.word) = (dot, text.into());
+    }
+    if k.key == Some(KeyState::HostChanged) {
+        r.problem = "Another server answers here now. If you installed it again, Open SSH shows how to forget the old one".into();
+    } else if by_key.is_none() && r.problem.is_empty() {
+        r.problem = k.problem.into();
+    }
+    (r.can_put, r.can_free) = (k.key == Some(KeyState::NotThere), k.key == Some(KeyState::SudoAsks));
+    if !k.target.is_empty() {
+        let how = match k.key {
+            Some(KeyState::Works | KeyState::SudoAsks) => ". The key of this PC works",
+            Some(KeyState::NoAnswer) => ". It does not answer",
+            _ => "",
+        };
+        r.reach = format!("{}{how}", k.target).into();
+    }
+    r
+}
+
+/// A server that is not on Proxmox.
+pub fn own_row(i: usize, name: &str, address: &str, k: Known) -> MachineRow {
+    let r = MachineRow { vmid: i as i32, name: name.into(), system: address.into(), running: true, usable: true, ssh: true, word: "Not checked".into(), word_state: Dot::Idle as i32, reach: address.into(), ..Default::default() };
+    // (nothing else says that it is on)
+    know(MachineRow { state: Dot::Good as i32, ..r }, k)
+}
+
+fn host_row(h: &Host, p: Part, known: &impl Fn(&Host, &Machine) -> Known) -> HostRow {
     let machines = p.machines.iter().map(|m| {
         let (dot, text) = h.state(m);
-        MachineRow {
+        let row = MachineRow {
             vmid: m.vmid as i32,
             name: m.name.as_str().into(),
             details: m.details().into(),
@@ -71,8 +128,13 @@ fn host_row(h: &Host, p: Part) -> HostRow {
                 _ => SharedString::new(),
             },
             typed: m.typed.as_ref().map(|(t, _)| t.as_str()).unwrap_or_default().into(),
-            about_address: m.about_address().into(),
-        }
+            reach: m.reach().trim_end_matches('.').into(),
+            system: m.guest.system.clone().unwrap_or_else(|| m.details()).into(),
+            word: text.into(),
+            word_state: dot as i32,
+            ..Default::default()
+        };
+        know(row, known(h, m))
     });
     HostRow {
         id: h.id.as_str().into(),
@@ -87,15 +149,21 @@ fn host_row(h: &Host, p: Part) -> HostRow {
     }
 }
 
-pub fn machines(m: &Machines, hosts: &[Host]) {
+pub fn machines(m: &Machines, hosts: &[Host], known: impl Fn(&Host, &Machine) -> Known) {
     let (dot, text) = overview(hosts);
     m.set_state(dot as i32);
     m.set_state_text(text.into());
-    let rows: Vec<HostRow> = shown(hosts).flat_map(|h| h.parts().into_iter().map(move |p| host_row(h, p))).collect();
+    let rows: Vec<HostRow> = shown(hosts).flat_map(|h| h.parts().into_iter().map(|p| host_row(h, p, &known)).collect::<Vec<_>>()).collect();
     let keep = |was: &HostRow, new: HostRow| HostRow { machines: renew(&was.machines, new.machines.iter().collect(), |a, b| a.vmid == b.vmid, |_, r| r).unwrap_or(was.machines.clone()), ..new };
     if let Some(all) = renew(&m.get_hosts(), rows, |a, b| a.whole == b.whole && a.name == b.name, keep) {
         m.set_hosts(all);
     }
+}
+
+/// How many are picked, and what can be done with them. The same buttons stay, so that none is
+/// pressed by mistake.
+pub fn bulk(old: &ModelRc<BulkRow>, now: Vec<BulkRow>) -> Option<ModelRc<BulkRow>> {
+    old.iter().ne(now.iter().cloned()).then(|| ModelRc::new(VecModel::from(now)))
 }
 
 /// The pools of one TrueNAS in the panel.

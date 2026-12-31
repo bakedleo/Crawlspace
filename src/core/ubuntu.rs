@@ -264,19 +264,21 @@ impl Report {
         format!("{room}{first} It takes up to an hour and ends with a restart. Settings files that somebody changed stay{others}")
     }
 
-    /// The line under the server's name.
-    pub fn about(&self) -> String {
+    /// The card about its updates: a title, and what else there is to say.
+    pub fn about(&self) -> (String, String) {
         if self.upgrading {
-            return "The upgrade to a new release is running. Don't turn it off".into();
+            return ("Upgrading".into(), "The upgrade to a new release is running. Don't turn it off".into());
         }
-        let mut parts = vec![match (self.updates, self.security) {
-            (None, _) => "The updates could not be listed. Open SSH and run sudo apt upgrade to see why".to_string(),
-            (Some(0), _) => "Up to date".into(),
-            (Some(1), 0) => "1 update".into(),
-            (Some(1), _) => "1 update, for security".into(),
-            (Some(n), 0) => format!("{n} updates"),
-            (Some(n), s) => format!("{n} updates, {s} of them for security"),
-        }];
+        let title = match self.updates {
+            None => "Updates Not Listed".to_string(),
+            Some(0) => "Up to Date".into(),
+            Some(n) => count(n as usize, "Update"),
+        };
+        let mut parts = vec![];
+        if self.updates.is_none() {
+            parts.push("The updates could not be listed. Open SSH and run sudo apt upgrade to see why".into());
+        }
+        parts.extend(for_security(self.updates.unwrap_or(0), self.security));
         if self.stale {
             parts.push("The package lists could not be fetched, so there may be more".into());
         }
@@ -294,8 +296,61 @@ impl Report {
             1 => parts.push("1 share is not mounted".into()),
             n => parts.push(format!("{n} shares are not mounted")),
         }
-        parts.join(". ")
+        (title, parts.join(". "))
     }
+
+    /// In what it differs from the standard setup, in one line.
+    pub fn about_setup(&self, s: &Setup) -> String {
+        let titles: Vec<String> = self.differences(s).iter().map(|d| d.title().to_lowercase().replace("nfs", "NFS")).collect();
+        match titles.len() {
+            0 => "It has all of it".into(),
+            1 => format!("1 thing differs: {}", titles[0]),
+            n => format!("{n} things differ: {}", titles.join(", ")),
+        }
+    }
+
+    /// The package sources besides Ubuntu's own, in one line.
+    pub fn about_sources(&self) -> String {
+        let off = self.from.iter().filter(|s| !s.on).count();
+        let all = self.from.len();
+        let off = match off {
+            0 if all == 1 => "and it is on".to_string(),
+            0 => "and all are on".into(),
+            n if n == all && n == 1 => "and it is off".into(),
+            1 => "1 of them is off".into(),
+            n => format!("{n} of them are off"),
+        };
+        format!("{all} besides Ubuntu's own, {off}")
+    }
+}
+
+/// "1 Update" or "12 Updates".
+fn count(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
+fn for_security(updates: u32, security: u32) -> Option<String> {
+    Some(match (updates, security) {
+        (0, _) | (_, 0) => return None,
+        (1, _) => "It is for security".into(),
+        (n, s) if s >= n => "All of them for security".into(),
+        (_, s) => format!("{s} of them for security"),
+    })
+}
+
+/// The card above the machines, for all servers of which something is known: a title and a line.
+pub fn summary(all: &[&Report]) -> (String, String) {
+    let sum = |f: fn(&Report) -> u32| all.iter().map(|r| f(r)).sum::<u32>();
+    let updates = sum(|r| r.updates.unwrap_or(0));
+    let on = all.iter().filter(|r| r.updates > Some(0)).count();
+    let title = if updates == 0 { "No Updates".into() } else { format!("{} on {}", count(updates as usize, "Update"), count(on, "Server")) };
+    let mut parts: Vec<String> = for_security(updates, sum(|r| r.security)).into_iter().collect();
+    match all.iter().filter(|r| r.restart).count() {
+        0 => {}
+        1 => parts.push("1 server needs a restart to finish the last ones".into()),
+        n => parts.push(format!("{n} servers need a restart to finish the last ones")),
+    }
+    (title, parts.join(". "))
 }
 
 impl Difference {
@@ -789,7 +844,7 @@ mkdir -p "$t"; timeout -k 2 60 mount "$t" >&2 || exit 32
 /// What the exit codes of the scripts above mean.
 pub fn why(code: Option<i32>) -> &'static str {
     match code {
-        Some(255) | None => "The server does not answer over SSH. Check that it is on, and that this PC may sign in to it on the SSH Keys page.",
+        Some(255) | None => "The server does not answer over SSH. Check that it is on, and that this PC may sign in to it: Machines shows whether its key is there.",
         Some(UPDATE_RUNS) => "An update is running on this server already.",
         Some(crate::core::create::WRONG_MACHINE) => "Another server answers at this DNS name, so nothing was done there. Correct the name on the page of the machine.",
         Some(41) => "Ubuntu's own program for this is not on the server. Install ubuntu-release-upgrader-core and try again.",
@@ -802,7 +857,7 @@ pub fn why(code: Option<i32>) -> &'static str {
         Some(36) => "The NAS did not give the new share, so the old one is back. Check that the NAS allows this server.",
         Some(37) => "The NAS did not give the new share. The old line is back in fstab, but that share could not be mounted again either.",
         Some(39) => "Its line is back in fstab, but the share could not be mounted. Press Mount on the page of the server.",
-        Some(45) => "Ubuntu does not know this time zone. Correct it under Standard Setup on the Ubuntu Servers page. It looks like America/New_York, with the same capitals.",
+        Some(45) => "Ubuntu does not know this time zone. Correct it under Machines, Standard Setup. It looks like America/New_York, with the same capitals.",
         Some(42) => "It has nothing for this release of Ubuntu yet, so it stays off.",
         Some(43) => "The list of sources changed in the meantime. Press Check Now and try again.",
         Some(44) => "Its key does not fit any more, so it stays off. The website of the program says how to add the source again.",
@@ -856,7 +911,13 @@ mod tests {
     fn reads_the_answer() {
         let text = format!("system=Ubuntu 24.04.3 LTS\nid=ubuntu\nupdates=23\nsecurity=4\nnfs=1\nvm=1\nzone=Etc/UTC\nmissing=htop\nunused=32212254720\nrestart=1\nfstab={}\nmount=dead /mnt/old-nas\nend=1\n", packed(FSTAB));
         let r = read_report(&text).unwrap();
-        assert_eq!(r.about(), "23 updates, 4 of them for security. A restart finishes the last update. 1 share is not mounted");
+        assert_eq!(r.about(), ("23 Updates".into(), "4 of them for security. A restart finishes the last update. 1 share is not mounted".into()));
+        let one = Report { updates: Some(1), security: 1, ..Default::default() };
+        assert_eq!(one.about(), ("1 Update".into(), "It is for security".into()));
+        assert_eq!(Report { updates: Some(0), ..Default::default() }.about(), ("Up to Date".into(), String::new()));
+        assert_eq!(summary(&[&r, &one]), ("24 Updates on 2 Servers".into(), "5 of them for security. 1 server needs a restart to finish the last ones".into()));
+        assert_eq!(summary(&[&one]), ("1 Update on 1 Server".into(), "It is for security".into()));
+        assert_eq!(summary(&[&Report { updates: Some(0), ..Default::default() }]), ("No Updates".into(), String::new()));
         assert_eq!(r.mounts[0].state, MountState::NoAnswer);
         let s = Setup { time_zone: "Europe/Amsterdam".into(), packages: "htop".into(), security_updates: true };
         assert_eq!(
