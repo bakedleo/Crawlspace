@@ -3,6 +3,7 @@
 pub mod core {
     pub mod accounts;
     pub mod appearance;
+    pub mod apps;
     pub mod copies;
     pub mod create;
     pub mod icon;

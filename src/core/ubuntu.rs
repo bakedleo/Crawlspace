@@ -1,6 +1,7 @@
 //! What Crawlspace asks and does on an Ubuntu server: updates, the standard setup, and the shares
 //! in /etc/fstab. Here are the scripts and what their answers mean; net/ubuntu.rs runs them.
 
+use crate::core::apps::{self, App};
 use crate::core::create::{zone_now, Setup};
 use crate::core::ssh::valid_host;
 use crate::core::watch::Space;
@@ -76,12 +77,14 @@ pub struct Report {
     pub fstab: String,
     pub mounts: Vec<Mount>,
     pub drives: Vec<Space>,
+    /// What runs on it that Ubuntu did not bring. None if that is not known.
+    pub apps: Option<Vec<App>>,
     /// Something about the last job that is good to know.
     pub note: String,
 }
 
 /// Text for the shell in single quotes.
-fn quoted(s: &str) -> String {
+pub(crate) fn quoted(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
@@ -131,10 +134,14 @@ fi
 [ "$ID" = ubuntu ] && {
 @SOURCES@
 }
+command -v python3 >/dev/null && {
+@APPS@
+}
 @WATCH@echo end=1
 } </dev/null
 "#
     .replace("@SOURCES@", &sources("list"))
+    .replace("@APPS@", &apps::list_script())
     .replace("@PACKAGES@", &packages.join(" "))
     .replace("@WATCH@", &format!("{MOUNTED}\n{WATCH}"))
 }
@@ -160,7 +167,7 @@ df -lB1 -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs -x iso9660 -x ud
 /// None if the answer is not whole.
 pub fn read_report(text: &str) -> Option<Report> {
     let mut r = Report::default();
-    let (mut states, mut whole) = (vec![], false);
+    let (mut states, mut found, mut whole) = (vec![], vec![], false);
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
         let v = v.trim();
@@ -193,10 +200,13 @@ pub fn read_report(text: &str) -> Option<Report> {
                     r.drives.push(Space { name: at.into(), used, total: used + free });
                 }
             }
+            "app" => found.extend(apps::read(v)),
+            "apps" => r.apps = Some(std::mem::take(&mut found)),
             "end" => whole = true,
             _ => {}
         }
     }
+    r.apps.iter_mut().for_each(|a| apps::sort(a));
     r.mounts = mounts(&r.fstab);
     for m in &mut r.mounts {
         m.state = match states.iter().find(|(t, _)| *t == m.target || unescaped(t) == unescaped(&m.target)).map(|(_, s)| s.as_str()) {
@@ -861,6 +871,9 @@ pub fn why(code: Option<i32>) -> &'static str {
         Some(42) => "It has nothing for this release of Ubuntu yet, so it stays off.",
         Some(43) => "The list of sources changed in the meantime. Press Check Now and try again.",
         Some(44) => "Its key does not fit any more, so it stays off. The website of the program says how to add the source again.",
+        Some(50) => "It started, but ended again. Its line under Apps shows what it wrote last.",
+        Some(51) => "It is not on the server any more.",
+        Some(52) => "The server could not do that. Logs on the About page say why.",
         Some(38) => "This server may not look into the new share.",
         _ => "It did not work. Logs on the About page say why.",
     }

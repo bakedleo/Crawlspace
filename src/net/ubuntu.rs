@@ -1,5 +1,6 @@
 //! Looks after an Ubuntu server over SSH, and takes a snapshot on Proxmox before updates.
 
+use crate::core::apps::{self, App, Kind, Power};
 use crate::core::create::{Setup, WRONG_MACHINE};
 use crate::core::ssh::{self, KeyState};
 use crate::core::ubuntu::*;
@@ -37,6 +38,8 @@ pub enum Job {
     PutBack(String, String),
     /// This folder shows another share from now on.
     Replace(String, Share),
+    /// Starts, stops or restarts what Ubuntu did not bring, by its id.
+    App(Kind, String, Power),
 }
 
 impl Job {
@@ -54,6 +57,7 @@ impl Job {
             Job::Remove(t) => format!("Removing {t}…"),
             Job::PutBack(t, _) => format!("Putting {t} back…"),
             Job::Replace(t, _) => format!("Changing {t}…"),
+            Job::App(kind, id, power) => power.busy(apps::name(id, *kind)),
         }
     }
 }
@@ -124,7 +128,14 @@ pub async fn watch(a: &Around) -> Option<Report> {
     read_report(&root(a, watch_script()).await.ok()?)
 }
 
-/// Does the job and checks the server afterwards. The second is what the check found, if it did.
+/// What runs on a server now that Ubuntu did not bring, without a sign of it anywhere.
+pub async fn apps(a: &Around) -> Option<Vec<App>> {
+    a.watch_out().await.ok()?;
+    apps::read_list(&root(a, apps::list_script()).await.ok()?)
+}
+
+/// Does the job and checks the server afterwards. After a job on an app it only looks at the apps,
+/// so the report has nothing else then. The second is what the check found, if it did.
 pub async fn run(job: Job, a: &Around, say: impl Fn(Told) + Send + Sync) -> (Result<(), String>, Option<Report>) {
     let done = match a.watch_out().await {
         // (a check changes nothing)
@@ -141,6 +152,10 @@ pub async fn run(job: Job, a: &Around, say: impl Fn(Told) + Send + Sync) -> (Res
         if job == Job::Check || why == crate::core::ubuntu::why(None) {
             return (done, None);
         }
+    }
+    if let Job::App(..) = job {
+        let report = apps(a).await.map(|apps| Report { apps: Some(apps), ..Default::default() });
+        return (done, report);
     }
     if job != Job::Check {
         say(Told::Step(Job::Check.busy()));
@@ -185,6 +200,7 @@ async fn act(job: &Job, a: &Around, say: &(impl Fn(Told) + Send + Sync)) -> Resu
             }
             script
         }
+        Job::App(kind, id, power) => apps::power_script(*kind, id, *power),
         Job::Mount(t) => mount_script(t),
         // (it can be there again)
         Job::PutBack(t, _) if a.fstab.lines().any(|l| mounts(l).iter().any(|m| m.target == *t)) => mount_script(t),
@@ -426,12 +442,25 @@ pub fn demo(target: &str, setup: &Setup) -> Report {
             Source { id: "a2".into(), site: "packages.example.com/apt".into(), suites: "noble".into(), on: false, by_upgrade: false },
         ];
         r.sources = vec!["download.docker.com/linux/ubuntu".into()];
+        r.apps = Some(made_up_apps());
         r.drives = vec![Space { name: "/".into(), used: 24 << 30, total: 60 << 30 }];
     } else {
         (r.updates, r.security, r.restart) = (Some(0), 0, target.contains("web"));
+        r.apps = Some(vec![]);
         r.drives = vec![Space { name: "/".into(), used: if target.contains("web") { 29 << 30 } else { 9 << 30 }, total: 32 << 30 }];
     }
     r
+}
+
+fn made_up_apps() -> Vec<App> {
+    let app = |kind, id: &str, about: &str, state| App { kind, id: id.into(), about: about.into(), state, boot: true, why: String::new(), group: String::new(), vanishes: false, sick: false };
+    vec![
+        app(Kind::Service, "jellyfin.service", "Jellyfin Media Server", apps::State::On),
+        App { group: "photos".into(), ..app(Kind::Container, "photos-database", "postgres:17", apps::State::On) },
+        App { group: "photos".into(), ..app(Kind::Container, "photos-web", "example/photos:2", apps::State::On) },
+        App { why: "The port 8989 is in use".into(), ..app(Kind::Service, "sonarr.service", "Sonarr Daemon", apps::State::Failed) },
+        App { boot: false, ..app(Kind::Container, "speedtest", "example/speedtest", apps::State::Off) },
+    ]
 }
 
 /// The demo: how far a job is after a while.
@@ -468,6 +497,9 @@ pub fn made_up(r: &mut Report, job: &Job, setup: &Setup) {
         }
         Job::TurnOn(id, _) => r.from.iter_mut().filter(|s| s.id == *id).for_each(|s| s.on = true),
         Job::Restart => r.restart = false,
+        Job::App(kind, id, power) => r.apps.iter_mut().flatten().filter(|a| a.kind == *kind && a.id == *id).for_each(|a| {
+            a.state = if *power == Power::Stop { apps::State::Off } else { apps::State::On };
+        }),
         Job::Upgrade(to) => {
             (r.system, r.updates, r.security, r.restart) = (format!("Ubuntu {to}"), Some(0), 0, false);
             r.next.clear();
@@ -583,6 +615,31 @@ mod tests {
         let shell = Arc::new(Shell::default());
         assert!(run(Job::Remove("/".into()), &around(&shell, None), |_| {}).await.0.is_err());
         assert_eq!(shell.ran.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_job_on_an_app_only_looks_at_the_apps() {
+        struct Apps(Mutex<Vec<String>>, i32);
+        impl Ssh for Apps {
+            fn run(&self, _: &[String], input: &str) -> std::io::Result<Said> {
+                self.0.lock().unwrap().push(input.lines().next().unwrap_or_default().into());
+                let list = input.starts_with("python3 -I - list ");
+                let output = if list { "app={\"kind\":\"service\",\"id\":\"x.service\",\"about\":\"X\",\"state\":\"failed\",\"boot\":true,\"why\":\"\"}\napps=1\n".into() } else { String::new() };
+                Ok(Said { code: Some(if list { 0 } else { self.1 }), messages: String::new(), output })
+            }
+            fn known(&self, _: &str) -> bool {
+                true
+            }
+            fn forget(&self, _: &str) {}
+        }
+        for (code, good) in [(0, true), (50, false)] {
+            let shell = Arc::new(Apps(Mutex::default(), code));
+            let a = Around { ssh: shell.clone(), ..around(&Arc::default(), None) };
+            let (done, report) = run(Job::App(Kind::Service, "x.service".into(), Power::Start), &a, |_| {}).await;
+            // (what it looks like now is told also when it failed)
+            assert_eq!((done.is_ok(), report.unwrap().apps.unwrap().len()), (good, 1));
+            assert_eq!(*shell.0.lock().unwrap(), ["python3 -I - start service 'x.service' <<'CRAWLSPACE'", "python3 -I - list <<'CRAWLSPACE'"]);
+        }
     }
 
     /// A server on its way to the next release, by the scripts that it gets.

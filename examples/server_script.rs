@@ -1,6 +1,7 @@
 //! Prints a script that Crawlspace runs on an Ubuntu server, to try it on a test machine:
 //!   cargo run --example server_script -- check | ssh test-machine sudo -n bash -s
 //! With an answer of "check" in a file: add, remove, replace, apply.
+use crawlspace::core::apps::{list_script, power_script, Kind, Power};
 use crawlspace::core::create::Setup;
 use crawlspace::core::ubuntu::*;
 
@@ -11,6 +12,11 @@ fn main() {
     let report = |file: &str| read_report(&std::fs::read_to_string(file).unwrap()).expect("not a whole answer");
     let script = match a[..] {
         ["check"] => check_script(&setup.packages),
+        ["apps"] => list_script(),
+        [what @ ("start" | "stop" | "restart"), kind, id] => {
+            let power = [Power::Start, Power::Stop, Power::Restart].into_iter().find(|p| p.word().eq_ignore_ascii_case(what)).unwrap();
+            power_script(if kind == "container" { Kind::Container } else { Kind::Service }, id, power)
+        }
         ["update"] => update_script(false, false),
         ["upgrade"] => upgrade_script(),
         ["state"] => UPGRADE_STATE.into(),

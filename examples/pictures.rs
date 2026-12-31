@@ -155,6 +155,14 @@ fn servers(w: &MainWindow, name: &str) {
         SourceRow { id: "1".into(), site: "download.docker.com/linux/ubuntu".into(), about: "noble. Its updates come with the others".into(), state: 0, state_text: "On".into(), on: true },
         SourceRow { id: "2".into(), site: "packages.example.com/apt".into(), about: "noble. The upgrade turned it off, and it could not be turned on for this release yet. Each check tries again".into(), state: 1, state_text: "Off".into(), on: false },
     ];
+    let app = |container, name: &str, about: &str, state, text: &str| AppRow { id: name.into(), container, name: name.into(), about: about.into(), state, state_text: text.into(), first: if state == 3 { "Start" } else { "Restart" }.into(), second: if state == 3 { "" } else { "Stop" }.into() };
+    let apps = vec![
+        app(false, "jellyfin", "Jellyfin Media Server", 0, "Running"),
+        app(true, "photos-database", "Container of postgres:17. Part of photos", 0, "Running"),
+        app(true, "photos-web", "Container of example/photos:2. Part of photos", 0, "Running"),
+        app(false, "sonarr", "Sonarr Daemon. It ended with: The port 8989 is in use", 2, "Problem"),
+        app(true, "speedtest", "Container of example/speedtest. Stays off when the server restarts", 3, "Off"),
+    ];
     let differences = vec![DifferenceRow { title: "Time zone".into(), change: "Etc/UTC becomes Europe/Amsterdam".into() }];
     g.set_known(!["machine-off", "machine-delete", "machine-windows", "machine-key"].contains(&name));
     let all = ServerRow {
@@ -173,7 +181,7 @@ fn servers(w: &MainWindow, name: &str) {
         checked: true,
         action: "Update Now".into(),
         fstab: "UUID=1 / ext4 defaults 0 1\n# Crawlspace: videos\ntruenas.home.arpa:/mnt/tank/videos /mnt/videos nfs4 ro,nofail,_netdev 0 0".into(),
-        shares: ModelRc::new(VecModel::from(shares)), differences: ModelRc::new(VecModel::from(differences)), next: "26.04.1 LTS".into(), about_next: "First a snapshot, then all updates. It takes up to an hour and ends with a restart. Settings files that somebody changed stay. Ubuntu turns off the sources that are not its own: download.docker.com/linux/ubuntu. Crawlspace turns each one on again afterwards, if it has something for the new release".into(), sources: ModelRc::new(VecModel::from(sources)), last: "Last Update".into(), last_about: "Today 15:20, took 4 minutes. 23 packages updated, 1 new. 1 changed settings file kept".into(), last_kept: "/etc/ssh/sshd_config".into(), last_packages: "New\nlinux-image-6.8.0-91-generic  6.8.0-91.92\n\nUpdated\ncurl  8.5.0-2ubuntu10.6 to 8.5.0-2ubuntu10.7\nopenssh-server  1:9.6p1-3ubuntu13.13 to 1:9.6p1-3ubuntu13.14".into(),
+        shares: ModelRc::new(VecModel::from(shares)), differences: ModelRc::new(VecModel::from(differences)), next: "26.04.1 LTS".into(), about_next: "First a snapshot, then all updates. It takes up to an hour and ends with a restart. Settings files that somebody changed stay. Ubuntu turns off the sources that are not its own: download.docker.com/linux/ubuntu. Crawlspace turns each one on again afterwards, if it has something for the new release".into(), sources: ModelRc::new(VecModel::from(sources)), apps_known: true, apps: ModelRc::new(VecModel::from(apps)), last: "Last Update".into(), last_about: "Today 15:20, took 4 minutes. 23 packages updated, 1 new. 1 changed settings file kept".into(), last_kept: "/etc/ssh/sshd_config".into(), last_packages: "New\nlinux-image-6.8.0-91-generic  6.8.0-91.92\n\nUpdated\ncurl  8.5.0-2ubuntu10.6 to 8.5.0-2ubuntu10.7\nopenssh-server  1:9.6p1-3ubuntu13.13 to 1:9.6p1-3ubuntu13.14".into(),
         ..Default::default()
     };
     g.set_now(match name {
@@ -449,7 +457,7 @@ fn main() {
             ("machines-small", 0, &hosts, "", 0, 780, 480),
             ("machines-select", 0, &hosts, "", 0, 1040, 760),
             ("machines-problem", 0, &broken, "", 0, 1040, 760),
-            ("machine", 0, &hosts, "attic/101", 0, 1040, 1150),
+            ("machine", 0, &hosts, "attic/101", 0, 1040, 1600),
             ("machine-small", 0, &hosts, "attic/101", 0, 780, 480),
             ("machine-off", 0, &hosts, "attic/103", 0, 1040, 600),
             ("machine-windows", 0, &hosts, "attic/104", 0, 1040, 600),

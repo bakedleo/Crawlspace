@@ -182,6 +182,12 @@ try {
   Press "Back"
   [void](Find "Restart media-server")
   Shot "6-ubuntu-server"
+  Reach "Stop jellyfin"         # an app of the server: off, and on again
+  Press "Stop jellyfin"
+  [void](Find "Start jellyfin" 40)
+  Shot "6-ubuntu-server-apps"
+  Press "Start jellyfin"
+  [void](Find "Stop jellyfin" 40)
   Press "Mount a Share"
   Choose "Share" "{DOWN}{ENTER}"       # the first one that it does not have yet
   Shot "6-ubuntu-server-pick"

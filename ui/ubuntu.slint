@@ -2,6 +2,7 @@
 // that all of them get.
 import { Button, ComboBox, LineEdit, Switch } from "std-widgets.slint";
 import { Look, Ic, Page, Gap, Mid, Hint, SectionTitle, SettingCard, RowCard, AskRow, EndCard, EmptyCard, Heading } from "shared.slint";
+import { AppRow, AppList } from "apps.slint";
 
 // question: asked before it is removed
 export struct ShareRow { source: string, target: string, state: int, state-text: string, question: string, can-mount: bool }
@@ -23,6 +24,8 @@ export struct ServerRow {
     next: string, about-next: string,
     shares: [ShareRow], differences: [DifferenceRow], about-setup: string, fstab: string,
     sources: [SourceRow], about-sources: string,
+    // apps-known: the server said which there are
+    apps-known: bool, apps: [AppRow],
     // how far updates or an upgrade are, with the last lines of the log, or ""
     doing: string, log: string,
     // "Last Update", "Last Upgrade" or "", and what it did
@@ -111,6 +114,7 @@ export component UbuntuPart inherits VerticalLayout {
     }
     if root.r.checked: RowCard { icon: Ic.gear; title: "Standard Setup"; sub: root.r.about-setup; opens: root.r.differences.length > 0; open => { Servers.inside = 20; } }
     if root.r.doing == "" && root.r.last != "": RowCard { icon: Ic.check; title: root.r.last; sub: root.r.last-about; opens: true; open => { Servers.inside = 4; } }
+    if root.r.checked && root.r.apps-known: AppList { host: root.r.host; vmid: root.r.vmid; ready: !root.r.busy; apps: root.r.apps; }
     if root.r.checked: Gap { }
     if root.r.checked: Heading { text: "Shares"; hint: "Mounted now and at each start"; add: "Add"; label: "Mount a Share"; ready: !root.r.busy; act => { Servers.open-mount(root.r.host, root.r.vmid); } }
     if root.r.checked: VerticalLayout {

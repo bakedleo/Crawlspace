@@ -2,7 +2,8 @@
 //! them.
 
 use super::*;
-use crate::{BulkRow, DifferenceRow, ServerRow, Servers, ShareChoice, ShareRow, SourceRow};
+use crate::{AppRow, Apps, BulkRow, DifferenceRow, ServerRow, Servers, ShareChoice, ShareRow, SourceRow};
+use crawlspace::core::apps::{Kind, Power, State};
 use crawlspace::core::settings::{NasShare, Server};
 use crawlspace::core::ubuntu::{folder_for, summary as ubuntu_summary, MountState, Report, Share};
 use std::collections::BTreeSet;
@@ -25,6 +26,8 @@ pub struct Care {
     /// How far the updates or the upgrade are that run now.
     doing: Option<Progress>,
     problem: String,
+    /// The apps are being looked at.
+    looking: bool,
 }
 
 impl Care {
@@ -42,6 +45,8 @@ pub enum News {
     Done(Job, Result<(), String>, Option<Box<Report>>),
     /// What a comparison of the open share with this one found.
     Compared(String, Result<(String, bool), String>),
+    /// The apps as they are now, if the server said.
+    Apps(Option<Vec<crawlspace::core::apps::App>>),
 }
 
 /// An Ubuntu server: where it comes from, its name, and user@host.
@@ -106,6 +111,7 @@ impl App {
         g.set_now(ServerRow {
             shares: view::renew(&was.shares, new.shares.iter().collect(), |a, b| a.target == b.target, |_, r| r).unwrap_or(was.shares.clone()),
             sources: view::renew(&was.sources, new.sources.iter().collect(), |a, b| a.site == b.site && a.id == b.id, |_, r| r).unwrap_or(was.sources.clone()),
+            apps: view::renew(&was.apps, new.apps.iter().collect(), |a, b| a.id == b.id && a.container == b.container, |_, r| r).unwrap_or(was.apps.clone()),
             differences: view::renew(&was.differences, new.differences.iter().collect(), |a, b| a.title == b.title, |_, r| r).unwrap_or(was.differences.clone()),
             ..new
         });
@@ -275,6 +281,25 @@ impl App {
             };
             SourceRow { id: f.id.as_str().into(), site: f.site.as_str().into(), about: format!("{}. {about}", f.suites).into(), state, state_text: text.into(), on: f.on }
         };
+        let app = |a: &crawlspace::core::apps::App| {
+            let word = |i| a.powers().get(i).map(|p: &Power| p.word()).unwrap_or_default().into();
+            AppRow {
+                id: a.id.as_str().into(),
+                container: a.kind == Kind::Container,
+                name: a.name().into(),
+                about: a.details().into(),
+                state: match a.state {
+                    State::On if !a.sick => 0,
+                    State::Failed => 2,
+                    State::Off => 3,
+                    _ => 1,
+                },
+                state_text: a.state_text().into(),
+                first: word(0),
+                second: word(1),
+            }
+        };
+        let apps = report.and_then(|r| r.apps.as_ref());
         let last = report.and_then(|r| r.last.as_ref()).filter(|w| w.end > 0);
         ServerRow {
             doing: c.doing.as_ref().map(|p| p.step.as_str()).unwrap_or_default().into(),
@@ -285,6 +310,8 @@ impl App {
             last_log: last.map(|w| w.log.as_str()).unwrap_or_default().into(),
             last_packages: last.map(Work::packages).unwrap_or_default().into(),
             sources: ModelRc::new(VecModel::from(report.map(|r| r.from.iter().map(source).collect::<Vec<_>>()).unwrap_or_default())),
+            apps_known: apps.is_some(),
+            apps: ModelRc::new(VecModel::from(apps.map(|a| a.iter().map(app).collect::<Vec<_>>()).unwrap_or_default())),
             whole: self.whole(&s.id).into(),
             host: s.id.as_str().into(),
             vmid: s.vmid as i32,
@@ -347,6 +374,21 @@ impl App {
             push(Cmd::Care(target, News::Done(job, done, report.map(Box::new))));
         });
         self.show_servers();
+    }
+
+    /// Looks at the apps of the server whose page is open. Its buttons stay as they are meanwhile.
+    fn look_at_apps(&mut self, id: &str, vmid: u32) {
+        let Some(target) = self.target(id, vmid) else { return };
+        let Some(c) = self.care.get_mut(&target).filter(|c| c.busy.is_none() && !c.looking && c.report.as_ref().is_some_and(|r| r.apps.is_some())) else { return };
+        if self.demo {
+            return;
+        }
+        c.looking = true;
+        let around = self.around(id, vmid, &target, &Job::Check);
+        self.rt.spawn(async move {
+            let apps = ubuntu::apps(&around).await;
+            push(Cmd::Care(target, News::Apps(apps)));
+        });
     }
 
     pub(super) fn around(&self, id: &str, vmid: u32, target: &str, job: &Job) -> Around {
@@ -471,6 +513,21 @@ impl App {
         let c = self.care.entry(target.clone()).or_default();
         match news {
             News::Compared(..) => {}
+            News::Apps(now) => {
+                c.looking = false;
+                // (a job that began meanwhile tells it itself)
+                if let (Some(now), Some(r), None) = (now, &mut c.report, &c.busy) {
+                    r.apps = Some(now);
+                }
+            }
+            News::Done(Job::App(..), done, now) => {
+                c.busy = None;
+                if let (Some(now), Some(r)) = (now, &mut c.report) {
+                    r.apps = now.apps;
+                }
+                c.problem = done.err().unwrap_or_default();
+                self.server_was_busy(&target);
+            }
             News::Busy(Told::Step(s)) => (c.busy, c.doing) = (Some(s), None),
             News::Busy(Told::Progress(p)) => c.doing = Some(p),
             News::Done(job, done, report) => {
@@ -653,6 +710,12 @@ impl App {
                 };
                 self.start_job(&id, vmid, job);
             }
+            ServerClick::App(id, vmid, container, app, action) => {
+                if let Some(power) = Power::of(&action) {
+                    self.start_job(&id, vmid, Job::App(if container { Kind::Container } else { Kind::Service }, app, power));
+                }
+            }
+            ServerClick::LookAtApps(id, vmid) => self.look_at_apps(&id, vmid),
             ServerClick::OpenChange(id, vmid, at) => self.open_change(&id, vmid, &at),
             ServerClick::OpenMount(id, vmid) => self.open_mount(&id, vmid),
             ServerClick::PickedShare(id, vmid) => self.picked_share(&id, vmid),
@@ -843,6 +906,8 @@ pub enum ServerClick {
     Share(String, u32, String, String),
     Apply(String, u32, i32),
     TurnOn(String, u32, String),
+    App(String, u32, bool, String, String),
+    LookAtApps(String, u32),
     Mount(String, u32),
     Forget(i32),
     Snapshots(bool),
@@ -854,6 +919,9 @@ pub fn wire(w: &MainWindow) {
     let g = w.global::<Servers>();
     let send = |c| click(Click::Server(c));
     g.on_check(move |id, vmid| send(ServerClick::Check(id.into(), vmid as u32)));
+    let apps = w.global::<Apps>();
+    apps.on_act(move |id, vmid, container, app, action| send(ServerClick::App(id.into(), vmid as u32, container, app.into(), action.into())));
+    apps.on_look(move |id, vmid| send(ServerClick::LookAtApps(id.into(), vmid as u32)));
     g.on_update_all(move || send(ServerClick::UpdateAll));
     g.on_act(move |id, vmid| send(ServerClick::Act(id.into(), vmid as u32)));
     g.on_upgrade(move |id, vmid| send(ServerClick::Upgrade(id.into(), vmid as u32)));

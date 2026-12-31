@@ -1312,6 +1312,13 @@ impl App {
         }
     }
 
+    /// A job on an app ended. The change of a share could not begin on that server meanwhile.
+    pub fn server_was_busy(&mut self, target: &str) {
+        if self.nas.apply.as_ref().is_some_and(|a| a.waiting.iter().any(|t| t == target)) {
+            self.server_done(target, &Err("It was busy with one of its apps. Try again.".into()));
+        }
+    }
+
     /// Called for every job that ends on a server.
     pub fn server_done(&mut self, target: &str, done: &Result<(), String>) {
         let name = self.servers().into_iter().find(|s| s.target == target).map_or(target.to_string(), |s| s.name);
