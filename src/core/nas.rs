@@ -289,6 +289,12 @@ impl Wish {
             over: None,
         }
     }
+
+    /// Whom the servers are gets the files, where that is not so yet.
+    pub fn grant(&self, d: &Dataset) -> Option<Change> {
+        let (user, group) = self.owner.clone()?;
+        Some(Change::Grant { path: d.path.clone(), user, group, write: self.all == Level::Change || !self.writers.is_empty() })
+    }
 }
 
 /// One call to the NAS.
@@ -370,7 +376,7 @@ pub fn changes(r: &Reading, d: &Dataset, w: &Wish) -> Result<Vec<Change>, &'stat
             let at = out.iter().position(|c| !matches!(c, Change::MakeUser(_))).unwrap_or(out.len());
             out.insert(at, Change::GrantAll { path, user, group, write });
         } else {
-            out.push(Change::Grant { path, user, group, write });
+            out.extend(w.grant(d));
         }
     }
     Ok(out)

@@ -57,10 +57,6 @@ fn level_of(perms: &Value) -> Level {
         None => {}
     }
     let on = |k: &str| perms[k] == true;
-    if perms["EXECUTE"] == false {
-        // (these are the lists of folders, and without this nobody gets into one)
-        return Level::None;
-    }
     if on("WRITE_DATA") || on("WRITE") {
         Level::Change
     } else if on("READ_DATA") || on("READ") {
@@ -105,7 +101,10 @@ impl Acl {
 
     /// What the entries together let one user with one group do.
     fn servers(&self, uid: i64, gid: i64) -> Level {
-        let of = |f: &dyn Fn(&Value) -> bool| self.entries().iter().filter(|e| e["default"] != true && f(e)).map(|e| level_of(&e["perms"])).max();
+        // (who may read a folder but not enter it sees the names in it, and "Permission denied" for
+        // each of them; others are only for what is made in it later)
+        let level = |e: &Value| if e["perms"]["EXECUTE"] == false { Level::None } else { level_of(&e["perms"]) };
+        let of = |f: &dyn Fn(&Value) -> bool| self.entries().iter().filter(|e| e["default"] != true && e["flags"]["INHERIT_ONLY"] != true && f(e)).map(level).max();
         let own = |e: &Value| self.about(e, Who::Servers(uid, gid));
         let group = |e: &Value| self.about(e, Who::Group(gid));
         let all = |e: &Value| self.about(e, Who::Everybody);
@@ -539,6 +538,21 @@ mod tests {
         assert_eq!(Acl { acl: Some(a.with(&[])), ..a.clone() }.level(Who::Group(3001)), Level::Read);
         let deny = Acl { acl: Some(vec![json!({ "tag": "everyone@", "type": "DENY", "perms": {} })]), ..a };
         assert!(deny.problem().is_some());
+    }
+
+    /// Everybody may list the folder but not enter it (drwxrwxr--): the servers get an entry.
+    #[test]
+    fn listing_alone_is_not_enough_for_servers() {
+        let who = Who::Servers(3900, 3900);
+        let new = json!({ "tag": "everyone@", "type": "ALLOW", "perms": { "READ_DATA": true, "WRITE_DATA": false, "EXECUTE": false }, "flags": { "FILE_INHERIT": true, "DIRECTORY_INHERIT": true, "INHERIT_ONLY": false }, "id": null });
+        let old = |tag: &str, all: bool| json!({ "tag": tag, "default": false, "perms": { "READ": true, "WRITE": all, "EXECUTE": all }, "id": null });
+        for (kind, list) in [("NFS4", vec![new]), ("POSIX1E", vec![old("USER_OBJ", true), old("GROUP_OBJ", true), old("OTHER", false)])] {
+            let a = Acl { acltype: kind.into(), uid: Some(3000), gid: Some(3000), acl: Some(list) };
+            assert_eq!((a.level(who), a.level(Who::Everybody)), (Level::None, Level::Read));
+            let b = Acl { acl: Some(a.with(&[(who, Level::Read)])), ..a };
+            assert_eq!(b.level(who), Level::Read);
+            assert!(b.acl.unwrap().iter().any(|e| e["tag"] == "USER" && e["id"] == 3900));
+        }
     }
 
     #[test]

@@ -228,7 +228,9 @@ impl Nas {
         }
         let named = |all: &[String]| all.iter().any(|h| h.eq_ignore_ascii_case(server));
         if w.all == Level::Change || named(&w.writers) || (!write && (w.all == Level::Read || named(&w.readers))) {
-            return Ok(());
+            // (the share lets it in already, and the files may not)
+            let all: Vec<Change> = w.grant(d).into_iter().collect();
+            return if all.is_empty() { Ok(()) } else { self.change(&all, &r.nfs).await.0 };
         }
         if write { &mut w.writers } else { &mut w.readers }.push(server.to_lowercase());
         // (what else could be put right there is not what was asked for)
@@ -1334,15 +1336,15 @@ pub(super) mod tests {
         let (ok, r) = nas.set_up_ssh("ssh-ed25519 AAA me\n").await;
         assert_eq!((ok, r.unwrap().pools), (Ok(()), vec!["tank".to_string()]));
         assert_eq!(nas.set_up_ssh("ssh-rsa BBB me").await.0, Ok(()));
-        // (reading is open to all there)
+        // (the share is open to all there, and the files are not yet)
         assert_eq!(nas.allow("/mnt/tank/music/", "Web.lan", false).await, Ok(()));
         assert_eq!(nas.allow("/mnt/tank/music/", "Web.lan", true).await, Ok(()));
         assert!(nas.allow("/mnt/tank/none", "web.lan", true).await.is_err());
         assert_eq!(nas.make_dataset("tank/new", "SMB").await.0, Ok(()));
         let done = done.lock().unwrap();
-        assert_eq!(done.iter().map(|d| d.0.as_str()).collect::<Vec<_>>(), ["user.update", "service.update", "service.update", "sharing.nfs.create", "filesystem.setacl", "pool.dataset.create"]);
+        assert_eq!(done.iter().map(|d| d.0.as_str()).collect::<Vec<_>>(), ["user.update", "service.update", "service.update", "filesystem.setacl", "sharing.nfs.create", "filesystem.setacl", "pool.dataset.create"]);
         assert_eq!(done[0].1, json!([71, { "sshpubkey": "ssh-rsa BBB other\nssh-ed25519 AAA me" }]));
-        assert_eq!((&done[3].1[0]["hosts"], &done[3].1[0]["ro"], &done[3].1[0]["mapall_user"]), (&json!(["web.lan"]), &json!(false), &json!("media")));
+        assert_eq!((&done[4].1[0]["hosts"], &done[4].1[0]["ro"], &done[4].1[0]["mapall_user"]), (&json!(["web.lan"]), &json!(false), &json!("media")));
     }
 
     /// The top of the dataset lets everybody read, and one folder in it does not.

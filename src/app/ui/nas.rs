@@ -567,7 +567,13 @@ impl App {
             }
         }
         match shares::changes(r, d, &wish) {
-            Ok(c) => p.changes = c,
+            Ok(c) => {
+                p.changes = c;
+                // (the network may be let in by the share already, and not by the files)
+                if !p.on.is_empty() && !p.changes.iter().any(|c| matches!(c, Change::Grant { .. } | Change::GrantAll { .. })) {
+                    p.changes.extend(wish.grant(d));
+                }
+            }
             Err(why) => p.problem = why.into(),
         }
         if self.settings.open_change.is_some() && self.nas.apply.is_none() {
