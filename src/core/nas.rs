@@ -521,7 +521,7 @@ impl Change {
             Change::SetNfs(s) => ("Change the NFS Share".into(), who(s)),
             Change::DropNfs(_) => ("Remove an NFS Share".into(), "The files stay. Servers that have it mounted lose it".into()),
             Change::MakeUser(_) => ("Make a User for the Servers".into(), format!("Named {SERVERS}. All servers use it by NFS, and nobody can sign in with it")),
-            Change::Grant { write, .. } => (format!("Let the Servers {} the Files", if *write { "Read and Change" } else { "Read" }), "Where they can't yet. It counts for the files that are there now, too".into()),
+            Change::Grant { write, .. } => (format!("Let the Servers {} the Files", if *write { "Read and Change" } else { "Read" }), "Where they can't yet. If a folder in it is closed to them, all files get the permissions of the dataset, after a snapshot".into()),
             Change::GrantAll { write, .. } => (format!("Let the Servers {} All the Files", if *write { "Read and Change" } else { "Read" }), "After a snapshot. Every file gets the permissions of the dataset, also what a server wrote as another user".into()),
             Change::Run(s) => (format!("Turn On {}", if *s == "nfs" { "NFS" } else { "SMB" }), "The service, now and at each start of the TrueNAS".into()),
         }

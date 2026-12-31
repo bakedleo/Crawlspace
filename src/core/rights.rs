@@ -57,6 +57,10 @@ fn level_of(perms: &Value) -> Level {
         None => {}
     }
     let on = |k: &str| perms[k] == true;
+    if perms["EXECUTE"] == false {
+        // (these are the lists of folders, and without this nobody gets into one)
+        return Level::None;
+    }
     if on("WRITE_DATA") || on("WRITE") {
         Level::Change
     } else if on("READ_DATA") || on("READ") {

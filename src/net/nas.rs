@@ -581,11 +581,26 @@ impl Session {
             return self.set_acl(path, &acl, &new, true).await;
         }
         let acl = self.acl(path).await?;
-        if acl.level(who) >= need {
+        if acl.level(who) >= need && !self.closed_inside(path, who, need).await? {
             return Ok(());
         }
         self.snapshot(path.strip_prefix("/mnt/").unwrap_or_default(), "before-permissions").await?;
         self.set_acl(path, &acl, &[(who, s.need())], true).await
+    }
+
+    /// Whether one of the folders in a dataset lets them do less than its top does, such as in a
+    /// pool from another TrueNAS. The first ones tell; there can be very many.
+    async fn closed_inside(&mut self, path: &str, who: Who, need: Level) -> Said<bool> {
+        let datasets: Vec<String> = self.datasets().await?.into_iter().map(|d| d.path).collect();
+        let all = self.rows::<Value>("filesystem.listdir", json!([path, [["type", "=", "DIRECTORY"]], { "select": ["path", "type"], "limit": 100 }])).await?;
+        for at in all.iter().filter_map(|e| e["path"].as_str()).filter(|p| !datasets.iter().any(|d| d == p) && !p.ends_with("/.zfs")) {
+            let acl = self.any_acl(at).await?;
+            if !acl.is_off() && acl.level(who) < need {
+                log::info!("a folder in {path} is closed to the servers");
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Also one that is off.
@@ -1328,6 +1343,39 @@ pub(super) mod tests {
         assert_eq!(done.iter().map(|d| d.0.as_str()).collect::<Vec<_>>(), ["user.update", "service.update", "service.update", "sharing.nfs.create", "filesystem.setacl", "pool.dataset.create"]);
         assert_eq!(done[0].1, json!([71, { "sshpubkey": "ssh-rsa BBB other\nssh-ed25519 AAA me" }]));
         assert_eq!((&done[3].1[0]["hosts"], &done[3].1[0]["ro"], &done[3].1[0]["mapall_user"]), (&json!(["web.lan"]), &json!(false), &json!("media")));
+    }
+
+    /// The top of the dataset lets everybody read, and one folder in it does not.
+    #[tokio::test]
+    async fn a_closed_folder_inside_is_opened_too() {
+        for closed in [true, false] {
+            let done: Arc<Mutex<Vec<String>>> = Arc::default();
+            let seen = done.clone();
+            let nas = server(move |method, p| {
+                let read = |on: bool| json!([{ "tag": "everyone@", "type": "ALLOW", "perms": { "BASIC": if on { "READ" } else { "TRAVERSE" } }, "flags": { "BASIC": "INHERIT" }, "id": null }]);
+                Ok(match method {
+                    "user.query" => json!([{ "id": 70, "uid": 3900, "username": "servers", "group": { "bsdgrp_group": "servers" } }]),
+                    "group.query" => json!([{ "id": 40, "gid": 3900, "group": "servers", "name": "servers" }]),
+                    "core.get_jobs" => json!([{ "id": 33, "state": "SUCCESS", "error": null }]),
+                    "filesystem.listdir" => json!([{ "path": "/mnt/tank/music/a", "type": "DIRECTORY" }, { "path": "/mnt/tank/music/b", "type": "DIRECTORY" }]),
+                    "filesystem.getacl" => json!({ "path": p[0], "acltype": "NFS4", "uid": 0, "gid": 0, "acl": read(!closed || p[0] != "/mnt/tank/music/b") }),
+                    "pool.snapshot.create" => {
+                        seen.lock().unwrap().push(method.into());
+                        json!({})
+                    }
+                    "filesystem.setacl" => {
+                        assert_eq!((&p[0]["options"]["recursive"], &p[0]["dacl"][0]["tag"]), (&json!(true), &json!("everyone@")));
+                        seen.lock().unwrap().push(method.into());
+                        json!(33)
+                    }
+                    m => there(m),
+                })
+            })
+            .await;
+            let grant = Change::Grant { path: "/mnt/tank/music".into(), user: "servers".into(), group: "servers".into(), write: false };
+            assert_eq!(nas.change(&[grant], &[]).await.0, Ok(()));
+            assert_eq!(*done.lock().unwrap(), if closed { vec!["pool.snapshot.create", "filesystem.setacl"] } else { vec![] });
+        }
     }
 
     #[tokio::test]
