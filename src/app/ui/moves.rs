@@ -252,6 +252,10 @@ impl App {
     pub fn moved(&mut self, target: &str, job: &Job, done: &Result<(), String>) {
         let Some(m) = self.moves.now.take_if(|m| m.server == target && m.job == *job) else { return };
         self.move_ended(&m, done.clone());
+        let note = self.care.get(target).and_then(Care::report).map(|r| r.note.clone()).unwrap_or_default();
+        if done.is_ok() && !note.is_empty() {
+            self.moves.results[m.line].1 += &format!(". {note}");
+        }
         self.next_move();
     }
 

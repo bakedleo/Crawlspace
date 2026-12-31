@@ -661,8 +661,13 @@ pub fn remove(fstab: &str, target: &str) -> Option<String> {
 /// What to say when the folder of a share that was removed is still there.
 pub fn left_over(answer: &str, target: &str) -> Option<String> {
     let t = unescaped(target);
-    match answer.lines().find_map(|l| l.strip_prefix("left="))?.trim() {
-        "files" => Some(format!("The share is removed, but the folder {t} stays, because it has files of its own on this server. They were hidden under the share. Look at them by SSH before you mount something there again.")),
+    let own: Vec<&str> = answer.lines().filter_map(|l| l.strip_prefix("own=")).collect();
+    let Some(left) = answer.lines().find_map(|l| l.strip_prefix("left=")) else {
+        // (another share is there now)
+        return (!own.is_empty()).then(|| format!("The new share is there. Under it, the folder {t} has files of its own on this server's disk: {}. An app saved them while no share was mounted. They stay, but nobody sees them while the share is there.", own.join(", ")));
+    };
+    match left.trim() {
+        "files" => Some(format!("The share is removed, but the folder {t} stays, because it has files of its own on this server: {}. They were hidden under the share. Look at them by SSH before you mount something there again.", own.join(", "))),
         _ => Some(format!("The share is removed, but the folder {t} stays, because the server still uses it. It is empty, so a new share can go there.")),
     }
 }
@@ -725,6 +730,10 @@ gone() {
   # (first without a look at the folder)
   if [ -n "$a" ]; then lim 5 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$a" $p 2>/dev/null || return 0; fi
   lim 8 stat -t "$1/." 2>/dev/null && return 1
+  [ $? = 124 ] && return 0
+  grep -qi stale "$log" || return 1
+  # (it can be so for a moment after a change on the NAS)
+  sleep 3; lim 8 stat -t "$1/." 2>/dev/null && return 1
   [ $? = 124 ] || grep -qi stale "$log"
 }
 # (-f ends what waits for the NAS, -l takes the folder away at once, -i and -c ask nobody)
@@ -735,6 +744,20 @@ covered() { T=$(printf %s "$1" | sed 's/ /\\040/g') awk '$5 == ENVIRON["T"] { f 
 # (nobody can save anything in it, not even root, so an app does not fill the disk of the server
 # while there is no share. One can still be mounted there)
 shut() { [ -d "$1" ] && ! covered "$1" && [ -z "$(ls -A "$1")" ] && chattr +i "$1" 2>/dev/null; }
+# (what apps made in the folder on the server's own disk while there was no share. Empty folders go,
+# files stay; nothing is touched while anything is mounted there)
+tidy() { [ -d "$1" ] && ! covered "$1" && lim 20 find "$1" -xdev -mindepth 1 -type d -empty -delete; }
+own() { [ -d "$t" ] && ! covered "$t" && ls -A "$t" | head -n 5 | sed 's/^/own=/'; }
+# (whether the same share is there, for "rw" or "ro" alone)
+same() { T=$(printf %s "$t" | sed 's/ /\\040/g') S=$(printf %s "$1" | sed 's/ /\\040/g') awk -v m="$2" '$5 == ENVIRON["T"] { f = 0; for (i = 7; i < NF; i++) if ($i == "-") { split($6, a, ","); split($NF, b, ","); f = $(i + 1) ~ /^nfs4?$/ && $(i + 2) == ENVIRON["S"] && (m == "" || a[1] == m && b[1] == m); break } } END { exit !f }' /proc/self/mountinfo; }
+# (the programs that have something open in it, without a look into the folder itself)
+users() {
+  local l p c
+  for l in /proc/[0-9]*/cwd /proc/[0-9]*/fd/*; do
+    case "$(readlink "$l" 2>/dev/null)" in "$t"|"$t"/*) p=${l#/proc/}; p=/proc/${p%%/*}; c=$(cat $p/comm)
+      case $c in bash|sh|zsh|fish) echo "the terminal of $(stat -c %U $p)" ;; *) echo "$c" ;; esac ;; esac
+  done 2>/dev/null | sort -u | head -n 5 | sed 's/^/busy=/'
+}
 # the other shares that are gone
 others() {
   awk '{ for (i = 7; i < NF; i++) if ($i == "-") { if ($(i + 1) ~ /^(nfs|nfs4|cifs)$/) print $5; break } }' /proc/self/mountinfo | sort -u | while read -r o; do
@@ -773,13 +796,14 @@ if [ $good != 0 ] && [ $good != 124 ] && lim 20 findmnt --verify; then rm -f "$n
     const EMPTY: &str = r#"lim 5 systemctl stop --no-block "$unit"
 if covered "$t"; then echo left=busy
 elif [ -d "$t" ]; then
-  if [ -n "$(ls -A "$t")" ]; then echo left=files
+  tidy "$t"
+  if [ -n "$(ls -A "$t")" ]; then echo left=files; own
   else chattr -i "$t" 2>/dev/null; rmdir "$t" 2>/dev/null || echo left=busy; fi
 fi"#;
     let (before, after) = match change {
         Change::Add => (
             r#"made=0; if [ ! -e "$t" ]; then mkdir -p "$t" || exit 1; made=1; fi
-[ -z "$(ls -A "$t")" ] || exit 34"#
+tidy "$t"; [ -z "$(ls -A "$t")" ] || exit 34"#
                 .to_string(),
             r#"if ! on; then
   journalctl -q -u "$unit" -n 6 -o cat --no-pager >&2
@@ -798,7 +822,7 @@ fi"#
   # (first the share: stopping the automount would take it away also from a program that uses it)
   say "Unmounting it"
   lim 30 umount "$t"; r=$?
-  if mounted "$t"; then [ $r = 124 ] && exit 46; exit 35; fi
+  if mounted "$t"; then [ $r = 124 ] && exit 46; users; exit 35; fi
 fi
 say "Turning off its automatic mount"
 halt"#
@@ -818,7 +842,7 @@ if mounted "$t"; then exit 47; fi
 covered "$t" && lim 10 umount -i -c -l "$t"
 lim 5 systemctl stop --no-block "$unit"
 if covered "$t"; then echo left=busy
-elif [ -d "$t" ] && [ -n "$(ls -A "$t")" ]; then echo left=files
+elif tidy "$t"; [ -d "$t" ] && [ -n "$(ls -A "$t")" ]; then echo left=files; own
 else mkdir -p "$t"; shut "$t"; fi"#
                 .to_string(),
         ),
@@ -829,10 +853,18 @@ lim 5 systemctl is-active -q "$auto" && had=1
 say "Asking its NAS"
 gone "$t" && exit 46"#
                 .to_string(),
-            r#"say "Unmounting the old one"
+            r#"# (the same share for reading or changing: programs can go on using it)
+src=$(printf %s SOURCE | base64 -d); how=MODE
+if same "$src" ""; then
+  say "Switching it over"
+  same "$src" $how || lim 30 mount -i -o remount,$how "$src" "$t"
+  same "$src" $how || lim 30 mount -t nfs -o remount,$how "$src" "$t"
+  if same "$src" $how; then reload; exit 0; fi
+fi
+say "Unmounting the old one"
 if mounted "$t"; then lim 30 umount "$t"; r=$?; fi
-if mounted "$t"; then cp -p /etc/fstab.before-crawlspace /etc/fstab; [ $r = 124 ] && exit 46; exit 35; fi
-halt
+if mounted "$t"; then cp -p /etc/fstab.before-crawlspace /etc/fstab; [ $r = 124 ] && exit 46; users; exit 35; fi
+halt; tidy "$t"; own
 if ! on; then
   journalctl -q -u "$unit" -n 6 -o cat --no-pager >&2
   lim 20 systemctl stop "$auto" "$unit"
@@ -840,7 +872,8 @@ if ! on; then
   if [ $had = 1 ]; then lim 45 systemctl start "$auto" || lim 40 mount "$t" || exit 37; fi
   exit 36
 fi"#
-            .to_string(),
+            .replace("SOURCE", &packed(&source_at(new, target)))
+            .replace("MODE", if is_read_only(new, target) { "ro" } else { "rw" }),
         ),
         Change::ForceReplace => (
             format!(
@@ -856,6 +889,7 @@ lim 10 umount -i -c -l "$d"; rmdir "$d" 2>/dev/null
             r#"say "Taking the old one off"
 detach "$t" -f; halt; detach "$t" -f
 if mounted "$t"; then cp -p /etc/fstab.before-crawlspace /etc/fstab; exit 47; fi
+tidy "$t"; own
 if ! on; then
   journalctl -q -u "$unit" -n 6 -o cat --no-pager >&2
   lim 20 systemctl stop "$auto" "$unit"
@@ -894,6 +928,10 @@ exit 0
 /// What a file mounts at a folder, such as nas:/mnt/tank/my videos.
 fn source_at(fstab: &str, target: &str) -> String {
     fstab.lines().flat_map(mounts).find(|m| m.target == target).map(|m| unescaped(&m.source)).unwrap_or_default()
+}
+
+fn is_read_only(fstab: &str, target: &str) -> bool {
+    fstab.lines().flat_map(mounts).any(|m| m.target == target && m.read_only)
 }
 
 /// After a restart. What is not mounted by then, and would not be when it is
@@ -978,6 +1016,17 @@ on || exit 32
 "#,
         quoted(&unescaped(target))
     )
+}
+
+/// The same with the programs that the script named.
+pub fn why_with(code: Option<i32>, said: &str) -> String {
+    let all: Vec<&str> = said.lines().filter_map(|l| l.strip_prefix("busy=")).collect();
+    let more = match all.iter().any(|p| p.starts_with("the terminal of ")) {
+        _ if code != Some(35) || all.is_empty() => String::new(),
+        true => format!(" It is in use by {}. Leave the folder there with cd, or close that SSH window.", all.join(", ")),
+        false => format!(" It is in use by {}.", all.join(", ")),
+    };
+    format!("{}{more}", why(code))
 }
 
 /// What the exit codes of the scripts above mean.
@@ -1129,7 +1178,15 @@ mod tests {
             std::fs::create_dir_all(at(n)).unwrap();
             fstab += &format!("old:/x/{n} {} nfs defaults 0 0\n", at(n));
             // (nothing listens there)
-            info += &format!("1 1 0:1 / {} rw - nfs4 old:/x/{n} rw,hard{}\n", at(n), if gone { ",addr=127.0.0.1" } else { "" });
+            let how = if name == "same" { "ro" } else { "rw" };
+            info += &format!("1 1 0:1 / {} {how} - nfs4 old:/x/{n} {how},hard{}\n", at(n), if gone { ",addr=127.0.0.1" } else { "" });
+        }
+        if name.starts_with("own") {
+            std::fs::create_dir_all(at("one/empty/deeper")).unwrap();
+            std::fs::create_dir_all(at("one/made/empty")).unwrap();
+            std::fs::write(at("one/made/file"), "x").unwrap();
+        } else if name.starts_with("made") {
+            std::fs::create_dir_all(at("one/empty/deeper")).unwrap();
         }
         let program = |n: &str, text: &str| {
             let text = format!("#!/bin/bash\necho \"{n} $*\" >>{log}\nI={info}\n{text}\n", log = at("log"), info = at("info"));
@@ -1138,7 +1195,7 @@ mod tests {
         };
         program("systemctl", "case \"$*\" in daemon-reload) ! grep -q addr= $I || exec sleep 300 ;; start*) echo \"1 1 0:2 / $(cat $I.t) rw - nfs4 new:/y rw\" >>$I ;; esac");
         program("umount", "case \"$*\" in *-l*) ;; *) ! grep -q \" ${!#} .*addr=\" $I || exec sleep 300 ;; esac; grep -v \" ${!#} \" $I >$I.n; cat $I.n >$I");
-        program("mount", "case \"$*\" in *refused*) echo no >&2; exit 32 ;; -t*) ;; *) echo \"1 1 0:2 / ${!#} rw - nfs4 new:/y rw\" >>$I ;; esac");
+        program("mount", "case \"$*\" in *remount*) sed -i \"s/ ro - \\(.*\\) ro,/ rw - \\1 rw,/\" $I ;; *refused*) echo no >&2; exit 32 ;; -t*) ;; *) echo \"1 1 0:2 / ${!#} rw - nfs4 new:/y rw\" >>$I ;; esac");
         for n in ["chattr", "journalctl", "mount.nfs", "findmnt"] {
             program(n, "");
         }
@@ -1148,7 +1205,7 @@ mod tests {
         std::fs::write(at("fstab"), &fstab).unwrap();
         let one = at("one");
         let new = match to {
-            Some(path) => replace(&fstab, &one, &Share { server: "new".into(), path: path.into(), name: "x".into(), read_only: false }).unwrap(),
+            Some(path) => replace(&fstab, &one, &Share { server: if name == "same" { "old" } else { "new" }.into(), path: path.into(), name: "x".into(), read_only: false }).unwrap(),
             None => remove(&fstab, &one).unwrap(),
         };
         let script = fstab_script(&fstab, &new, change, &one).replace("/etc/fstab", &at("fstab")).replace("/proc/self/mountinfo", &at("info"));
@@ -1178,6 +1235,46 @@ mod tests {
     }
 
     #[test]
+    fn says_who_uses_a_share() {
+        assert_eq!(why_with(Some(35), "step=x\n"), why(Some(35)));
+        assert!(why_with(Some(35), "busy=jellyfin\n").ends_with(" It is in use by jellyfin."));
+        assert!(why_with(Some(35), "busy=sonarr\nbusy=the terminal of alex\n").contains("in use by sonarr, the terminal of alex. Leave the folder"));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn finds_who_uses_a_share() {
+        let d = std::env::temp_dir().join(format!("crawlspace-users-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let mut held = std::process::Command::new("sleep").arg("20").current_dir(&d).spawn().unwrap();
+        let mut shell = std::process::Command::new("bash").args(["-c", "sleep 20; true"]).current_dir(&d).spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let out = std::process::Command::new("bash").args(["-c", &format!("{CAREFUL}\nt={}; users; rm -f \"$log\"", d.to_str().unwrap())]).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        let (_, _) = (held.kill(), shell.kill());
+        let (_, _) = (held.wait(), shell.wait());
+        std::fs::remove_dir_all(d).unwrap();
+        assert!(said.contains("busy=sleep\n") && said.contains("busy=the terminal of "), "{said}");
+    }
+
+    /// An app can have saved in the folder on the server's own disk while there was no share.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn files_under_a_share_stay_and_are_told() {
+        for (name, change, dead) in [("own-force", Change::ForceRemove, true), ("own-clean", Change::Remove, false)] {
+            let (gone, well) = if dead { (&["one"][..], &[][..]) } else { (&[][..], &["one"][..]) };
+            let (code, said, ran, ..) = play(name, change, gone, well, None);
+            assert_eq!((code, said.contains("own=made\n"), said.contains("own=empty"), ran.contains("chattr +i")), (0, true, false, false), "{said}{ran}");
+            assert!(left_over(&said, "/mnt/one").unwrap().contains("files of its own on this server: made."));
+        }
+        let (code, said, ..) = play("own-replace", Change::ForceReplace, &["one"], &[], Some("/y"));
+        assert!(code == 0 && left_over(&said, "/mnt/one").unwrap().starts_with("The new share is there. Under it"), "{said}");
+        // only empty folders: they are gone, and so nothing is told
+        let (code, said, ran, ..) = play("made-force", Change::ForceRemove, &["one"], &[], None);
+        assert_eq!((code, left_over(&said, "/mnt/one"), ran.contains("chattr +i /one")), (0, None, true), "{said}");
+    }
+
+    #[test]
     #[cfg(target_os = "linux")]
     fn a_new_share_is_tried_before_the_old_one_goes() {
         let (code, _, ran, fstab, info) = play("refused", Change::ForceReplace, &["one"], &[], Some("/refused"));
@@ -1186,6 +1283,9 @@ mod tests {
             let (code, _, ran, fstab, info) = play(name, Change::ForceReplace, dead, &[], Some("/y"));
             assert_eq!((code, fstab.contains("new:/y "), fstab.contains("old:/x/one "), info.contains("old:/x/one "), info.contains("/one rw - nfs4 new:/y")), (0, true, false, false, true), "{ran}");
         }
+        // the same one, and now also to change files: whatever uses it can go on
+        let (code, said, ran, fstab, info) = play("same", Change::Replace, &[], &["one"], Some("/x/one"));
+        assert_eq!((code, ran.contains("umount"), said.contains("Switching"), info.contains("rw - nfs4 old:/x/one rw,"), fstab.contains("defaults,_netdev")), (0, false, true, true, true), "{said}{ran}{info}");
         // a share that answers comes off cleanly
         let (code, _, ran, _, info) = play("works", Change::Replace, &[], &["one"], Some("/y"));
         assert_eq!((code, ran.contains("-l"), info.contains("new:/y")), (0, false, true), "{ran}");

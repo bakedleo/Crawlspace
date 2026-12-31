@@ -241,7 +241,7 @@ async fn act(job: &Job, a: &Around, say: &(impl Fn(Told) + Send + Sync)) -> Resu
     say(Told::Step(job.busy()));
     let said = root_steps(a, script, &|s| say(Told::Step(format!("{}: {}{}…", job.busy().trim_end_matches('…'), s[..1].to_lowercase(), &s[1..])))).await?;
     Ok(match job {
-        Job::Remove(t) | Job::ForceRemove(t) => left_over(&said, t).unwrap_or_default(),
+        Job::Remove(t) | Job::ForceRemove(t) | Job::Replace(t, ..) => left_over(&said, t).unwrap_or_default(),
         _ => String::new(),
     })
 }
@@ -328,13 +328,14 @@ fn result(a: &Around, said: crate::net::create::Said) -> Result<String, String> 
         return Ok(said.output);
     }
     log::warn!("{}: {:?} {}", a.target, said.code, said.messages);
+    // (a script can also be told "Permission denied", by a share)
+    let by_ssh = matches!(said.code, Some(255) | None);
     Err(match ssh::key_state(said.code, &said.messages) {
-        KeyState::NotThere => "The key of this PC is not on this server yet. Press Put Key on Server.",
-        KeyState::HostChanged => "Another server answers at this address now. If you installed it again, Open SSH shows how to forget the old one.",
-        _ if said.code == Some(1) && said.messages.contains("sudo") && said.messages.contains("password") => "sudo asks for a password on this server. Press Set Up Sudo.",
-        _ => why(said.code),
-    }
-    .into())
+        KeyState::NotThere if by_ssh => "The key of this PC is not on this server yet. Press Put Key on Server.".into(),
+        KeyState::HostChanged if by_ssh => "Another server answers at this address now. If you installed it again, Open SSH shows how to forget the old one.".into(),
+        _ if said.code == Some(1) && said.messages.contains("sudo") && said.messages.contains("password") => "sudo asks for a password on this server. Press Set Up Sudo.".into(),
+        _ => why_with(said.code, &said.output),
+    })
 }
 
 async fn check(a: &Around) -> Result<Report, String> {

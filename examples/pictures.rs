@@ -606,7 +606,7 @@ fn main() {
                 let g = w.global::<Servers>();
                 g.set_changing("/mnt/old-nas".into());
                 g.set_change_now("old-nas.home.arpa:/volume1/video. Not added by Crawlspace".into());
-                g.set_choices(view::strings(["Pick a share", "truenas.home.arpa:/mnt/tank/videos"].into_iter()));
+                g.set_choices(view::strings(["The same as now", "truenas.home.arpa:/mnt/tank/videos"].into_iter()));
                 g.set_choice(1);
                 g.set_compared("1 of the 12 files and folders at the top are missing in the new share: Holidays.".into());
                 g.set_compared_bad(true);

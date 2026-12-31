@@ -492,12 +492,13 @@ impl App {
         let g = w.global::<Servers>();
         let now = m.source.replace(r"\040", " ");
         let all: Vec<String> = self.nas_shares().iter().map(|s| format!("{}:{}", s.server, s.path)).filter(|s| m.state != MountState::Mounted || !s.eq_ignore_ascii_case(&now)).collect();
-        g.set_choices(view::strings(["Pick a share".to_string()].into_iter().chain(all)));
+        g.set_choices(view::strings(["The same as now".to_string()].into_iter().chain(all)));
         g.set_choice(0);
         g.set_changing(at.into());
         g.set_change_now(format!("{now}{}", if m.ours { "" } else { ". Not added by Crawlspace" }).into());
         g.set_change_question(format!("Take {} off this server?{}", at.replace(r"\040", " "), if m.ours { "" } else { " Crawlspace did not add it." }).into());
         g.set_change_read_only(m.read_only);
+        g.set_change_was_read_only(m.read_only);
         g.set_change_force(false);
         g.set_compared(SharedString::new());
         g.set_share_message(SharedString::new());
@@ -508,7 +509,12 @@ impl App {
     fn new_share(&self) -> Option<(String, Share)> {
         use slint::Model;
         let g = self.main.as_ref()?.global::<Servers>();
-        let picked = g.get_choices().row_data(g.get_choice().max(0) as usize).filter(|_| g.get_choice() > 0)?;
+        // (the first is the one that it has: then only Read Only is another)
+        let picked = match g.get_choice() {
+            1.. => g.get_choices().row_data(g.get_choice() as usize)?,
+            _ if g.get_change_read_only() != g.get_change_was_read_only() => g.get_change_now().trim_end_matches(". Not added by Crawlspace").into(),
+            _ => return None,
+        };
         let (server, path) = picked.split_once(':')?;
         Some((g.get_changing().into(), Share { server: server.into(), path: path.into(), name: "x".into(), read_only: g.get_change_read_only() }))
     }

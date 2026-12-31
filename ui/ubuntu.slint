@@ -68,6 +68,8 @@ export global Servers {
     in-out property <int> choice;
     in-out property <bool> change-read-only;
     in-out property <bool> change-force;
+    // how it is now
+    in property <bool> change-was-read-only;
     // the page of the old shares on all servers: its card, or ""
     in property <string> old-title;
     in property <string> old-about;
@@ -300,16 +302,16 @@ component ChangePage inherits Page {
     title: Servers.changing;
     save: Servers.change-force ? "Force Replace" : "Save";
     save-label: "Save the Change";
-    save-ready: !root.r.busy && Servers.choice > 0;
+    save-ready: !root.r.busy && (Servers.choice > 0 || Servers.change-read-only != Servers.change-was-read-only);
     saved => { Servers.change(root.r.host, root.r.vmid); }
     back => { Servers.inside = 0; }
     message: Servers.share-message;
-    dirty: Servers.choice > 0;
+    dirty: Servers.choice > 0 || Servers.change-read-only != Servers.change-was-read-only;
     note: root.r.busy ? root.r.about-updates : Servers.change-force ? "The new share is tried first. The old one stays if this server can't open it." : "If the new share can't be mounted, the old one comes back.";
     RowCard { icon: Ic.share; title: "Share"; sub: Servers.change-now; }
     Gap { }
     Heading { text: "Another Share for This Folder"; }
-    Hint { text: "The folder on the server stays the same and shows the new share. No files are copied, and the old share stays as it is on its NAS. Restart the programs that use the folder afterwards."; }
+    Hint { text: "The folder on the server stays the same and shows the new share. No files are copied, and the old share stays as it is on its NAS. Restart the programs that use the folder afterwards. To change only Read Only, leave New Share as it is."; }
     SettingCard { icon: Ic.storage; title: "New Share"; description: Servers.choices.length > 1 ? "The datasets of your TrueNAS servers. If NFS is off for one, it is turned on for this server" : "No connected TrueNAS has another dataset"; control-width: 340px; fill: true; ComboBox { accessible-label: "New Share"; model: Servers.choices; current-index <=> Servers.choice; selected => { Servers.compare(root.r.host, root.r.vmid); } } }
     SettingCard { icon: Ic.lock; title: "Read Only"; description: "Off: Crawlspace also lets this server change files on the TrueNAS"; control-width: 80px; Switch { accessible-label: "Read Only"; checked <=> Servers.change-read-only; } }
     SettingCard { icon: Ic.info; title: "Use Force"; description: "For a NAS or share that is gone. The old share comes off without waiting for it. An app that is still writing to it loses what it has not saved"; control-width: 80px; Switch { accessible-label: "Use Force"; checked <=> Servers.change-force; } }
