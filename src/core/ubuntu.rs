@@ -688,8 +688,13 @@ fn line_of(lines: &[&str], target: &str) -> Option<usize> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {
     Add,
+    /// Stops when the share does not answer, or when something uses it.
     Remove,
+    /// Also then: without a wait for the NAS or for whoever uses it.
+    ForceRemove,
     Replace,
+    /// Takes the old one off like `ForceRemove`, once the new one could be opened.
+    ForceReplace,
     /// It was there before, so the line stays also when the share does not answer yet.
     PutBack,
 }
@@ -698,6 +703,54 @@ pub enum Change {
 /// folder itself, and hangs when the NAS is off.
 const MOUNTED: &str = r#"mounted() { T=$(printf %s "$1" | sed 's/ /\\040/g') awk '$5 == ENVIRON["T"] { for (i = 7; i < NF; i++) if ($i == "-") { if ($(i + 1) ~ /^(nfs|nfs4|cifs)$/) f = 1; break } } END { exit !f }' /proc/self/mountinfo; }"#;
 
+/// What a share that is gone can hold up. A program that waits for one can sometimes not even be
+/// ended, so nothing here waits for any longer than it says, and nothing asks systemd while a share
+/// hangs: it looks at each folder in fstab when it reads that again, and takes no SSH meanwhile.
+const CAREFUL: &str = r#"export LC_ALL=C; log=$(mktemp)
+say() { echo "step=$1"; }
+# (its output goes to a file, as ssh waits for whoever has the pipe)
+lim() {
+  local s=$1 n=0 p; shift; : >"$log"; "$@" </dev/null >"$log" 2>&1 & p=$!
+  while kill -0 $p 2>/dev/null; do
+    if [ $n -ge $((s * 10)) ]; then kill -KILL $p 2>/dev/null; echo "no end after $s s: $1" >&2; return 124; fi
+    sleep 0.1; n=$((n + 1))
+  done
+  wait $p; n=$?; [ $n = 0 ] || cat "$log" >&2; return $n
+}
+# (kind and address of what is mounted there)
+from() { T=$(printf %s "$1" | sed 's/ /\\040/g') awk '$5 == ENVIRON["T"] { for (i = 7; i < NF; i++) if ($i == "-") { if ($(i + 1) ~ /^(nfs|nfs4|cifs)$/) { a = ""; n = split($NF, o, ","); for (j = 1; j <= n; j++) if (o[j] ~ /^addr=/) a = substr(o[j], 6); l = $(i + 1) " " a } break } } END { print l }' /proc/self/mountinfo; }
+gone() {
+  local f a p=2049; f=$(from "$1"); [ -n "$f" ] || return 1
+  a=${f#* }; [ "${f%% *}" = cifs ] && p=445
+  # (first without a look at the folder)
+  if [ -n "$a" ]; then lim 5 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$a" $p 2>/dev/null || return 0; fi
+  lim 8 stat -t "$1/." 2>/dev/null && return 1
+  [ $? = 124 ] || grep -qi stale "$log"
+}
+# (-f ends what waits for the NAS, -l takes the folder away at once, -i and -c ask nobody)
+detach() { local n; for n in 1 2 3; do mounted "$1" || return 0; lim 10 umount -i -c $2 -l "$1"; done; ! mounted "$1"; }
+halt() { lim 20 systemctl stop "$auto" && return; lim 5 systemctl kill -s KILL "$unit"; lim 20 systemctl stop "$auto"; }
+# (also by what mounts it when it is used)
+covered() { T=$(printf %s "$1" | sed 's/ /\\040/g') awk '$5 == ENVIRON["T"] { f = 1 } END { exit !f }' /proc/self/mountinfo; }
+# (nobody can save anything in it, not even root, so an app does not fill the disk of the server
+# while there is no share. One can still be mounted there)
+shut() { [ -d "$1" ] && ! covered "$1" && [ -z "$(ls -A "$1")" ] && chattr +i "$1" 2>/dev/null; }
+# the other shares that are gone
+others() {
+  awk '{ for (i = 7; i < NF; i++) if ($i == "-") { if ($(i + 1) ~ /^(nfs|nfs4|cifs)$/) print $5; break } }' /proc/self/mountinfo | sort -u | while read -r o; do
+    o=$(printf '%b' "$o"); [ "$o" = "$t" ] || ! gone "$o" || printf '%s\n' "$o"
+  done
+}
+# (systemd looks at the folder of each share then, and takes no SSH while one of them hangs)
+reload() { say "Looking at the other shares"; [ -z "$(others)" ] || return 1; say "Telling the system about it"; lim 100 systemctl daemon-reload; }
+# (without systemd until the next change or start, if it can't be told)
+on() {
+  if reload; then say "Mounting it"; mkdir -p "$t"; lim 45 systemctl start "$auto" && lim 40 stat -t "$t/." && mounted "$t" && return
+  else say "Mounting it"; mkdir -p "$t"; fi
+  mounted "$t" || lim 60 mount "$t"; mounted "$t"
+}
+back() { cp -p /etc/fstab.before-crawlspace /etc/fstab; reload; }"#;
+
 /// Installs what mounts NFS shares, where it is missing.
 const NFS: &str = r#"if ! command -v mount.nfs >/dev/null; then
   export DEBIAN_FRONTEND=noninteractive; apt="apt-get -q -y -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=4 -o DPkg::Lock::Timeout=300"
@@ -705,58 +758,111 @@ const NFS: &str = r#"if ! command -v mount.nfs >/dev/null; then
 fi"#;
 
 /// Replaces /etc/fstab if it is still `old`. The file is checked first, the one before is kept as
-/// /etc/fstab.before-crawlspace, and put back when the share can't be mounted.
+/// /etc/fstab.before-crawlspace, and put back when the share can't be mounted. It says what it does
+/// in lines that begin with "step=".
 pub fn fstab_script(old: &str, new: &str, change: Change, target: &str) -> String {
     let nfs = if change == Change::Add { NFS } else { "" };
+    // (a line less can't be a mistake, and that check looks into every share)
+    let check = if matches!(change, Change::Remove | Change::ForceRemove) {
+        ""
+    } else {
+        r#"lim 20 findmnt --verify --tab-file "$new"; good=$?
+if [ $good != 0 ] && [ $good != 124 ] && lim 20 findmnt --verify; then rm -f "$new"; exit 31; fi"#
+    };
+    // (a new share by this name starts with a folder of its own)
+    const EMPTY: &str = r#"lim 5 systemctl stop --no-block "$unit"
+if covered "$t"; then echo left=busy
+elif [ -d "$t" ]; then
+  if [ -n "$(ls -A "$t")" ]; then echo left=files
+  else chattr -i "$t" 2>/dev/null; rmdir "$t" 2>/dev/null || echo left=busy; fi
+fi"#;
     let (before, after) = match change {
         Change::Add => (
             r#"made=0; if [ ! -e "$t" ]; then mkdir -p "$t" || exit 1; made=1; fi
-[ -z "$(ls -A "$t")" ] || exit 34"#,
-            r#"systemctl start "$auto"
-timeout -k 2 40 stat -t "$t/." >/dev/null 2>&1
-if ! mounted "$t"; then
+[ -z "$(ls -A "$t")" ] || exit 34"#
+                .to_string(),
+            r#"if ! on; then
   journalctl -q -u "$unit" -n 6 -o cat --no-pager >&2
-  systemctl stop "$auto" "$unit" 2>/dev/null
-  cp -p /etc/fstab.before-crawlspace /etc/fstab; systemctl daemon-reload
+  lim 20 systemctl stop "$auto" "$unit"
+  back
   [ $made = 1 ] && rmdir "$t" 2>/dev/null
   exit 32
-fi"#,
+fi"#
+            .to_string(),
         ),
-        Change::PutBack => (
-            "",
-            r#"mkdir -p "$t"; systemctl start "$auto" 2>/dev/null
-timeout -k 2 40 stat -t "$t/." >/dev/null 2>&1
-mounted "$t" || timeout -k 2 40 mount "$t" >&2 || exit 39"#,
-        ),
+        Change::PutBack => (String::new(), "on || exit 39".to_string()),
         Change::Remove => (
-            r#"lazy=; timeout -k 1 8 stat -t "$t/." >/dev/null 2>&1; [ $? -ge 124 ] && lazy="-l -c"
-# (first the share: stopping the automount would take it away also from a program that uses it)
-if mounted "$t" && ! timeout -k 2 30 umount $lazy "$t" >&2; then exit 35; fi
-systemctl is-active -q "$auto" && systemctl stop "$auto""#,
-            // (a new share by this name starts with a folder of its own)
-            r#"systemctl stop --no-block "$unit" 2>/dev/null
-if [ -d "$t" ] && ! rmdir "$t" 2>/dev/null; then
-  if [ -n "$(timeout -k 1 8 ls -A "$t" 2>/dev/null | head -n 1)" ]; then echo left=files; else echo left=busy; fi
-fi"#,
+            r#"if mounted "$t"; then
+  say "Asking its NAS"
+  gone "$t" && exit 46
+  # (first the share: stopping the automount would take it away also from a program that uses it)
+  say "Unmounting it"
+  lim 30 umount "$t"; r=$?
+  if mounted "$t"; then [ $r = 124 ] && exit 46; exit 35; fi
+fi
+say "Turning off its automatic mount"
+halt"#
+                .to_string(),
+            format!("reload\n{EMPTY}"),
+        ),
+        Change::ForceRemove => (
+            r#"say "Taking the folder off"
+detach "$t" -f
+say "Turning off its automatic mount"
+halt
+# (a program can have asked for it again meanwhile)
+detach "$t" -f"#
+                .to_string(),
+            r#"reload
+if mounted "$t"; then exit 47; fi
+covered "$t" && lim 10 umount -i -c -l "$t"
+lim 5 systemctl stop --no-block "$unit"
+if covered "$t"; then echo left=busy
+elif [ -d "$t" ] && [ -n "$(ls -A "$t")" ]; then echo left=files
+else mkdir -p "$t"; shut "$t"; fi"#
+                .to_string(),
         ),
         // (the file is new when the old share goes, so the way back is the same for all that fails)
         Change::Replace => (
             r#"had=0; mounted "$t" && had=1
-systemctl is-active -q "$auto" && had=1
-lazy=; timeout -k 1 8 stat -t "$t/." >/dev/null 2>&1; [ $? -ge 124 ] && lazy="-l -c"
-back() { cp -p /etc/fstab.before-crawlspace /etc/fstab; systemctl daemon-reload; }"#,
-            r#"if mounted "$t" && ! timeout -k 2 30 umount $lazy "$t" >&2; then back; exit 35; fi
-systemctl stop "$auto" 2>/dev/null
-mkdir -p "$t"
-systemctl start "$auto"
-timeout -k 2 40 stat -t "$t/." >/dev/null 2>&1
-if ! mounted "$t"; then
+lim 5 systemctl is-active -q "$auto" && had=1
+say "Asking its NAS"
+gone "$t" && exit 46"#
+                .to_string(),
+            r#"say "Unmounting the old one"
+if mounted "$t"; then lim 30 umount "$t"; r=$?; fi
+if mounted "$t"; then cp -p /etc/fstab.before-crawlspace /etc/fstab; [ $r = 124 ] && exit 46; exit 35; fi
+halt
+if ! on; then
   journalctl -q -u "$unit" -n 6 -o cat --no-pager >&2
-  systemctl stop "$auto" "$unit" 2>/dev/null
+  lim 20 systemctl stop "$auto" "$unit"
   back
-  if [ $had = 1 ]; then systemctl start "$auto" 2>/dev/null || timeout -k 2 40 mount "$t" >&2 || exit 37; fi
+  if [ $had = 1 ]; then lim 45 systemctl start "$auto" || lim 40 mount "$t" || exit 37; fi
   exit 36
-fi"#,
+fi"#
+            .to_string(),
+        ),
+        Change::ForceReplace => (
+            format!(
+                r#"say "Trying the new one"
+command -v mount.nfs >/dev/null || exit 33
+d=$(mktemp -d) || exit 1
+src=$(printf %s {} | base64 -d)
+lim 45 mount -t nfs -o ro,soft,timeo=50,retrans=2 "$src" "$d" && lim 20 ls "$d"; r=$?
+lim 10 umount -i -c -l "$d"; rmdir "$d" 2>/dev/null
+[ $r = 0 ] || exit 48"#,
+                packed(&source_at(new, target)),
+            ),
+            r#"say "Taking the old one off"
+detach "$t" -f; halt; detach "$t" -f
+if mounted "$t"; then cp -p /etc/fstab.before-crawlspace /etc/fstab; exit 47; fi
+if ! on; then
+  journalctl -q -u "$unit" -n 6 -o cat --no-pager >&2
+  lim 20 systemctl stop "$auto" "$unit"
+  back; shut "$t"
+  exit 49
+fi"#
+            .to_string(),
         ),
     };
     format!(
@@ -764,17 +870,17 @@ fi"#,
 old=$(mktemp); echo {old} | base64 -d > "$old"
 cmp -s "$old" /etc/fstab; same=$?; rm -f "$old"
 [ $same = 0 ] || exit 30
-t={target}
+t={target}; t=${{t%/}}
 auto=$(systemd-escape -p --suffix=automount "$t"); unit=$(systemd-escape -p --suffix=mount "$t")
 {MOUNTED}
+{CAREFUL}
+trap 'rm -f "$log"' EXIT
 {nfs}
 {before}
 new=$(mktemp /etc/fstab.XXXXXX) || exit 1
 echo {new} | base64 -d > "$new"; chown --reference=/etc/fstab "$new"; chmod --reference=/etc/fstab "$new"
-timeout -k 1 20 findmnt --verify --tab-file "$new" >&2; good=$?
-if [ $good != 0 ] && [ $good -lt 124 ] && timeout -k 1 20 findmnt --verify >/dev/null 2>&1; then rm -f "$new"; exit 31; fi
+{check}
 cp -p /etc/fstab /etc/fstab.before-crawlspace && mv -f "$new" /etc/fstab || exit 1
-systemctl daemon-reload
 {after}
 exit 0
 }} </dev/null
@@ -782,6 +888,26 @@ exit 0
         old = packed(old),
         new = packed(new),
         target = quoted(&unescaped(target)),
+    )
+}
+
+/// What a file mounts at a folder, such as nas:/mnt/tank/my videos.
+fn source_at(fstab: &str, target: &str) -> String {
+    fstab.lines().flat_map(mounts).find(|m| m.target == target).map(|m| unescaped(&m.source)).unwrap_or_default()
+}
+
+/// After a restart. What is not mounted by then, and would not be when it is
+/// used, is a folder on the disk of the server: nothing gets in there.
+pub fn after_restart_script() -> String {
+    format!(
+        r#"{{
+{MOUNTED}
+{CAREFUL}
+trap 'rm -f "$log"' EXIT
+findmnt --fstab -rn -t nfs,nfs4,cifs -o TARGET | while read -r t; do shut "$(printf '%b' "$t")"; done
+echo end=1
+}} </dev/null
+"#
     )
 }
 
@@ -840,11 +966,14 @@ pub fn compared(text: &str) -> Option<(String, bool)> {
 /// Mounts a share that is in the file.
 pub fn mount_script(target: &str) -> String {
     format!(
-        r#"{{ t={}; systemctl daemon-reload
+        r#"{{ t={}; t=${{t%/}}
+auto=$(systemd-escape -p --suffix=automount "$t")
 {MOUNTED}
+{CAREFUL}
+trap 'rm -f "$log"' EXIT
 {NFS}
 mounted "$t" && exit 0
-mkdir -p "$t"; timeout -k 2 60 mount "$t" >&2 || exit 32
+on || exit 32
 }} </dev/null
 "#,
         quoted(&unescaped(target))
@@ -863,7 +992,7 @@ pub fn why(code: Option<i32>) -> &'static str {
         Some(32) => "The NAS did not give this share. Check the path, and that the NAS allows this server. Nothing else was changed.",
         Some(33) => "Ubuntu could not install nfs-common, which mounts NFS shares. Logs on the About page say why.",
         Some(34) => "This folder has files in it already, and the share would hide them. Pick another name.",
-        Some(35) => "Something on the server still uses this share, so it stays. Stop that first.",
+        Some(35) => "Something on the server still uses this share, so it stays. Stop that first, or use force on the page of the share.",
         Some(36) => "The NAS did not give the new share, so the old one is back. Check that the NAS allows this server.",
         Some(37) => "The NAS did not give the new share. The old line is back in fstab, but that share could not be mounted again either.",
         Some(39) => "Its line is back in fstab, but the share could not be mounted. Press Mount on the page of the server.",
@@ -874,6 +1003,10 @@ pub fn why(code: Option<i32>) -> &'static str {
         Some(50) => "It started, but ended again. Its line under Apps shows what it wrote last.",
         Some(51) => "It is not on the server any more.",
         Some(52) => "The server could not do that. Logs on the About page say why.",
+        Some(46) => "The NAS or the share does not answer, so it can't be taken off cleanly. Nothing was changed. Open the share to remove or replace it by force.",
+        Some(48) => "This server can't open the new share, so the old one was left alone. Check that the NAS allows this server.",
+        Some(49) => "The old share is off, but the new one could not be mounted. The old line is back in fstab, and nothing can be saved in the folder meanwhile. Try the replacement again.",
+        Some(47) => "The server does not let go of the share, because something there still waits for it. A restart of the machine ends that: press Force Restart.",
         Some(38) => "This server may not look into the new share.",
         _ => "It did not work. Logs on the About page say why.",
     }
@@ -976,7 +1109,7 @@ mod tests {
         assert!(script(Change::Add).contains("install nfs-common") && mount_script("/mnt/videos").contains("install nfs-common"));
         assert!(!script(Change::Remove).contains("nfs-common"));
         #[cfg(unix)]
-        for s in [script(Change::Add), script(Change::Remove), script(Change::Replace), script(Change::PutBack), mount_script("/mnt/videos"), compare_script("/mnt/videos", &share()), watch_script(), check_script("htop")] {
+        for s in [script(Change::Add), script(Change::Remove), script(Change::ForceRemove), after_restart_script(), script(Change::ForceReplace), script(Change::Replace), script(Change::PutBack), mount_script("/mnt/videos"), compare_script("/mnt/videos", &share()), watch_script(), check_script("htop")] {
             assert!(s.contains("mounted() {") && !s.contains("--mountpoint"));
             assert!(std::process::Command::new("bash").args(["-n", "-c", &s]).status().unwrap().success());
         }

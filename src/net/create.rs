@@ -23,6 +23,12 @@ pub struct Said {
 pub trait Ssh: Send + Sync {
     /// Runs ssh with this on its standard input, and waits for its end.
     fn run(&self, args: &[String], input: &str) -> std::io::Result<Said>;
+    /// The same, and gives on each line as it comes. Ends ssh after `limit`: that has no code then.
+    fn follow(&self, args: &[String], input: &str, _limit: Duration, line: &mut dyn FnMut(&str)) -> std::io::Result<Said> {
+        let said = self.run(args, input)?;
+        said.output.lines().for_each(line);
+        Ok(said)
+    }
     /// Forgets the key of the server that had this name before.
     fn forget(&self, name: &str);
     /// Whether DNS knows the name, asked anew.
@@ -286,9 +292,24 @@ fn target(p: &Plan) -> Result<String, String> {
     ssh::target(&p.user, &p.dns).ok_or_else(|| "The user or the DNS name can't be used for SSH.".into())
 }
 
+/// Like `talk`, for a script that says what it does in lines like "step=Mounting it".
+pub(crate) async fn talk_steps(shell: &Arc<dyn Ssh>, args: Vec<String>, input: String, limit: Duration, step: &(impl Fn(&str) + Send + Sync)) -> Result<Said, String> {
+    let shell = shell.clone();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let work = tokio::task::spawn_blocking(move || shell.follow(&args, &input, limit, &mut |l| if let Some(s) = l.strip_prefix("step=") { let _ = tx.send(s.to_string()); }));
+    while let Some(s) = rx.recv().await {
+        step(&s);
+    }
+    ended(work.await)
+}
+
 pub(crate) async fn talk(shell: &Arc<dyn Ssh>, args: Vec<String>, input: String) -> Result<Said, String> {
     let shell = shell.clone();
-    match tokio::task::spawn_blocking(move || shell.run(&args, &input)).await {
+    ended(tokio::task::spawn_blocking(move || shell.run(&args, &input)).await)
+}
+
+fn ended(r: Result<std::io::Result<Said>, tokio::task::JoinError>) -> Result<Said, String> {
+    match r {
         Ok(Ok(said)) => Ok(said),
         other => {
             log::error!("ssh: {:?}", other.map(|r| r.map(|_| ())));

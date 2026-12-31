@@ -1419,7 +1419,7 @@ impl App {
         for (target, at, share) in on {
             // (a line that is there is changed in one step, and comes back if that fails)
             self.start_on(&target, match at {
-                Some(at) => Job::Replace(at, share),
+                Some(at) => Job::Replace(at, share, false),
                 None => Job::Add(share),
             });
         }

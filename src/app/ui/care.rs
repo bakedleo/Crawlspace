@@ -394,7 +394,7 @@ impl App {
     pub(super) fn around(&self, id: &str, vmid: u32, target: &str, job: &Job) -> Around {
         let report = self.care.get(target).and_then(|c| c.report.as_ref());
         let nas = match job {
-            Job::Replace(_, s) | Job::Add(s) => self.nas.list.values().map(|o| &o.client).find(|n| n.host().eq_ignore_ascii_case(&s.server)).cloned(),
+            Job::Replace(_, s, _) | Job::Add(s) => self.nas.list.values().map(|o| &o.client).find(|n| n.host().eq_ignore_ascii_case(&s.server)).cloned(),
             _ => None,
         };
         let node = self.hosts.iter().find(|h| h.id == id).and_then(|h| Some(h.machine(vmid)?.node.clone()));
@@ -725,7 +725,7 @@ impl App {
                 let why = share.problem().unwrap_or_default();
                 w.global::<Servers>().set_share_message(why.into());
                 if why.is_empty() {
-                    self.start_job(&id, vmid, Job::Replace(at, share));
+                    self.start_job(&id, vmid, Job::Replace(at, share, false));
                 }
             }
             ServerClick::Apply(id, vmid, i) => {

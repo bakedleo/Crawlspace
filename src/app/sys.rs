@@ -471,16 +471,57 @@ impl crawlspace::net::names::Dns for WindowsDns {
 /// Windows' ssh, for making a machine.
 pub struct WindowsSsh;
 
+fn ssh(args: &[String], input: &str) -> std::io::Result<std::process::Child> {
+    use std::process::Stdio;
+    let mut c = Command::new(openssh("ssh.exe")).args(crawlspace::core::ssh::with_keys(args, &key_files())).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(CREATE_NO_WINDOW).spawn()?;
+    if let Some(mut i) = c.stdin.take() {
+        // (ssh that ended already says why itself)
+        let _ = i.write_all(input.as_bytes());
+    }
+    Ok(c)
+}
+
 impl crawlspace::net::create::Ssh for WindowsSsh {
     fn run(&self, args: &[String], input: &str) -> std::io::Result<crawlspace::net::create::Said> {
-        use std::process::Stdio;
-        let mut c = Command::new(openssh("ssh.exe")).args(crawlspace::core::ssh::with_keys(args, &key_files())).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(CREATE_NO_WINDOW).spawn()?;
-        if let Some(mut i) = c.stdin.take() {
-            // (ssh that ended already says why itself)
-            let _ = i.write_all(input.as_bytes());
-        }
-        let out = c.wait_with_output()?;
+        let out = ssh(args, input)?.wait_with_output()?;
         Ok(crawlspace::net::create::Said { code: out.status.code(), messages: String::from_utf8_lossy(&out.stderr).into_owned(), output: String::from_utf8_lossy(&out.stdout).into_owned() })
+    }
+
+    fn follow(&self, args: &[String], input: &str, limit: std::time::Duration, line: &mut dyn FnMut(&str)) -> std::io::Result<crawlspace::net::create::Said> {
+        use std::io::{BufRead, BufReader, Read};
+        use std::sync::mpsc::RecvTimeoutError;
+        let end = std::time::Instant::now() + limit;
+        let mut c = ssh(args, input)?;
+        let (out, err) = (c.stdout.take(), c.stderr.take());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for l in out.into_iter().flat_map(|o| BufReader::new(o).split(b'\n')).map_while(Result::ok) {
+                if tx.send(String::from_utf8_lossy(&l).trim_end_matches('\r').to_string()).is_err() {
+                    break;
+                }
+            }
+        });
+        let messages = std::thread::spawn(move || {
+            let mut all = vec![];
+            let _ = err.map(|mut e| e.read_to_end(&mut all));
+            String::from_utf8_lossy(&all).into_owned()
+        });
+        let mut output = String::new();
+        let late = loop {
+            match rx.recv_timeout(end.saturating_duration_since(std::time::Instant::now())) {
+                Ok(l) => {
+                    line(&l);
+                    output += &(l + "\n");
+                }
+                Err(e) => break e == RecvTimeoutError::Timeout,
+            }
+        };
+        if late {
+            log::warn!("ssh: no end after {} s", limit.as_secs());
+            let _ = c.kill();
+        }
+        let code = c.wait()?.code().filter(|_| !late);
+        Ok(crawlspace::net::create::Said { code, messages: messages.join().unwrap_or_default(), output })
     }
 
     fn known(&self, name: &str) -> bool {

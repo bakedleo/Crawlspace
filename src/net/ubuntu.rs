@@ -6,7 +6,8 @@ use crate::core::ssh::{self, KeyState};
 use crate::core::ubuntu::*;
 use crate::core::watch::Space;
 use crate::core::work::{progress_script, read_progress, Progress, Source, Work};
-use crate::net::create::{talk, Ssh};
+use crate::core::machines::Action;
+use crate::net::create::{talk, talk_steps, Ssh};
 use crate::net::nas::Nas;
 use crate::net::proxmox::{Client, Error};
 use reqwest::Method;
@@ -34,10 +35,15 @@ pub enum Job {
     Add(Share),
     Mount(String),
     Remove(String),
+    /// Also when its NAS is gone.
+    ForceRemove(String),
+    /// Through Proxmox, for a server that takes no SSH.
+    ForceRestart,
     /// The lines of a share that `Remove` took out, for this folder, come back.
     PutBack(String, String),
     /// This folder shows another share from now on.
-    Replace(String, Share),
+    /// The last: also when the old one does not come off cleanly.
+    Replace(String, Share, bool),
     /// Starts, stops or restarts what Ubuntu did not bring, by its id.
     App(Kind, String, Power),
 }
@@ -54,11 +60,17 @@ impl Job {
             Job::Apply(d) => format!("{}…", d.title()),
             Job::Add(s) => format!("Mounting {}…", s.target()),
             Job::Mount(t) => format!("Mounting {t}…"),
-            Job::Remove(t) => format!("Removing {t}…"),
+            Job::Remove(t) | Job::ForceRemove(t) => format!("Removing {t}…"),
+            Job::ForceRestart => "Restarting…".into(),
             Job::PutBack(t, _) => format!("Putting {t} back…"),
-            Job::Replace(t, _) => format!("Changing {t}…"),
+            Job::Replace(t, ..) => format!("Changing {t}…"),
             Job::App(kind, id, power) => power.busy(apps::name(id, *kind)),
         }
+    }
+
+    /// Only what is mounted is another one after it, so only that is looked at.
+    pub fn is_share(&self) -> bool {
+        matches!(self, Job::Add(_) | Job::Mount(_) | Job::Remove(_) | Job::ForceRemove(_) | Job::PutBack(..) | Job::Replace(..))
     }
 }
 
@@ -134,9 +146,16 @@ pub async fn apps(a: &Around) -> Option<Vec<App>> {
     apps::read_list(&root(a, apps::list_script()).await.ok()?)
 }
 
-/// Does the job and checks the server afterwards. After a job on an app it only looks at the apps,
-/// so the report has nothing else then. The second is what the check found, if it did.
+/// Does the job and checks the server afterwards. After a job on an app or a share it only looks at
+/// those, so the report has nothing else then. The second is what the check found, if it did.
 pub async fn run(job: Job, a: &Around, say: impl Fn(Told) + Send + Sync) -> (Result<(), String>, Option<Report>) {
+    // (one that is stuck takes the connection, and then says nothing for good)
+    if matches!(job, Job::Check) || job.is_share() {
+        let up = talk_steps(&a.ssh, ssh::run_args(&a.target, "sudo -n true </dev/null"), String::new(), PATIENCE, &|_| {}).await;
+        if up.is_ok_and(|s| s.code.is_none() || s.code == Some(255) && ssh::key_state(s.code, &s.messages) == KeyState::NoAnswer) {
+            return (Err(why(None).into()), None);
+        }
+    }
     let done = match a.watch_out().await {
         // (a check changes nothing)
         Err(why) if job != Job::Check => return (Err(why), None),
@@ -160,7 +179,8 @@ pub async fn run(job: Job, a: &Around, say: impl Fn(Told) + Send + Sync) -> (Res
     if job != Job::Check {
         say(Told::Step(Job::Check.busy()));
     }
-    match check(a).await {
+    let now = if job.is_share() { shares(a).await } else { check(a).await };
+    match now {
         Ok(mut r) => {
             r.note = note;
             let lost: Vec<&str> = r.mounts.iter().filter(|m| m.state != MountState::Mounted && a.mounted.contains(&m.target)).map(|m| m.target.as_str()).collect();
@@ -196,7 +216,7 @@ async fn act(job: &Job, a: &Around, say: &(impl Fn(Told) + Send + Sync)) -> Resu
             // (the share may be made in another way, so the mount shows whether it works)
             if let Some(Err(why)) = allow(a, s, say).await {
                 say(Told::Step(job.busy()));
-                return root(a, script).await.map(|_| String::new()).map_err(|e| format!("{e} {why}"));
+                return root_steps(a, script, &|_| {}).await.map(|_| String::new()).map_err(|e| format!("{e} {why}"));
             }
             script
         }
@@ -206,8 +226,10 @@ async fn act(job: &Job, a: &Around, say: &(impl Fn(Told) + Send + Sync)) -> Resu
         Job::PutBack(t, _) if a.fstab.lines().any(|l| mounts(l).iter().any(|m| m.target == *t)) => mount_script(t),
         Job::PutBack(t, lines) => edit(Some(put_back(&a.fstab, lines)), Change::PutBack, t)?,
         Job::Remove(t) => edit(remove(&a.fstab, t), Change::Remove, t)?,
-        Job::Replace(t, s) => {
-            let script = edit(replace(&a.fstab, t, s), Change::Replace, t)?;
+        Job::ForceRemove(t) => edit(remove(&a.fstab, t), Change::ForceRemove, t)?,
+        Job::ForceRestart => return force_restart(a, say).await.map(none),
+        Job::Replace(t, s, force) => {
+            let script = edit(replace(&a.fstab, t, s), if *force { Change::ForceReplace } else { Change::Replace }, t)?;
             match allow(a, s, say).await {
                 Some(Err(why)) if !s.read_only => return Err(format!("Nothing was changed on the server. {why}")),
                 Some(Err(why)) => log::warn!("{why}"),
@@ -217,9 +239,9 @@ async fn act(job: &Job, a: &Around, say: &(impl Fn(Told) + Send + Sync)) -> Resu
         }
     };
     say(Told::Step(job.busy()));
-    let said = root(a, script).await?;
+    let said = root_steps(a, script, &|s| say(Told::Step(format!("{}: {}{}…", job.busy().trim_end_matches('…'), s[..1].to_lowercase(), &s[1..])))).await?;
     Ok(match job {
-        Job::Remove(t) => left_over(&said, t).unwrap_or_default(),
+        Job::Remove(t) | Job::ForceRemove(t) => left_over(&said, t).unwrap_or_default(),
         _ => String::new(),
     })
 }
@@ -254,9 +276,54 @@ async fn allow(a: &Around, s: &crate::core::ubuntu::Share, say: &(impl Fn(Told) 
     Some(nas.allow(&s.path, a.target.split('@').nth(1).unwrap_or_default(), !s.read_only).await)
 }
 
+/// The shares and drives alone.
+async fn shares(a: &Around) -> Result<Report, String> {
+    read_report(&root_steps(a, watch_script(), &|_| {}).await?).ok_or("The server gave an answer that Crawlspace does not understand.".into())
+}
+
+/// How long a server may take to begin with something.
+const PATIENCE: Duration = Duration::from_secs(45);
+
+/// Turns the machine off and on by Proxmox, and closes the folders of shares that are not there. A clean end is tried first.
+async fn force_restart(a: &Around, say: &(impl Fn(Told) + Send + Sync)) -> Result<(), String> {
+    let m = a.machine.as_ref().ok_or("This server is not a machine on Proxmox, so turn it off and on yourself.")?;
+    let failed = |e: Error| {
+        log::warn!("force restart: {e}");
+        format!("Proxmox could not restart it. {}", e.for_people())
+    };
+    say(Told::Step("Restarting: asking it to shut down, for a minute at most…".into()));
+    if let Err(e) = m.client.ask(Method::POST, &m.node, &m.path("status/shutdown"), &[("timeout", "60".into()), ("forceStop", "1".into())], 300).await {
+        log::info!("shutdown before a restart: {e}");
+        m.client.act(&m.node, m.vmid, Action::ForceStop).await.map_err(failed)?;
+    }
+    say(Told::Step("Restarting: turning it on…".into()));
+    m.client.act(&m.node, m.vmid, Action::Start).await.map_err(failed)?;
+    say(Told::Step("Restarting: waiting until it takes SSH…".into()));
+    let start = tokio::time::Instant::now();
+    loop {
+        match root_steps(a, after_restart_script(), &|_| {}).await {
+            Ok(_) => return Ok(()),
+            Err(why) if start.elapsed() > Duration::from_secs(5 * 60) => return Err(format!("It was turned off and on, and does not take SSH after five minutes. {why} Open Console shows what it does.")),
+            Err(_) => tokio::time::sleep(Duration::from_secs(3)).await,
+        }
+    }
+}
+
 /// Runs a script as root and gives back what it prints.
 async fn root(a: &Around, script: String) -> Result<String, String> {
-    let said = talk(&a.ssh, ssh::run_args(&a.target, "sudo -n bash -s"), format!("{}{script}", a.guard.get().map(String::as_str).unwrap_or_default())).await?;
+    result(a, talk(&a.ssh, ssh::run_args(&a.target, "sudo -n bash -s"), guarded(a, script)).await?)
+}
+
+/// The same for one that has a limit for each of its steps, and says which one it is at.
+async fn root_steps(a: &Around, script: String, step: &(impl Fn(&str) + Send + Sync)) -> Result<String, String> {
+    result(a, talk_steps(&a.ssh, ssh::run_args(&a.target, "sudo -n bash -s"), guarded(a, script), Duration::from_secs(900), step).await?)
+}
+
+fn guarded(a: &Around, script: String) -> String {
+    format!("{}{script}", a.guard.get().map(String::as_str).unwrap_or_default())
+}
+
+fn result(a: &Around, said: crate::net::create::Said) -> Result<String, String> {
     if said.code == Some(0) {
         return Ok(said.output);
     }
@@ -496,7 +563,7 @@ pub fn made_up(r: &mut Report, job: &Job, setup: &Setup) {
             r.last = Some(made_up_work(false));
         }
         Job::TurnOn(id, _) => r.from.iter_mut().filter(|s| s.id == *id).for_each(|s| s.on = true),
-        Job::Restart => r.restart = false,
+        Job::Restart | Job::ForceRestart => r.restart = false,
         Job::App(kind, id, power) => r.apps.iter_mut().flatten().filter(|a| a.kind == *kind && a.id == *id).for_each(|a| {
             a.state = if *power == Power::Stop { apps::State::Off } else { apps::State::On };
         }),
@@ -513,19 +580,19 @@ pub fn made_up(r: &mut Report, job: &Job, setup: &Setup) {
         Job::Apply(Difference::Packages(_)) => r.missing.clear(),
         Job::Apply(Difference::DiskSpace(_)) => r.unused = 0,
         Job::Mount(t) => r.mounts.iter_mut().filter(|m| m.target == *t).for_each(|m| m.state = MountState::Mounted),
-        Job::Add(_) | Job::Remove(_) | Job::Replace(..) | Job::PutBack(..) => {
+        Job::Add(_) | Job::Remove(_) | Job::ForceRemove(_) | Job::Replace(..) | Job::PutBack(..) => {
             let new = match job {
                 Job::Add(s) => add(&r.fstab, s).ok(),
-                Job::Remove(t) => remove(&r.fstab, t),
+                Job::Remove(t) | Job::ForceRemove(t) => remove(&r.fstab, t),
                 Job::PutBack(_, lines) => Some(put_back(&r.fstab, lines)),
-                Job::Replace(t, s) => replace(&r.fstab, t, s),
+                Job::Replace(t, s, _) => replace(&r.fstab, t, s),
                 _ => None,
             };
             let before = std::mem::take(&mut r.mounts);
             r.fstab = new.unwrap_or(std::mem::take(&mut r.fstab));
             r.mounts = mounts(&r.fstab);
             for m in &mut r.mounts {
-                m.state = if matches!(job, Job::Replace(t, _) if *t == m.target) { MountState::Mounted } else { before.iter().find(|b| b.target == m.target).map_or(MountState::Mounted, |b| b.state) };
+                m.state = if matches!(job, Job::Replace(t, ..) if *t == m.target) { MountState::Mounted } else { before.iter().find(|b| b.target == m.target).map_or(MountState::Mounted, |b| b.state) };
             }
         }
     }
