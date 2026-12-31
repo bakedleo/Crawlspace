@@ -115,12 +115,8 @@ impl App {
                 target: m.target.as_str().into(),
                 state,
                 state_text: text.into(),
-                action: match (m.ours, m.state) {
-                    (false, _) => "Take Over",
-                    (true, MountState::NotMounted) => "Mount",
-                    _ => "Remove",
-                }
-                .into(),
+                question: format!("Take {} off this server? It mounts {}{}. The files stay on the NAS.", m.target.replace(r"\040", " "), m.source.replace(r"\040", " "), if m.ours { "" } else { ", by a line that Crawlspace did not add" }).into(),
+                can_mount: m.state == MountState::NotMounted,
             }
         };
         let list = |r: &Report| r.differences(&self.settings.setup).iter().map(|d| DifferenceRow { title: d.title().into(), change: d.change(&self.settings.setup).into() }).collect::<Vec<_>>();
@@ -343,7 +339,6 @@ impl App {
                 let job = match action.as_str() {
                     "Mount" => Job::Mount(target),
                     "Remove" => Job::Remove(target),
-                    "Take Over" => Job::TakeOver(target),
                     _ => return,
                 };
                 self.start_job(&id, vmid, job);

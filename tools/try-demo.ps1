@@ -150,6 +150,11 @@ try {
   Press "Change /mnt/old-nas"
   Shot "6-ubuntu-server-change"
   Press "Cancel"
+  Scroll "Crawlspace" -40 264
+  Press "Remove /mnt/old-nas"   # Crawlspace did not add it, so the question says that
+  Shot "6-ubuntu-server-remove"
+  Press "Remove"
+  Gone "Change /mnt/old-nas"
   Scroll "Crawlspace" 40 264
   Press "Upgrade media-server"
   Press "Upgrade"               # asked once more

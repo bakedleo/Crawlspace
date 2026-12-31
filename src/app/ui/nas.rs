@@ -384,8 +384,9 @@ impl App {
                 p.problem = format!("{} is busy. Wait until that is done.", s.name);
             }
             if let Some(m) = mount {
-                if !m.ours {
-                    p.problem = format!("{} mounts it with a line in fstab that Crawlspace did not add. Press Take Over for it on the Ubuntu Servers page first.", s.name);
+                // (it would come back in another folder)
+                if how > 0 && !m.target.starts_with("/mnt/") {
+                    p.problem = format!("{} mounts it at {}. Press Change for it on the page of that server.", s.name, m.target);
                 }
                 p.off.push((s.target.clone(), m.target.clone()));
             }

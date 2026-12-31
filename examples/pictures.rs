@@ -79,11 +79,11 @@ fn write_png(path: &Path, w: u32, h: u32, px: &[Rgb8Pixel]) {
 
 /// Made-up Ubuntu servers; the first is open.
 fn servers(g: &Servers) {
-    let share = |source: &str, target: &str, state, text: &str, action: &str| ShareRow { source: source.into(), target: target.into(), state, state_text: text.into(), action: action.into() };
+    let share = |source: &str, target: &str, state, text: &str, can_mount| ShareRow { source: source.into(), target: target.into(), state, state_text: text.into(), question: "Take it off?".into(), can_mount };
     let row = |vmid, name: &str, details: &str, state, text: &str, action: &str| ServerRow { whole: "attic".into(), host: "attic".into(), vmid, name: name.into(), details: details.into(), state, state_text: text.into(), checked: true, action: action.into(), ..Default::default() };
     let shares = vec![
-        share("truenas.home.arpa:/mnt/tank/videos, by NFS", "/mnt/videos", 0, "Mounted", "Remove"),
-        share("old-nas.home.arpa:/volume1/video, by NFS. Not added by Crawlspace", "/mnt/old-nas", 2, "Not mounted", "Take Over"),
+        share("truenas.home.arpa:/mnt/tank/videos, by NFS", "/mnt/videos", 0, "Mounted", false),
+        share("old-nas.home.arpa:/volume1/video, by NFS. Not added by Crawlspace", "/mnt/old-nas", 2, "Not mounted", true),
     ];
     let differences = vec![DifferenceRow { title: "Time zone".into(), change: "Etc/UTC becomes Europe/Amsterdam".into() }];
     g.set_rows(ModelRc::new(VecModel::from(vec![

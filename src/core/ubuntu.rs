@@ -22,7 +22,7 @@ pub struct Mount {
     pub target: String,
     pub kind: String,
     pub read_only: bool,
-    /// Under a comment of Crawlspace. Nothing else in the file is ever changed.
+    /// Under a comment of Crawlspace.
     pub ours: bool,
     pub state: MountState,
 }
@@ -88,7 +88,7 @@ if systemctl is-active -q crawlspace-upgrade; then
   echo upgrading=1
 elif command -v apt-get >/dev/null; then
   # (without that mode apt is content when nothing could be fetched)
-  timeout 300 apt-get -q -o DPkg::Lock::Timeout=120 -o APT::Update::Error-Mode=any update >/dev/null 2>&1 || echo stale=1
+  timeout 300 apt-get -q -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=4 -o DPkg::Lock::Timeout=120 -o APT::Update::Error-Mode=any update >/dev/null 2>&1 || echo stale=1
   if list=$(apt-get -s --with-new-pkgs upgrade 2>/dev/null); then
     echo "updates=$(printf '%s\n' "$list" | grep -c '^Inst ')"
     echo "security=$(printf '%s\n' "$list" | grep '^Inst ' | grep -c -e -security)"
@@ -254,7 +254,7 @@ impl Difference {
 
     /// Runs as root on the server.
     pub fn script(&self, s: &Setup) -> String {
-        let install = |p: &str| format!("export DEBIAN_FRONTEND=noninteractive; apt='apt-get -q -y -o DPkg::Lock::Timeout=900'; $apt update >&2; $apt install {p} >&2 || exit 1");
+        let install = |p: &str| format!("export DEBIAN_FRONTEND=noninteractive; apt='apt-get -q -y -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=4 -o DPkg::Lock::Timeout=900'; $apt update >&2; $apt install {p} >&2 || exit 1");
         let what = match self {
             // (the agent's service starts by itself where Proxmox offers its device)
             Difference::GuestAgent => install("qemu-guest-agent") + "; systemctl start qemu-guest-agent 2>/dev/null || true",
@@ -277,7 +277,7 @@ pub fn update_script(full: bool) -> String {
     r#"{
 systemctl is-active -q crawlspace-update && exit 40
 systemd-run -q --unit=crawlspace-update --collect --wait --setenv=DEBIAN_FRONTEND=noninteractive /bin/sh -c '
-  apt="apt-get -q -y -o DPkg::Lock::Timeout=900 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
+  apt="apt-get -q -y -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=4 -o DPkg::Lock::Timeout=900 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
   $apt update && $apt @HOW@'
 r=$?
 [ $r = 0 ] || journalctl -q -u crawlspace-update -n 25 -o cat --no-pager >&2
@@ -427,19 +427,12 @@ pub fn replace(fstab: &str, target: &str, s: &Share) -> Option<String> {
     Some(lines[..i - marked as usize].iter().copied().chain([new.as_str()]).chain(lines[i + 1..].iter().copied()).collect())
 }
 
-/// Takes out a share that Crawlspace added, or None.
+/// Takes out a share, whoever added it, with the comment that Crawlspace put above it.
 pub fn remove(fstab: &str, target: &str) -> Option<String> {
     let lines: Vec<&str> = fstab.split_inclusive('\n').collect();
-    let i = line_of(&lines, target).filter(|i| *i > 0 && lines[i - 1].starts_with(MARK))?;
-    Some(lines[..i - 1].iter().chain(&lines[i + 1..]).copied().collect())
-}
-
-/// Puts Crawlspace's comment above a share that something else added. The line stays as it is.
-pub fn take_over(fstab: &str, target: &str) -> Option<String> {
-    let lines: Vec<&str> = fstab.split_inclusive('\n').collect();
-    let i = line_of(&lines, target).filter(|i| *i == 0 || !lines[i - 1].starts_with(MARK))?;
-    let mark = format!("{MARK} {}\n", target.rsplit('/').next().unwrap_or_default());
-    Some(lines[..i].iter().copied().chain([mark.as_str()]).chain(lines[i..].iter().copied()).collect())
+    let i = line_of(&lines, target)?;
+    let marked = i > 0 && lines[i - 1].starts_with(MARK);
+    Some(lines[..i - marked as usize].iter().chain(&lines[i + 1..]).copied().collect())
 }
 
 fn line_of(lines: &[&str], target: &str) -> Option<usize> {
@@ -450,13 +443,12 @@ fn line_of(lines: &[&str], target: &str) -> Option<usize> {
 pub enum Change {
     Add,
     Remove,
-    TakeOver,
     Replace,
 }
 
 /// Installs what mounts NFS shares, where it is missing.
 const NFS: &str = r#"if ! command -v mount.nfs >/dev/null; then
-  export DEBIAN_FRONTEND=noninteractive; apt="apt-get -q -y -o DPkg::Lock::Timeout=300"
+  export DEBIAN_FRONTEND=noninteractive; apt="apt-get -q -y -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=4 -o DPkg::Lock::Timeout=300"
   $apt update >&2; $apt install nfs-common >&2 || exit 33
 fi"#;
 
@@ -485,7 +477,6 @@ if findmnt -rn -t nfs,nfs4,cifs --mountpoint "$t" >/dev/null && ! timeout -k 2 3
 systemctl is-active -q "$auto" && systemctl stop "$auto""#,
             r#"rmdir "$t" 2>/dev/null"#,
         ),
-        Change::TakeOver => ("", ""),
         // (the file is new when the old share goes, so the way back is the same for all that fails)
         Change::Replace => (
             r#"had=0; findmnt -rn -t nfs,nfs4,cifs --mountpoint "$t" >/dev/null && had=1
@@ -624,21 +615,19 @@ mod tests {
     }
 
     #[test]
-    fn only_own_lines_change() {
+    fn only_the_line_of_a_share_changes() {
         let one = add(FSTAB, &share()).unwrap();
         assert!(one.starts_with(FSTAB));
         assert!(one.ends_with("0 0\n# Crawlspace: videos\nnas.home.arpa:/mnt/tank/my\\040videos  /mnt/videos  nfs  defaults,_netdev,nofail,x-systemd.automount  0  0\n"), "{one}");
         assert_eq!(mounts(&one).iter().map(|m| (m.target.as_str(), m.ours, m.read_only)).collect::<Vec<_>>(), [("/mnt/old-nas", false, true), ("/mnt/videos", true, false)]);
         assert!(add(&one, &share()).unwrap_err().contains("already"));
         assert_eq!(remove(&one, "/mnt/videos").unwrap(), format!("{FSTAB}\n"));
-        // not ours, not a share, not there
-        for t in ["/mnt/old-nas", "/", "/mnt/x"] {
+        // not a share, not there
+        for t in ["/", "/mnt/x"] {
             assert_eq!(remove(&one, t), None);
         }
-        let taken = take_over(FSTAB, "/mnt/old-nas").unwrap();
-        assert!(taken.contains("0\n# Crawlspace: old-nas\n192.168.1.9:/volume1/video /mnt/old-nas nfs ro,soft 0 0"));
-        assert_eq!(take_over(&taken, "/mnt/old-nas"), None);
-        assert_eq!(remove(&taken, "/mnt/old-nas").unwrap(), FSTAB.rsplit_once('\n').unwrap().0.to_string() + "\n");
+        // one that somebody else wrote: only that line goes
+        assert_eq!(remove(&one, "/mnt/old-nas").unwrap(), one.replace("192.168.1.9:/volume1/video /mnt/old-nas nfs ro,soft 0 0\n", ""));
     }
 
     #[test]

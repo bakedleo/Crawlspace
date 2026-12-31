@@ -25,7 +25,6 @@ pub enum Job {
     Add(Share),
     Mount(String),
     Remove(String),
-    TakeOver(String),
     /// This folder shows another share from now on.
     Replace(String, Share),
 }
@@ -41,7 +40,6 @@ impl Job {
             Job::Add(s) => format!("Mounting {}…", s.target()),
             Job::Mount(t) => format!("Mounting {t}…"),
             Job::Remove(t) => format!("Removing {t}…"),
-            Job::TakeOver(t) => format!("Taking over {t}…"),
             Job::Replace(t, _) => format!("Changing {t}…"),
         }
     }
@@ -117,7 +115,6 @@ async fn act(job: &Job, a: &Around, say: &(impl Fn(String) + Send + Sync)) -> Re
         Job::Add(s) => edit(Some(add(&a.fstab, s)?), Change::Add, &s.target())?,
         Job::Mount(t) => mount_script(t),
         Job::Remove(t) => edit(remove(&a.fstab, t), Change::Remove, t)?,
-        Job::TakeOver(t) => edit(take_over(&a.fstab, t), Change::TakeOver, t)?,
         Job::Replace(t, s) => {
             let script = edit(replace(&a.fstab, t, s), Change::Replace, t)?;
             if let (Some(nas), false) = (&a.nas, s.read_only) {
@@ -302,11 +299,10 @@ pub fn made_up(r: &mut Report, job: &Job, setup: &Setup) {
         Job::Apply(Difference::Packages(_)) => r.missing.clear(),
         Job::Apply(Difference::DiskSpace(_)) => r.unused = 0,
         Job::Mount(t) => r.mounts.iter_mut().filter(|m| m.target == *t).for_each(|m| m.state = MountState::Mounted),
-        Job::Add(_) | Job::Remove(_) | Job::TakeOver(_) | Job::Replace(..) => {
+        Job::Add(_) | Job::Remove(_) | Job::Replace(..) => {
             let new = match job {
                 Job::Add(s) => add(&r.fstab, s).ok(),
                 Job::Remove(t) => remove(&r.fstab, t),
-                Job::TakeOver(t) => take_over(&r.fstab, t),
                 Job::Replace(t, s) => replace(&r.fstab, t, s),
                 _ => None,
             };
@@ -397,9 +393,9 @@ mod tests {
         let share = Share { server: "nas".into(), path: "/mnt/x".into(), name: "x".into(), read_only: false };
         let (done, report) = run(Job::Add(share), &around(&shell, None), |_| {}).await;
         assert!(done.unwrap_err().contains("did not give this share") && report.is_some());
-        // a line of somebody else is never removed
+        // what is no share is never removed
         let shell = Arc::new(Shell::default());
-        assert!(run(Job::Remove("/mnt/b".into()), &around(&shell, None), |_| {}).await.0.is_err());
+        assert!(run(Job::Remove("/".into()), &around(&shell, None), |_| {}).await.0.is_err());
         assert_eq!(shell.ran.lock().unwrap().len(), 1);
     }
 

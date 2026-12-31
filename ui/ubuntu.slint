@@ -2,8 +2,8 @@
 import { Button, ComboBox, LineEdit, Switch } from "std-widgets.slint";
 import { Look, Ic, Page, Gap, Mid, Hint, SectionTitle, SettingCard, RowCard, AskRow, EndCard, EmptyCard, Heading } from "shared.slint";
 
-// action: what its button does: "Mount", "Remove", "Take Over" or ""
-export struct ShareRow { source: string, target: string, state: int, state-text: string, action: string }
+// question: asked before it is removed
+export struct ShareRow { source: string, target: string, state: int, state-text: string, question: string, can-mount: bool }
 export struct DifferenceRow { title: string, change: string }
 export struct ServerRow {
     // whole: what stays the same whichever host of a cluster answers
@@ -106,13 +106,14 @@ component ServerPage inherits Page {
             about: s.source;
             state: s.state;
             state-text: s.state-text;
-            buttons: 170px;
+            buttons: 216px;
             other: "Change";
             other-act => { Servers.open-change(root.r.host, root.r.vmid, s.target); }
-            action: s.action;
-            question: s.action == "Remove" ? "Take it off this server? The files stay on the NAS." : s.action == "Take Over" ? "Crawlspace marks this line as its own, so that you can remove it here. The line stays the same." : "";
+            action: "Remove";
+            question: s.question;
             ready: !root.r.busy;
-            act => { Servers.share(root.r.host, root.r.vmid, s.target, s.action); }
+            act => { Servers.share(root.r.host, root.r.vmid, s.target, "Remove"); }
+            if s.can-mount: Mid { Button { text: "Mount"; accessible-label: "Mount " + s.target; enabled: !root.r.busy; clicked => { Servers.share(root.r.host, root.r.vmid, s.target, "Mount"); } } }
         }
     }
     if root.r.checked: RowCard { icon: Ic.info; title: "fstab"; sub: "The file with all that it mounts, as it is on the server"; opens: true; open => { Servers.inside = 2; } }
