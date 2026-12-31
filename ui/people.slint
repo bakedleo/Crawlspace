@@ -1,16 +1,11 @@
-// The page of the users and groups of a TrueNAS, and what each of them may do in its datasets.
-import { ComboBox, LineEdit, Switch } from "std-widgets.slint";
-import { Look, Ic, Page, Gap, Hint, SettingCard, RowCard, AskRow, EndCard, EmptyCard, Heading } from "shared.slint";
+// The page of the people and groups of all TrueNAS servers, and what each of them can open.
+import { Button, LineEdit, Switch } from "std-widgets.slint";
+import { Look, Ic, Page, Gap, Mid, Hint, SettingCard, RowCard, AskRow, EndCard, EmptyCard, Heading, WhoRow, PickRow, WhoList, AddPage } from "shared.slint";
 
-// a dataset. key: its TrueNAS and its path. head: the TrueNAS, above its first one
-export struct RightsRow { key: string, head: string, name: string, summary: string, editable: bool }
-// level is 0 no access, 1 read only, 2 read and change. note: what a person can do by a group, or ""
-export struct LevelRow { name: string, level: int, person: bool, note: string }
 // a person or a group. state: what is not the same on all TrueNAS servers, or ""
 export struct AccountRow { name: string, details: string, state: string }
 // the number of somebody who was deleted. used: files or permissions still have it
 export struct NumberRow { number: int, details: string, used: bool, ready: bool }
-export struct PickRow { key: string, name: string, details: string, on: bool }
 
 export global People {
     // how many TrueNAS servers are connected
@@ -20,19 +15,13 @@ export global People {
     in property <string> problem;
     in property <string> notice;
     in property <bool> notice-bad;
-    in property <[RightsRow]> datasets;
     in property <[AccountRow]> members;
     in property <[AccountRow]> groups;
-    // the opened dataset with its levels
-    in-out property <string> opened;
-    in property <[LevelRow]> levels;
-    in-out property <bool> all-files: true;
-    in property <bool> changed-levels;
-    // what these levels take away from servers
-    in property <string> levels-warning;
     // 0 the lists, 1 a new person, 2 a new group, 3 the person `name`, 4 the group `name`,
-    // 5 permissions are reset, of the datasets in `picks`, 6 the numbers of deleted ones
+    // 6 the numbers of deleted ones
     in-out property <int> form;
+    // on the page of a person or group: 1 some are added to `with`, 2 datasets to `opens`
+    in-out property <int> inside;
     // what is not the same on all servers, and how that is solved
     in property <string> note;
     // the person or the group is missing on some
@@ -49,20 +38,24 @@ export global People {
     in-out property <string> password;
     in-out property <bool> signs-in: true;
     // the groups of the person, or the people of the group
-    in property <[PickRow]> picks;
-    in property <bool> changed-picks;
-    // the numbers that have access to the dataset though nobody has them
-    in property <string> strangers;
-    // the datasets that are picked for the reset
-    in property <string> picked-names;
+    in property <[PickRow]> with;
+    // the datasets that it can open
+    in property <[WhoRow]> opens;
+    in property <[PickRow]> adds;
+    in property <int> adds-count;
+    in-out property <int> add-level;
+    // something was picked that is not saved
+    in property <bool> touched;
+    // Save changes permissions, too
+    in property <bool> opening;
     in property <string> message;
-    callback open(string);
-    callback level(int, int);
-    callback save-levels();
     callback start(int, string);
-    callback pick(int, bool);
+    callback leave(string);
+    callback level(string, int);
+    callback start-add(int);
+    callback pick-add(int, bool);
+    callback add();
     callback save();
-    callback reset();
     // the numbers of deleted people and groups that are not given again
     in property <int> gone;
     in property <[NumberRow]> numbers;
@@ -73,46 +66,19 @@ export global People {
     callback close-notice();
 }
 
-// What each person and group may do.
-component Levels inherits VerticalLayout {
-    in property <string> of;
+// Its groups, or its people, each with a button to take it out.
+component With inherits VerticalLayout {
+    in property <string> none;
     spacing: 6px;
-    for l[i] in People.levels: SettingCard { icon: l.person ? Ic.person : Ic.people; title: l.name; description: l.note; control-width: 200px; fill: true; ComboBox { accessible-label: l.name + root.of; model: ["No Access", "Read Only", "Read and Change"]; current-index: l.level; selected => { People.level(i, self.current-index); } } }
+    if People.with.length == 0: Hint { text: root.none; }
+    for w in People.with: RowCard { icon: Ic.kind(w.kind); title: w.name; sub: w.details; Mid { Button { text: "Remove"; accessible-label: "Remove " + w.name; enabled: !People.busy; clicked => { People.leave(w.key); } } } }
 }
 
-// What each person and group may do in one dataset.
-component RightsPage inherits Page {
-    in property <RightsRow> d;
-    of: "Users and Groups";
-    title: root.d.name;
-    back => { People.open(""); }
-    save: "Save";
-    save-ready: People.changed-levels && !People.busy;
-    also: People.all-files && !People.changed-levels ? "Apply to Existing Files" : "";
-    also-ready: !People.busy;
-    also-clicked => { People.save-levels(); }
-    saved => { People.save-levels(); }
-    dirty: People.changed-levels;
-    message: People.message;
-    note: People.busy ? "Working. A lot of files take a while." : "";
-    Heading { text: "Who Has Access"; hint: "A person can also do what their groups can"; }
-    Levels { of: " in " + root.d.name; }
-    if People.strangers != "": Hint { text: "Also " + People.strangers + ", which nobody has here. That is left from a deleted account, or came with drives from another TrueNAS. Reset Permissions clears it."; }
-    if People.levels-warning != "": Text { text: People.levels-warning; font-size: 12px; color: Look.bad; wrap: word-wrap; }
-    Gap { }
-    SettingCard {
-        icon: Ic.share;
-        title: "Apply to Existing Files";
-        description: People.all-files ? "Files that are there now get these permissions too, whoever wrote them. Special ones that some of them have are lost. Crawlspace takes a snapshot first" : "Off: files that are there now keep their old permissions, also for whom gets No Access";
-        control-width: 80px;
-        Switch { accessible-label: "Apply to Existing Files"; checked <=> People.all-files; }
-    }
-}
-
-component Picks inherits VerticalLayout {
-    in property <string> icon;
+component Opens inherits VerticalLayout {
+    in property <string> none;
     spacing: 6px;
-    for p[i] in People.picks: SettingCard { icon: root.icon; title: p.name; description: p.details; control-width: 80px; Switch { accessible-label: p.name; checked: p.on; toggled => { People.pick(i, self.checked); } } }
+    if People.opens.length == 0: Hint { text: root.none; }
+    WhoList { rows: People.opens; of: " for " + People.name; enabled: !People.busy; level(key, how) => { People.level(key, how); } }
 }
 
 // A person, a new one or one that is there.
@@ -126,7 +92,8 @@ component PersonPage inherits Page {
     save-ready: !People.busy;
     saved => { People.save(); }
     message: People.message;
-    dirty: (root.new && People.name != "") || People.password != "" || People.changed-picks;
+    dirty: (root.new && People.name != "") || People.password != "" || People.touched;
+    note: People.busy ? "Working. A lot of files take a while." : People.opening ? "Files that are there now get it too. A snapshot of each dataset is taken first." : "";
     if People.note != "" && !root.new: Text { text: People.note; font-size: 12px; color: Look.text; wrap: word-wrap; }
     if root.new: SettingCard { icon: Ic.tag; title: "User Name"; description: "Small letters, such as alex"; control-width: 260px; fill: true; LineEdit { accessible-label: "User Name"; placeholder-text: "alex"; text <=> People.name; } }
     if root.new: SettingCard { icon: Ic.person; title: "Full Name"; description: "Optional"; control-width: 260px; fill: true; LineEdit { accessible-label: "Full Name"; text <=> People.full-name; } }
@@ -134,8 +101,11 @@ component PersonPage inherits Page {
     if People.signs-in && !(People.admin && !root.new): SettingCard { icon: Ic.key; title: root.new || People.lacking ? "Password" : "New Password"; description: root.new ? "For signing in from Windows" : People.clash ? "Needed for a new number. It can be the same as before" : People.lacking ? "Needed only to make this person where it is missing" : "Leave it empty to keep the one it has"; control-width: 260px; fill: true; LineEdit { accessible-label: "Password of the Person"; input-type: password; text <=> People.password; } }
     if People.admin && !root.new: Hint { text: "An admin of the TrueNAS. Its password and everything else are changed on the web page of the TrueNAS."; }
     Gap { }
-    Heading { text: "Groups"; hint: People.picks.length == 0 ? "There is no group yet" : ""; }
-    Picks { icon: Ic.people; }
+    Heading { text: "Groups"; hint: "What a group can open, its people can too"; add: "Add"; label: "Add to a Group"; ready: !People.busy; act => { People.start-add(1); } }
+    With { none: "In no group."; }
+    if !root.new && !People.admin: Gap { }
+    if !root.new && !People.admin: Heading { text: "What This Person Can Open"; hint: "The same access as on the page of each dataset"; add: "Add"; label: "Add Datasets"; ready: !People.busy; act => { People.start-add(2); } }
+    if !root.new && !People.admin: Opens { none: "Nothing yet. Press Add to pick a dataset."; }
     if People.clash && !root.new: Gap { }
     if People.clash && !root.new: AskRow { icon: Ic.tag; name: "Give a New Number"; about: "One that is free on all TrueNAS servers. What datasets let this person do goes along, after a snapshot of each. Files keep the old number, so this person is no longer their owner"; action: "Give"; label: "Give a New Number"; question: "Give " + People.name + " a new number on all TrueNAS servers now?"; yes: "Give It"; ready: !People.busy; act => { People.renumber(); } }
     if !root.new && !People.admin: Gap { }
@@ -152,44 +122,20 @@ component GroupPage inherits Page {
     save-ready: !People.busy;
     saved => { People.save(); }
     message: People.message;
-    dirty: (root.new && People.name != "") || People.changed-picks;
+    dirty: (root.new && People.name != "") || People.touched;
+    note: People.busy ? "Working. A lot of files take a while." : People.opening ? "Files that are there now get it too. A snapshot of each dataset is taken first." : "";
     if People.note != "" && !root.new: Text { text: People.note; font-size: 12px; color: Look.text; wrap: word-wrap; }
     if root.new: SettingCard { icon: Ic.tag; title: "Name"; description: "Small letters, such as family"; control-width: 260px; fill: true; LineEdit { accessible-label: "Name of the Group"; placeholder-text: "family"; text <=> People.name; } }
     if root.new: Gap { }
-    Heading { text: "People in It"; hint: People.picks.length == 0 ? "There is nobody yet" : ""; }
-    Picks { icon: Ic.person; }
+    Heading { text: "People in It"; add: "Add"; label: "Add People"; ready: !People.busy; act => { People.start-add(1); } }
+    With { none: "Nobody yet."; }
+    if !root.new && !People.admin: Gap { }
+    if !root.new && !People.admin: Heading { text: "What It Can Open"; hint: "The same access as on the page of each dataset"; add: "Add"; label: "Add Datasets"; ready: !People.busy; act => { People.start-add(2); } }
+    if !root.new && !People.admin: Opens { none: "Nothing yet. Press Add to pick a dataset."; }
     if People.clash && !root.new: Gap { }
     if People.clash && !root.new: AskRow { icon: Ic.tag; name: "Give a New Number"; about: "One that is free on all TrueNAS servers. The datasets let it do the same as before. Crawlspace takes a snapshot of each first"; action: "Give"; label: "Give a New Number"; question: "Give " + People.name + " a new number on all TrueNAS servers now?"; yes: "Give It"; ready: !People.busy; act => { People.renumber(); } }
     if !root.new && !People.admin: Gap { }
     if !root.new && !People.admin: EndCard { name: "Delete This Group"; about: People.servers > 1 ? "On " + People.places + ". Its people stay, but lose what it lets them do" : "Its people stay, but lose what it lets them do"; action: "Delete"; label: "Delete the group " + People.name; question: "Delete " + People.name + (People.servers > 1 ? " on " + People.places : "") + "? Its people stay, but lose what it lets them do."; ready: !People.busy; act => { People.drop-group(People.name); } }
-}
-
-// Everything anew: for datasets whose permissions are a mess.
-component ResetPage inherits Page {
-    of: "Users and Groups";
-    title: "Reset Permissions";
-    back => { People.form = 0; }
-    message: People.message;
-    note: People.busy ? "Working. A lot of files take a while." : "";
-    Hint { text: "For permissions that are a mess. Crawlspace takes a snapshot of each dataset first. Then root owns everything in it, and all old permissions make place for the ones that you pick here, also on the files that are there. No file is changed or deleted. Datasets inside of a picked one are left alone. Try it with a small dataset first."; }
-    Gap { }
-    Heading { text: "Datasets to Reset"; }
-    Picks { icon: Ic.storage; }
-    Gap { }
-    Heading { text: "Who Has Access Then"; hint: "To all datasets that you picked. Servers keep what their NFS shares let them do"; }
-    Levels { of: " after the reset"; }
-    Gap { }
-    EndCard {
-        icon: Ic.restart;
-        name: "Reset Permissions";
-        about: People.changed-picks ? "A snapshot of each dataset is taken first" : "Pick a dataset above first";
-        action: People.busy ? "Working…" : "Reset";
-        yes: "Reset";
-        label: "Reset the Permissions";
-        question: "Replace all permissions in " + People.picked-names + "? Who has access by the old ones and is not in this list loses it.";
-        ready: People.changed-picks && !People.busy;
-        act => { People.reset(); }
-    }
 }
 
 component NumbersPage inherits Page {
@@ -204,7 +150,7 @@ component NumbersPage inherits Page {
 
 export component PeoplePage inherits Rectangle {
     callback connections();
-    if People.form == 0 && People.opened == "": Page {
+    if People.form == 0: Page {
         title: "Users and Groups";
         notice: People.notice;
         notice-bad: People.notice-bad;
@@ -213,7 +159,7 @@ export component PeoplePage inherits Rectangle {
         if People.problem != "": Text { text: People.problem; font-size: 12px; color: Look.bad; wrap: word-wrap; }
         if People.servers > 0 && !People.ready && People.problem == "": Hint { text: People.servers > 1 ? "Asking the TrueNAS servers…" : "Asking the TrueNAS…"; }
         if People.ready: Heading { text: "People"; hint: People.servers > 1 ? "Who signs in to the shares from Windows. The same on all TrueNAS servers" : "Who signs in to the shares from Windows"; add: "Add"; label: "Add a Person"; ready: !People.busy; act => { People.start(1, ""); } }
-        if People.ready && People.members.length == 0: EmptyCard { icon: Ic.person; title: "Nobody Yet"; sub: "Servers need no user here. Pick them on the Shares page"; }
+        if People.ready && People.members.length == 0: EmptyCard { icon: Ic.person; title: "Nobody Yet"; sub: "Servers need no user here. Add them on the page of a dataset, under Shares"; }
         for m in People.ready ? People.members : []: RowCard { icon: Ic.person; title: m.name; sub: m.details; state: 1; state-text: m.state; opens: !People.busy; open => { People.start(3, m.name); } }
         if People.ready: Gap { }
         if People.ready: Heading { text: "Groups"; hint: "For several people with the same access"; add: "Add"; label: "Add a Group"; ready: !People.busy; act => { People.start(2, ""); } }
@@ -221,21 +167,23 @@ export component PeoplePage inherits Rectangle {
         for g in People.ready ? People.groups : []: RowCard { icon: Ic.people; title: g.name; sub: g.details; state: 1; state-text: g.state; opens: !People.busy; open => { People.start(4, g.name); } }
         if People.ready && People.gone > 0: Gap { }
         if People.ready && People.gone > 0: RowCard { icon: Ic.tag; title: "Numbers of Deleted Accounts"; sub: People.gone == 1 ? "1 number is kept back" : People.gone + " numbers are kept back"; opens: !People.busy; open => { People.start(6, ""); } }
-        if People.ready: Gap { }
-        if People.ready: Heading { text: "Who Has Access"; hint: "To each dataset. Open one to change it"; }
-        if People.ready && People.datasets.length == 0: EmptyCard { icon: Ic.storage; title: "No Dataset Yet"; sub: "Add one on the Shares page"; }
-        for d in People.ready ? People.datasets : []: VerticalLayout {
-            spacing: 6px;
-            if d.head != "": Text { text: d.head; font-size: 12px; font-weight: 600; color: Look.text-dim; }
-            RowCard { icon: Ic.storage; title: d.name; sub: d.summary; opens: d.editable && !People.busy; open => { People.open(d.key); } }
-        }
-        if People.ready && People.datasets.length > 0: RowCard { icon: Ic.restart; title: "Reset Permissions"; sub: "Start again with clean ones, for one or several datasets"; opens: !People.busy; open => { People.start(5, ""); } }
     }
-    if People.form == 1 || People.form == 3: PersonPage { }
-    if People.form == 2 || People.form == 4: GroupPage { }
-    if People.form == 5: ResetPage { }
+    if People.inside == 0 && (People.form == 1 || People.form == 3): PersonPage { }
+    if People.inside == 0 && (People.form == 2 || People.form == 4): GroupPage { }
+    if People.form != 0 && People.inside != 0: AddPage {
+        property <string> name: People.name != "" ? People.name : People.form == 1 ? "the New Person" : "the New Group";
+        of: People.name != "" ? People.name : People.form == 1 ? "Add a Person" : "Add a Group";
+        title: People.inside == 2 ? "Add Datasets" : People.form == 1 || People.form == 3 ? "Add to Groups" : "Add People";
+        held: People.touched || People.password != "" || People.form < 3 || People.adds-count > 0;
+        back => { People.inside = 0; }
+        rows: People.adds;
+        count: People.adds-count;
+        levels: People.inside == 2;
+        level <=> People.add-level;
+        none: People.inside == 2 ? "It can open all datasets already" : People.form == 1 || People.form == 3 ? "There is no other group" : "There is nobody else";
+        note: "Nothing changes before you press " + (People.form < 3 ? "Add" : "Save") + " on the page of " + self.name + ".";
+        pick(i, on) => { People.pick-add(i, on); }
+        saved => { People.add(); }
+    }
     if People.form == 6: NumbersPage { }
-    for d in People.form == 0 ? People.datasets : []: Rectangle {
-        if People.opened == d.key: RightsPage { d: d; }
-    }
 }

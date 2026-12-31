@@ -10,6 +10,8 @@ export global Copies {
     in-out property <string> of;
     in property <string> of-name;
     in property <string> of-on;
+    // of-name are several
+    in property <bool> several;
     in property <[string]> places;
     in-out property <int> place;
     // the same Proxmox host has both, or another thing to think about, or ""
@@ -60,7 +62,7 @@ export component BackUpPage inherits Page {
     saved => { Copies.start(); }
     message: Copies.message;
     note: Copies.busy ? "Setting it up on both TrueNAS servers…" : "";
-    Hint { text: "Each night, another TrueNAS fetches what is new in " + Copies.of-name + ". Nobody can change the copy, and this TrueNAS can't either. Datasets inside of this one are not in it: back them up on their own pages."; }
+    Hint { text: "Each night, another TrueNAS fetches what is new in " + Copies.of-name + ". Nobody can change the copy, and this TrueNAS can't either. Datasets inside of " + (Copies.several ? "them are not in it: pick them, too." : "this one are not in it: back them up on their own pages."); }
     SettingCard { icon: Ic.storage; title: "Copy To"; description: "In the dataset backups there, under a name that nothing has yet"; control-width: 260px; fill: true; ComboBox { accessible-label: "Copy To"; model: Copies.places; current-index <=> Copies.place; selected => { Copies.picked(); } } }
     Times { }
     if Copies.warning != "": Text { text: Copies.warning; font-size: 12px; color: Look.bad; wrap: word-wrap; }

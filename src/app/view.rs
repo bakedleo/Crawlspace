@@ -2,7 +2,7 @@
 //! draws the same windows into picture files.
 
 use crawlspace::core::copies::{Copy, Went};
-use crate::{CopyRow, PoolRow, ConnectionRow, DatasetRow, AccountRow, LevelRow, NumberRow, People, RightsRow, NasRow, Shares, FirstIp, HostRow, IconTile, Look, MachineRow, Machines, MainWindow, New, StepRow};
+use crate::{CopyRow, PoolRow, ConnectionRow, DatasetRow, AccountRow, NumberRow, People, PickRow, WhoRow, NasRow, Shares, FirstIp, HostRow, IconTile, Look, MachineRow, Machines, MainWindow, New, StepRow};
 use crawlspace::core::appearance::{Appearance, Palette, ThemeMode};
 use crawlspace::core::icon::{icon_style, render_icon, IconStyle, ICONS};
 use crawlspace::core::create::{Place, Plan, Setup, Step, System};
@@ -216,7 +216,6 @@ pub fn unifi(w: &MainWindow, address: Option<&str>, state: Option<&Result<(), St
     w.set_unifi(ConnectionRow { problem: if address.is_some() { problem } else { "" }.into(), details: details.into(), state: dot as i32, state_text: text.into(), ..Default::default() });
 }
 
-/// A TrueNAS with its datasets. `mounted` says on how many servers one is.
 /// A copy from another TrueNAS.
 pub fn copy_row(address: &str, c: &Copy) -> CopyRow {
     let (went, text, details) = c.about(chrono::Local::now());
@@ -229,7 +228,20 @@ pub fn copy_row(address: &str, c: &Copy) -> CopyRow {
     CopyRow { key: format!("{address}/{}", c.id).into(), name: c.name().into(), details: details.into(), state: dot as i32, state_text: text.into() }
 }
 
-pub fn nas_row(address: &str, r: Option<&Reading>, problem: &str, busy: bool, mounted: impl Fn(&Dataset) -> usize) -> NasRow {
+/// What a line of the list says about one dataset.
+#[derive(Default)]
+pub struct About {
+    /// Who has access.
+    pub who: String,
+    /// What is wrong, or "".
+    pub trouble: String,
+    /// Its permissions are being reset.
+    pub working: bool,
+    pub picked: bool,
+}
+
+/// A TrueNAS with its datasets.
+pub fn nas_row(address: &str, r: Option<&Reading>, problem: &str, busy: bool, about: impl Fn(&Reading, &Dataset) -> About) -> NasRow {
     let (dot, text) = match r {
         _ if !problem.is_empty() => (Dot::Problem, "Not connected"),
         _ if busy => (Dot::Busy, if r.is_some() { "Working…" } else { "Connecting…" }),
@@ -237,23 +249,36 @@ pub fn nas_row(address: &str, r: Option<&Reading>, problem: &str, busy: bool, mo
         Some(_) => (Dot::Good, "Connected"),
     };
     let row = |r: &Reading, d: &Dataset| {
-        let mut details = format!("{}, {}", d.id, size(d.used));
-        if d.locked {
-            details += ". Locked";
+        let a = about(r, d);
+        // (one in another one: its name alone may not say where)
+        let mut parts = vec![if d.id.matches('/').count() > 1 { format!("{}, {}", d.id, size(d.used)) } else { size(d.used) }];
+        let locked = d.locked || d.path.is_empty();
+        if locked {
+            parts.push("Locked".into());
         }
-        match mounted(d) {
-            0 => {}
-            1 => details += ". Mounted on 1 server",
-            n => details += &format!(". Mounted on {n} servers"),
+        if a.trouble.is_empty() {
+            parts.push(a.who);
+        } else {
+            parts.push(a.trouble.clone());
         }
         if crawlspace::core::nas::take_over(r, d, "", |_| None).is_some() {
-            details += ". Its NFS shares were not made by Crawlspace. Open it to take them over";
+            parts.push("Its NFS shares were not made by Crawlspace. Open it to take them over".into());
         }
         let inside = r.inside(d);
         if !inside.is_empty() {
-            details += &format!(". Folders in it are shared too: {}", inside.join(", "));
+            parts.push(format!("Folders in it are shared too: {}", inside.join(", ")));
         }
-        DatasetRow { id: d.id.as_str().into(), name: d.name().into(), details: details.into(), smb: r.smb_of(d).is_some_and(|s| s.enabled), nfs: r.is_nfs(d), locked: d.locked || d.path.is_empty(), ..Default::default() }
+        parts.retain(|p| !p.is_empty());
+        let (smb, nfs) = (r.smb_of(d).is_some_and(|s| s.enabled), r.is_nfs(d));
+        let (dot, text) = match (smb, nfs) {
+            _ if a.working => (Dot::Busy, "Resetting\u{2026}"),
+            _ if !a.trouble.is_empty() => (Dot::Busy, "Needs a look"),
+            (true, true) => (Dot::Good, "SMB and NFS"),
+            (true, false) => (Dot::Good, "SMB"),
+            (false, true) => (Dot::Good, "NFS"),
+            _ => (Dot::Idle, "Not shared"),
+        };
+        DatasetRow { id: d.id.as_str().into(), name: d.name().into(), details: parts.join(". ").into(), state: dot as i32, state_text: text.into(), locked, working: a.working, picked: a.picked }
     };
     let datasets: Vec<DatasetRow> = r.map(|r| r.datasets.iter().map(|d| row(r, d)).collect()).unwrap_or_default();
     NasRow {
@@ -298,53 +323,113 @@ pub fn numbers(g: &People, all: &All, files: &BTreeMap<String, Result<Vec<accoun
     }
 }
 
-/// The levels that are picked, for one dataset or, without a path, for a reset. Beside a person
-/// is what a group adds to that.
-pub fn levels(all: &All, address: &str, path: &str, picked: &[(Option<Who>, String, Level)]) -> Vec<LevelRow> {
-    let here: All = all.iter().filter(|(a, _)| path.is_empty() || *a == address).map(|(a, r)| (a.clone(), r.clone())).collect();
+/// Who is in a group, or the groups of a person, in words, by name.
+pub fn members(all: &All) -> impl Fn(&str) -> String {
+    let (people, groups) = (accounts::people(all), accounts::groups(all));
+    move |name| match (people.iter().find(|p| p.name == name), groups.iter().find(|g| g.name == name)) {
+        (Some(p), _) if p.with.is_empty() => p.full_name.clone(),
+        (Some(p), _) => format!("In {}", accounts::listed(&p.with)),
+        (_, Some(g)) if g.with.is_empty() => "Nobody is in it".into(),
+        (_, Some(g)) => accounts::listed(&g.with),
+        _ => String::new(),
+    }
+}
+
+/// Puts the titles over the groups and the people of a list to add from.
+pub fn heads(rows: &mut [PickRow]) {
+    let mut last = -1;
+    for r in rows {
+        r.head = if r.kind == last { "" } else if r.kind == 0 { "People" } else { "Groups" }.into();
+        last = r.kind;
+    }
+}
+
+/// Changes a check box in a list to add from, and says how many are on.
+pub fn pick(rows: &ModelRc<PickRow>, i: i32, on: bool) -> i32 {
+    if let Some(r) = rows.row_data(i.max(0) as usize) {
+        rows.set_row_data(i.max(0) as usize, PickRow { on, ..r });
+    }
+    rows.iter().filter(|r| r.on).count() as i32
+}
+
+/// Those with access to a dataset, and those that can get it: groups first. `picked` has everybody
+/// with the level that is picked, and `shown` says who is on the page.
+pub fn who(all: &All, address: &str, path: &str, picked: &[(Who, String, Level)], shown: impl Fn(&str, Level) -> bool) -> (Vec<WhoRow>, Vec<PickRow>) {
+    let here: All = all.iter().filter(|(a, _)| *a == address).map(|(a, r)| (a.clone(), r.clone())).collect();
     let people = accounts::people(&here);
     let acl = here.get(address).and_then(|r| r.acls.get(path));
     let named: Vec<(String, Level)> = picked.iter().map(|(_, n, l)| (n.clone(), *l)).collect();
-    let row = |(who, name, level): &(Option<Who>, String, Level)| {
-        let person = people.iter().find(|p| p.name == *name && !matches!(who, Some(Who::Servers(..))));
-        let note = person.and_then(|p| accounts::through(p, &named)).map(|(group, more)| {
-            let may = if more == Level::Change { "read and change" } else { "read" };
-            match who {
-                Some(Who::Person(u)) if *level != Level::None && acl.is_some_and(|a| a.alone(*u)) => format!("Only this counts here, although {group} may {may}"),
-                _ => format!("Can {may} anyway, through {group}"),
-            }
-        });
-        LevelRow { name: name.as_str().into(), level: *level as i32, person: person.is_some(), note: note.unwrap_or_default().into() }
-    };
-    picked.iter().map(row).collect()
-}
-
-/// The people, the groups, and what these may do in each dataset.
-pub fn people(g: &People, all: &All) {
-    let mut datasets: Vec<RightsRow> = vec![];
-    for (address, r) in all {
-        for (i, (path, a)) in r.acls.iter().enumerate() {
-            let head = if i == 0 && all.len() > 1 { address.as_str() } else { "" };
-            datasets.push(RightsRow { key: format!("{address}|{path}").into(), head: head.into(), name: path.strip_prefix("/mnt/").unwrap_or(path).into(), summary: r.summary(path).into(), editable: a.problem().is_none() });
+    let members = members(&here);
+    let (mut rows, mut adds) = (vec![], vec![]);
+    let (persons, groups): (Vec<_>, Vec<_>) = picked.iter().partition(|p| matches!(p.0, Who::Person(_)));
+    for (who, name, level) in groups.into_iter().chain(persons) {
+        let kind = !matches!(who, Who::Person(_)) as i32;
+        let more = people.iter().find(|p| p.name == *name).filter(|_| kind == 0).and_then(|p| accounts::through(p, &named));
+        let by = |more: &(String, Level)| format!("Can {} it already, by {}", if more.1 == Level::Change { "change" } else { "read" }, more.0);
+        if shown(name, *level) {
+            let details = match (&more, who) {
+                (Some((group, l)), Who::Person(u)) if *level != Level::None && acl.is_some_and(|a| a.alone(*u)) => format!("Only this counts here, although {group} may {}", if *l == Level::Change { "read and change" } else { "read" }),
+                (Some((group, l)), _) => format!("Can {} it anyway, by {group}", if *l == Level::Change { "change" } else { "read" }),
+                _ => members(name),
+            };
+            rows.push(WhoRow { key: name.as_str().into(), name: name.as_str().into(), details: details.into(), kind, level: *level as i32, by: Default::default() });
+        } else {
+            adds.push(PickRow { key: name.as_str().into(), head: Default::default(), name: name.as_str().into(), details: more.as_ref().map_or_else(|| members(name), by).into(), kind, on: false });
         }
     }
+    heads(&mut adds);
+    (rows, adds)
+}
+
+/// What a person or a group can open: what it has itself with the level to pick, then what comes by
+/// a group. And the datasets that can be added.
+pub fn opens(all: &All, a: &Account, person: bool, with: &[String], picked: &BTreeMap<(String, String), Level>) -> (Vec<WhoRow>, Vec<PickRow>) {
+    let (mut own, mut by, mut adds) = (vec![], vec![], vec![]);
+    for o in accounts::opens(all, a, person, with, |on, path| picked.get(&(on.into(), path.into())).copied()) {
+        let key: SharedString = format!("{}|{}", o.on, o.path).into();
+        let name: SharedString = accounts::short_name(all, &o.on, &o.path).into();
+        let place = format!("On {}", o.on);
+        let can = |l: Level| if l == Level::Change { "Read and change" } else { "Read only" };
+        if o.own != Level::None || picked.contains_key(&(o.on.clone(), o.path.clone())) {
+            let details = match (&o.by, o.fixed) {
+                (_, true) => format!("{place}. Its permissions are changed in TrueNAS, or reset on its page"),
+                (Some((group, l)), _) => format!("{place}. {} anyway, by {group}", can(*l)),
+                _ => place,
+            };
+            own.push(WhoRow { key, name, details: details.into(), kind: 3, level: o.own as i32, by: if o.fixed { can(o.own).into() } else { Default::default() } });
+            continue;
+        }
+        if let Some((group, l)) = &o.by {
+            by.push(WhoRow { key: key.clone(), name: name.clone(), details: format!("{place}. {}", can(*l)).into(), kind: 3, level: *l as i32, by: format!("By {group}").into() });
+        }
+        if !o.fixed {
+            let details = o.by.map_or(place.clone(), |(group, l)| format!("{place}. Can {} it already, by {group}", if l == Level::Change { "change" } else { "read" }));
+            adds.push(PickRow { key, head: Default::default(), name, details: details.into(), kind: 3, on: false });
+        }
+    }
+    own.extend(by);
+    (own, adds)
+}
+
+/// The people and the groups.
+pub fn people(g: &People, all: &All) {
     let row = |a: &Account, details: String| {
         let differs = a.differs();
         let state = if a.number().is_none() { "Number differs" } else if differs.is_some() && !a.missing.is_empty() { "Missing" } else if differs.is_some() { "Differs" } else { "" };
         AccountRow { name: a.name.as_str().into(), details: differs.map_or(details.clone(), |d| format!("{details}. {d}")).into(), state: if a.admin { "" } else { state }.into() }
     };
     let members = accounts::people(all).into_iter().map(|a| {
-        let mut details = if a.with.is_empty() { "In no group".to_string() } else { format!("In {}", a.with.join(", ")) };
-        details += if a.smb { ". Signs in to SMB shares" } else { ". Does not sign in to SMB shares" };
+        let mut details = if a.with.is_empty() { "In no group".to_string() } else { format!("In {}", accounts::listed(&a.with)) };
         if a.admin {
             details += ". An admin, so everything but the groups is changed in TrueNAS";
+        } else if a.smb {
+            details += &format!(". {}", accounts::can_open(all, &a, true));
+        } else {
+            details += ". Does not sign in to SMB shares";
         }
         row(&a, details)
     });
-    let groups = accounts::groups(all).iter().map(|a| row(a, if a.with.is_empty() { "Nobody is in it".into() } else { a.with.join(", ") })).collect();
-    if let Some(all) = renew(&g.get_datasets(), datasets, |a, b| a.key == b.key, |_, r| r) {
-        g.set_datasets(all);
-    }
+    let groups = accounts::groups(all).iter().map(|a| row(a, format!("{}. {}", if a.with.is_empty() { "Nobody is in it".into() } else { accounts::listed(&a.with) }, accounts::can_open(all, a, false)))).collect();
     if let Some(all) = renew(&g.get_members(), members.collect(), |a, b| a.name == b.name, |_, r| r) {
         g.set_members(all);
     }

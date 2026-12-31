@@ -69,8 +69,9 @@ fn old_name(name: &str) -> String {
 /// Something about users, groups and their rights. (No Debug: there can be a password in it.)
 #[derive(Clone)]
 pub enum Deed {
-    /// In one dataset. The last: also for the files that are in it.
-    Rights(String, Vec<(Who, Level)>, bool),
+    /// In one dataset, also for the files that are in it, after a snapshot. Servers keep what they
+    /// have, and get what their shares need.
+    Rights(String, Vec<(Who, Level)>),
     /// Somebody who signs in to SMB shares or, without that, only owns files. Made with this
     /// number if it is not there. All other groups that it is in stay.
     Person { name: String, full_name: String, uid: i64, smb: bool, password: String, join: Vec<Join>, leave: Vec<String> },
@@ -85,6 +86,9 @@ pub enum Deed {
     /// A new list for each of these datasets, also for what is in it, after a snapshot. The
     /// servers get what their shares need.
     Reset(Vec<String>, Vec<(Who, Level)>),
+    /// One after another. The rest is not done when a person or a group could not be changed, and
+    /// goes on when it is only one of the datasets.
+    Several(Vec<Deed>),
 }
 
 /// A group by its name, and the number that it gets where it is not there yet.
@@ -241,6 +245,21 @@ impl Nas {
     /// The users, the groups, and the access lists of these datasets.
     pub async fn rights(&self, paths: &[String]) -> Said<Rights> {
         self.open().await?.rights(paths).await
+    }
+
+    /// The datasets in which servers can't open all of the first folders, though their share lets
+    /// them. What the dataset itself says of them is in `r` already.
+    pub async fn closed(&self, r: &Rights) -> Said<Vec<String>> {
+        let mut s = self.open().await?;
+        let mut all = vec![];
+        for one in &r.servers {
+            let Some(who) = one.who().filter(|w| !matches!(w, Who::Servers(0, _))) else { continue };
+            let fits = r.acls.get(&one.path).is_some_and(|a| a.problem().is_none());
+            if fits && !all.contains(&one.path) && s.closed_inside(&one.path, who, one.need()).await? {
+                all.push(one.path.clone());
+            }
+        }
+        Ok(all)
     }
 
     pub async fn deed(&self, d: &Deed, paths: &[String]) -> (Said<()>, Option<Rights>) {
@@ -528,6 +547,7 @@ impl Session {
             Change::MakeUser(number) => return self.make_servers(*number).await,
             Change::Grant { path, user, group, write } => return self.grant(path, user, group, *write, false).await,
             Change::GrantAll { path, user, group, write } => return self.grant(path, user, group, *write, true).await,
+            Change::Rights { path, new } => return self.open_to(path, &new.iter().map(|(w, _, l)| (*w, *l)).collect::<Vec<_>>()).await,
         }
         .map(|_| ())
     }
@@ -756,16 +776,42 @@ impl Session {
         Ok(())
     }
 
+    /// Whom the servers are in a dataset, and what their shares let them do. (Root may do
+    /// everything.)
+    async fn needs(&mut self, path: &str) -> Said<Vec<(Who, Level)>> {
+        let mut r = Rights { acls: [(path.to_string(), Acl::default())].into(), ..Default::default() };
+        let shares = self.rows::<Nfs>("sharing.nfs.query", json!([])).await?.into_iter().filter(|s| s.enabled).collect();
+        self.servers(&mut r, shares).await?;
+        Ok(r.servers.iter().filter_map(|s| Some((s.who().filter(|w| !matches!(w, Who::Servers(0, _)))?, s.need()))).collect())
+    }
+
+    /// Other levels for some, on top of what there is now, so that a change made in TrueNAS
+    /// meanwhile stays.
+    async fn open_to(&mut self, path: &str, new: &[(Who, Level)]) -> Said<()> {
+        let acl = self.acl(path).await?;
+        let mut all = new.to_vec();
+        all.extend(self.needs(path).await?.into_iter().map(|(w, need)| (w, need.max(acl.level(w)))));
+        self.no_other_work().await?;
+        self.snapshot(path.strip_prefix("/mnt/").unwrap_or_default(), "before-permissions").await?;
+        self.set_acl(path, &acl, &all, true).await
+    }
+
     async fn deed(&mut self, d: &Deed) -> Said<()> {
         match d {
-            Deed::Rights(path, new, all) => {
-                // (from what there is now, so that a change made in TrueNAS meanwhile stays)
-                let acl = self.acl(path).await?;
-                if *all {
-                    self.no_other_work().await?;
-                    self.snapshot(path.strip_prefix("/mnt/").unwrap_or_default(), "before-permissions").await?;
+            Deed::Rights(path, new) => return self.open_to(path, new).await,
+            Deed::Several(all) => {
+                let mut problems = vec![];
+                for d in all {
+                    Box::pin(self.mend(d)).await?;
+                    match (Box::pin(self.deed(d)).await, d) {
+                        (Ok(()), _) => {}
+                        (Err(why), Deed::Rights(path, _)) => problems.push(format!("{}: {why}", path.trim_start_matches("/mnt/"))),
+                        // (it names the dataset itself)
+                        (Err(why), Deed::Reset(..)) => problems.push(why),
+                        (Err(why), _) => return Err(why),
+                    }
                 }
-                return self.set_acl(path, &acl, new, *all).await;
+                return if problems.is_empty() { Ok(()) } else { Err(problems.join(" ")) };
             }
             Deed::Person { name, full_name, uid, smb, password, join, leave } => {
                 let (users, mut groups) = self.accounts().await?;
@@ -1099,9 +1145,7 @@ impl Session {
     async fn reset(&mut self, path: &str, new: &[(Who, Level)], picked: &[String]) -> Said<()> {
         let id = path.strip_prefix("/mnt/").filter(|id| Dataset { id: id.to_string(), ..Default::default() }.is_ours()).ok_or("Only datasets can be reset, not a whole pool or what TrueNAS keeps for itself.")?;
         let mut acl = self.any_acl(path).await?;
-        let mut r = Rights { acls: [(path.to_string(), Acl::default())].into(), ..Default::default() };
-        let shares = self.rows::<Nfs>("sharing.nfs.query", json!([])).await?.into_iter().filter(|s| s.enabled).collect();
-        self.servers(&mut r, shares).await?;
+        let needs = self.needs(path).await?;
         self.no_other_work().await?;
         let inside = self.inside(path, picked).await?;
         self.snapshot(id, "before-reset").await?;
@@ -1109,11 +1153,10 @@ impl Session {
             acl = self.turn_on(id, path).await?;
         }
         let mut all: Vec<(Who, Level)> = new.to_vec();
-        for s in &r.servers {
-            let Some(who) = s.who().filter(|w| !matches!(w, Who::Servers(0, _))) else { continue };
+        for (who, need) in needs {
             match all.iter_mut().find(|(w, _)| *w == who) {
-                Some(a) => a.1 = a.1.max(s.need()),
-                None => all.push((who, s.need())),
+                Some(a) => a.1 = a.1.max(need),
+                None => all.push((who, need)),
             }
         }
         let people = all.iter().any(|(w, l)| !matches!(w, Who::Servers(..)) && *l != Level::None);
@@ -1409,7 +1452,8 @@ pub(super) mod tests {
         let alex = Who::Servers(3005, 3001);
         assert_eq!(r.short(&paths[0]).and_then(|s| s.who()), Some(alex));
         for d in [
-            Deed::Rights(paths[0].clone(), vec![(alex, Level::Read), (Who::Group(3002), Level::Change)], true),
+            // (alex is whom the servers are, and gets what the share needs without being named)
+            Deed::Rights(paths[0].clone(), vec![(Who::Group(3002), Level::Change)]),
             Deed::Person { name: "kim".into(), full_name: String::new(), uid: 4001, smb: true, password: "pw".into(), join: vec![Join { name: "family".into(), gid: 4000 }], leave: vec![] },
             Deed::Person { name: "alex".into(), full_name: String::new(), uid: 4002, smb: true, password: String::new(), join: vec![Join { name: "films".into(), gid: 4003 }], leave: vec!["family".into(), "gone".into()] },
             Deed::Team { group: Join { name: "family".into(), gid: 4000 }, join: vec!["alex".into(), "nobody-here".into()], leave: vec!["admin".into()] },
@@ -1521,9 +1565,15 @@ pub(super) mod tests {
             "filesystem.setacl" => panic!("changed"),
             m => Ok(there(m)),
         });
-        let rights = Deed::Rights("/mnt/tank/music".into(), vec![(Who::Group(5000), Level::Read)], true);
+        let rights = Deed::Rights("/mnt/tank/music".into(), vec![(Who::Group(5000), Level::Read)]);
         assert!(nas(false).await.deed(&rights, &[]).await.0.unwrap_err().starts_with("There is no snapshot"));
         assert!(nas(true).await.deed(&rights, &[]).await.0.unwrap_err().contains("still changing the permissions"));
+        // several datasets: each says why, and an account that can't be changed stops the rest
+        let more = |first| Deed::Several(vec![first, Deed::Reset(vec!["/mnt/tank/films".into()], vec![])]);
+        let why = nas(false).await.deed(&more(rights), &[]).await.0.unwrap_err();
+        assert!(why.starts_with("tank/music: There is no snapshot") && why.contains("tank/films: There is no snapshot"), "{why}");
+        let why = nas(false).await.deed(&more(Deed::DropPerson("daemon".into())), &[]).await.0.unwrap_err();
+        assert!(!why.contains("tank/films"), "{why}");
     }
 
     #[tokio::test]

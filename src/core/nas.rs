@@ -1,7 +1,7 @@
 //! The shares of a TrueNAS: what there is of each dataset, what the user wants, and the changes
 //! from one to the other. TrueNAS Scale 25.04 and later.
 
-use super::rights::Level;
+use super::rights::{Level, Who};
 use super::copies::Copy;
 use super::watch::Space;
 use serde::{Deserialize, Serialize};
@@ -318,6 +318,9 @@ pub enum Change {
     Grant { path: String, user: String, group: String, write: bool },
     /// The same for files that others wrote, each with rights of its own: after a snapshot.
     GrantAll { path: String, user: String, group: String, write: bool },
+    /// Other levels for people and groups, also for the files that are there, after a snapshot. The
+    /// servers keep theirs, and get what their shares need. With the names, for the user.
+    Rights { path: String, new: Vec<(Who, String, Level)> },
 }
 
 const ALONE: &str = "DEFAULT_SHARE";
@@ -402,7 +405,7 @@ fn wanted(d: &Dataset, a: &Access, w: &Wish) -> Result<Access, &'static str> {
         vec![w.network.clone()]
     };
     if !everybody && networks.is_empty() && readers.is_empty() && writers.is_empty() {
-        return Err("Pick the servers that may use it, or switch NFS off.");
+        return Err("Add the servers that may use it, or switch NFS off.");
     }
     let one = |old: &Option<Nfs>, s: Nfs| owned(w, Nfs { ro: s.ro, networks: s.networks, hosts: s.hosts, ..old.clone().unwrap_or(Nfs { path: d.path.clone(), enabled: true, ..Default::default() }) });
     Ok(Access {
@@ -529,6 +532,7 @@ impl Change {
             Change::MakeUser(_) => ("Make a User for the Servers".into(), format!("Named {SERVERS}. All servers use it by NFS, and nobody can sign in with it")),
             Change::Grant { write, .. } => (format!("Let the Servers {} the Files", if *write { "Read and Change" } else { "Read" }), "Where they can't yet. If a folder in it is closed to them, all files get the permissions of the dataset, after a snapshot".into()),
             Change::GrantAll { write, .. } => (format!("Let the Servers {} All the Files", if *write { "Read and Change" } else { "Read" }), "After a snapshot. Every file gets the permissions of the dataset, also what a server wrote as another user".into()),
+            Change::Rights { .. } => ("Change Who Has Access".into(), "Also to the files and folders that are there now".into()),
             Change::Run(s) => (format!("Turn On {}", if *s == "nfs" { "NFS" } else { "SMB" }), "The service, now and at each start of the TrueNAS".into()),
         }
     }
@@ -567,7 +571,7 @@ pub fn made_up(r: &mut Reading, c: &Change) {
         Change::DropNfs(i) => r.nfs.retain(|s| s.id != i),
         Change::Run(s) => r.on.push(s.into()),
         Change::MakeUser(uid) => r.people.push(Person { id: 9, name: SERVERS.into(), group: SERVERS.into(), uid }),
-        Change::Grant { .. } | Change::GrantAll { .. } => {}
+        Change::Grant { .. } | Change::GrantAll { .. } | Change::Rights { .. } => {}
     }
 }
 
@@ -681,7 +685,7 @@ mod tests {
         let d = r.datasets.iter().find(|d| d.name() == "archive").unwrap();
         let mut w = Wish::of(&r, d);
         set(&[], &[])(&mut w);
-        assert!(changes(&r, d, &w).unwrap_err().starts_with("Pick the servers"));
+        assert!(changes(&r, d, &w).unwrap_err().starts_with("Add the servers"));
         // one that somebody left open to everybody in TrueNAS stays until it is changed
         let mut open = r.clone();
         open.nfs.iter_mut().for_each(|s| s.networks.clear());

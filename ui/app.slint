@@ -5,12 +5,13 @@ import { Machines, MachinesPage, PanelWindow } from "machines.slint";
 import { UbuntuPage, Servers } from "ubuntu.slint";
 import { UbuntuPage } from "ubuntu.slint";
 export { Servers, ServerRow, ShareRow, SourceRow, DifferenceRow } from "ubuntu.slint";
-import { Shares, SharesPage, NasRow, DatasetRow, MountRow, ChangeRow, FoundRow } from "shares.slint";
-export { Shares, NasRow, DatasetRow, MountRow, ChangeRow, FoundRow }
+import { Shares, SharesPage, NasRow, DatasetRow, ChangeRow, FoundRow } from "shares.slint";
+export { Shares, NasRow, DatasetRow, ChangeRow, FoundRow }
+export { WhoRow, PickRow, BulkRow } from "shared.slint";
 import { Copies, CopyRow } from "copies.slint";
 export { Copies, CopyRow }
-import { People, PeoplePage, RightsRow, LevelRow, AccountRow, PickRow } from "people.slint";
-export { People, RightsRow, LevelRow, AccountRow, PickRow }
+import { People, PeoplePage, AccountRow } from "people.slint";
+export { People, AccountRow }
 import { Updates, UpdatesPage } from "updates.slint";
 export { Updates }
 import { GeneralPage, FirstIp } from "general.slint";
@@ -311,11 +312,13 @@ export component MainWindow inherits Window {
         root.key-open = false;
         if (root.c-form != 0) { root.edit-connection(""); root.c-form = 0; }
         if (Shares.opened != "") { Shares.cancel(); Shares.opened = ""; }
+        if (Shares.selecting) { Shares.select(false); }
+        Shares.inside = 0;
         Shares.new-on = "";
         if (Copies.of != "" || Copies.opened != "") { Copies.close(); }
-        if (People.opened != "") { People.open(""); People.opened = ""; }
         People.password = "";
         People.form = 0;
+        People.inside = 0;
         Servers.opened = "";
         Servers.inside = 0;
     }

@@ -90,17 +90,11 @@ fn copies(w: &MainWindow, name: &str) {
     let task = |id: &str, went, why: &str| Some(Task { source: format!("tank/{id}"), host: "truenas.home.arpa".into(), days: 30, hour: 2, went, at: at(1), why: why.into(), whole: true, ..Default::default() });
     let photos = one("photos", 640, task("photos", Went::Good, ""));
     let g = w.global::<Shares>();
-    if name == "shares-open" {
-        let rows = g.get_rows().row_data(0).unwrap().datasets;
-        for (i, d) in rows.iter().enumerate() {
-            rows.set_row_data(i, DatasetRow { backup: "Back Up".into(), backup_text: "A copy each night that nobody can change, with older versions".into(), ..d });
-        }
-    }
     let c = w.global::<Copies>();
     match name {
         "shares-copies" => {
             let r = crawlspace::core::nas::Reading { datasets: vec![], copies: vec![one("archive", 1434, task("archive", Went::Bad, "Connection refused")), photos], ..crawlspace::core::nas::demo() };
-            let row = view::nas_row("truenas-2.home.arpa", Some(&r), "", false, |_| 0);
+            let row = view::nas_row("truenas-2.home.arpa", Some(&r), "", false, |_, _| Default::default());
             let first = g.get_rows().row_data(0).unwrap();
             g.set_rows(ModelRc::new(VecModel::from(vec![row, first])));
         }
@@ -148,67 +142,80 @@ fn servers(g: &Servers) {
 
 /// Its users and groups: the lists, or one of their pages.
 fn people(g: &People, name: &str) {
-    let all = crawlspace::core::accounts::demo();
-    let r = &all["truenas.home.arpa"];
+    use crawlspace::core::accounts;
+    let all = accounts::demo();
     g.set_servers(2);
     g.set_ready(true);
     view::people(g, &all);
-    let picks = |all: &[(&str, &str, bool)]| ModelRc::new(VecModel::from(all.iter().map(|(n, d, on)| PickRow { key: (*n).into(), name: (*n).into(), details: (*d).into(), on: *on }).collect::<Vec<_>>()));
+    let members = view::members(&all);
+    let with = |names: &[&str], kind| ModelRc::new(VecModel::from(names.iter().map(|n| PickRow { key: (*n).into(), name: (*n).into(), details: members(n).into(), kind, on: true, ..Default::default() }).collect::<Vec<_>>()));
     let form = |f, name: &str| {
         g.set_form(f);
         g.set_name(name.into());
     };
-    let levels = |some: Vec<(Option<Who>, String)>, of: &str| {
-        let picked: Vec<_> = some.into_iter().map(|(w, n)| (w, n, w.zip(r.acls.get(of)).map_or(Level::None, |(w, a)| a.level(w)))).collect();
-        g.set_levels(ModelRc::new(VecModel::from(view::levels(&all, "truenas.home.arpa", of, &picked))));
-    };
+    let picked = [(("truenas.home.arpa".to_string(), "/mnt/tank/archive".to_string()), Level::Read)].into();
+    let sam = accounts::people(&all).into_iter().find(|a| a.name == "sam").unwrap();
     match name {
         "people-add" => {
             form(1, "alex");
-            g.set_picks(picks(&[("family", "", true), ("guests", "", false)]));
+            g.set_with(with(&["family"], 1));
             g.set_message("This name is taken already.".into());
         }
-        "people-person" => {
+        "people-person" | "people-datasets" => {
+            form(3, "sam");
+            g.set_signs_in(true);
+            g.set_places("truenas.home.arpa and truenas-2.home.arpa".into());
+            g.set_with(with(&["guests"], 1));
+            let (rows, adds) = view::opens(&all, &sam, true, &sam.with, &picked);
+            g.set_opens(ModelRc::new(VecModel::from(rows)));
+            g.set_opening(true);
+            g.set_touched(true);
+            g.set_adds(ModelRc::new(VecModel::from(adds)));
+            if name == "people-datasets" {
+                g.set_adds_count(view::pick(&g.get_adds(), 1, true));
+                g.set_inside(2);
+            }
+        }
+        "people-clash" => {
             form(3, "sam");
             g.set_signs_in(true);
             g.set_lacking(true);
             g.set_clash(true);
             g.set_places("truenas.home.arpa".into());
             g.set_note("Missing on truenas-2.home.arpa, where its number 3103 belongs to the user kim. Press Give a New Number below to make it the same everywhere.".into());
-            g.set_picks(picks(&[("family", "", true), ("guests", "", false)]));
         }
         "people-group" => {
             form(4, "family");
             g.set_places("truenas.home.arpa and truenas-2.home.arpa".into());
-            g.set_picks(picks(&[("alex", "", true), ("media", "", true), ("sam", "", false)]));
-        }
-        "people-reset" => {
-            form(5, "");
-            g.set_picks(picks(&[("tank/archive", "Servers by NFS (media) may read", true), ("tank/photos", "family may read and change", false)]));
-            g.set_changed_picks(true);
-            levels(crawlspace::core::accounts::everyone(&all).into_iter().map(|n| (None, n)).collect(), "");
+            g.set_with(with(&["alex"], 0));
+            let family = accounts::groups(&all).into_iter().find(|a| a.name == "family").unwrap();
+            g.set_opens(ModelRc::new(VecModel::from(view::opens(&all, &family, false, &[], &Default::default()).0)));
         }
         "people-numbers" => {
             form(6, "");
-            let files = [("truenas.home.arpa".to_string(), Ok(vec![crawlspace::core::accounts::Files { number: 4000, dataset: "tank/photos".into(), files: 312 }])), ("truenas-2.home.arpa".to_string(), Ok(vec![]))].into();
+            let files = [("truenas.home.arpa".to_string(), Ok(vec![accounts::Files { number: 4000, dataset: "tank/photos".into(), files: 312 }])), ("truenas-2.home.arpa".to_string(), Ok(vec![]))].into();
             view::numbers(g, &all, &files, &[4000, 4001]);
-        }
-        "people-rights" => {
-            levels(r.whom("/mnt/tank/videos").into_iter().map(|(w, n)| (Some(w), n)).collect(), "/mnt/tank/videos");
-            g.set_all_files(true);
-            g.set_levels_warning("Servers change files here by NFS as media. Without Read and Change, the apps on them can't.".into());
-            g.set_changed_levels(true);
-            g.set_opened("truenas.home.arpa|/mnt/tank/videos".into());
         }
         _ => {}
     }
+}
+
+/// Who has access to a made-up dataset.
+fn about(d: &crawlspace::core::nas::Dataset, selecting: bool) -> view::About {
+    let who = match d.name() {
+        "videos" => "family and media-server can change it, guests can read it",
+        "photos" | "audio" => "family can change it",
+        _ => "Nobody has access",
+    };
+    let trouble = if d.name() == "archive" { "web can\u{2019}t open some folders in it. Open it to solve that" } else { "" };
+    view::About { who: who.into(), trouble: trouble.into(), working: false, picked: selecting && ["videos", "photos", "audio"].contains(&d.name()) }
 }
 
 /// A made-up TrueNAS, with a dataset that is about to be shared.
 fn truenas(g: &Shares, name: &str) {
     use crawlspace::core::nas::{changes, demo, Wish};
     let r = demo();
-    let row = view::nas_row("truenas.home.arpa", Some(&r), "", false, |d| if d.name() == "videos" { 2 } else { 0 });
+    let row = view::nas_row("truenas.home.arpa", Some(&r), "", false, |_, d| about(d, name == "shares-select"));
     view::nas(g, vec![NasRow { ssh: "Set Up SSH".into(), ..row }]);
     let d = &r.datasets[2];
     let w = Wish { smb: true, nfs: true, writers: vec!["media-server.home.arpa".into()], owner: Some(("media".into(), "media".into())), ..Default::default() };
@@ -222,30 +229,78 @@ fn truenas(g: &Shares, name: &str) {
     g.set_new_network(true);
     g.set_owners(view::strings(["Automatic (servers)", "The User on the Server", "alex", "media"].into_iter()));
     g.set_owner(3);
-    let server = |n: &str, d: &str, how| MountRow { key: n.into(), name: n.into(), details: d.into(), how, other: false };
-    g.set_servers(ModelRc::new(VecModel::from(vec![server("media-server", "VM 101 on pve", 2), server("web", "Not checked, so Crawlspace does not know what it mounts", 0)])));
-    if name == "shares-open" {
+    let row_of = |n: &str, d: &str, kind, level| WhoRow { key: n.into(), name: n.into(), details: d.into(), kind, level, by: Default::default() };
+    let list = |rows: Vec<WhoRow>| ModelRc::new(VecModel::from(rows));
+    let all = crawlspace::core::accounts::demo();
+    let open = |inside| {
         g.set_opened("truenas.home.arpa/tank/audio".into());
+        g.set_inside(inside);
+        g.set_title("audio".into());
+        g.set_touched(true);
+        g.set_line("tank/audio on truenas.home.arpa, 86 GB".into());
+        g.set_backup("Back Up".into());
+        g.set_backup_text("A copy each night that nobody can change, with older versions".into());
+        g.set_people_ready(true);
+        g.set_people_hint("Who can open it from Windows".into());
+        g.set_servers_hint("Where it is mounted, at /mnt/audio".into());
+        g.set_options_text("Only the servers above can connect. What they write belongs to media".into());
+        g.set_reset_title("audio".into());
+        g.set_reset_who("family and media-server can change it, guests can read it. Everybody else loses access".into());
+        let levels: Vec<(Who, String, Level)> = all["truenas.home.arpa"].people("/mnt/tank/audio").into_iter().map(|(w, n, l)| { let l = if n == "guests" { Level::Read } else { l }; (w, n, l) }).collect();
+        let (rows, adds) = view::who(&all, "truenas.home.arpa", "/mnt/tank/audio", &levels, |_, l| l != Level::None);
+        g.set_people(list(rows));
+        g.set_adds(ModelRc::new(VecModel::from(adds)));
+        g.set_servers(list(vec![row_of("media-server", "VM 101 on pve. Mounted", 2, 2), row_of("web", "Gets it when you press Save", 2, 1)]));
+    };
+    match name {
+        "shares-open" | "shares-open-small" => open(0),
+        "shares-add-people" => {
+            open(1);
+            g.set_adds_count(view::pick(&g.get_adds(), 0, true));
+        }
+        "shares-options" => open(3),
+        "shares-reset" => open(4),
+        "shares-select" => {
+            g.set_selecting(true);
+            g.set_selected("3 selected".into());
+            g.set_bulk(ModelRc::new(VecModel::from(["Change", "Back Up", "Reset Permissions"].map(|t| BulkRow { text: t.into(), ..Default::default() }).to_vec())));
+        }
+        "shares-many" => {
+            open(0);
+            g.set_many(true);
+            g.set_opened("many".into());
+            g.set_title("3 Datasets".into());
+            g.set_line("audio, photos and videos. What you leave on Don\u{2019}t Change stays as it is in each of them.".into());
+            g.set_smb_text("On for all 3".into());
+            g.set_nfs_text("On for videos".into());
+            g.set_nfs_pick(1);
+            g.set_people_hint("Who can open at least one of them from Windows".into());
+            g.set_servers_hint("Each is mounted at /mnt, under its own name".into());
+            g.set_people(list(vec![row_of("family", "Read and change in all 3", 1, 0), row_of("guests", "Read only in videos", 1, 2)]));
+            g.set_servers(list(vec![row_of("media-server", "Read and change in videos", 2, 0), row_of("web", "Added now. Gets it when you press Save", 2, 2)]));
+            g.set_changes(ModelRc::new(VecModel::from(vec![row(("Share It by NFS".into(), "audio and photos".into())), row(("Let guests Read It".into(), "audio and photos. Also the files and folders that are there now".into())), row(("Mount It on web".into(), "All 3".into()))])));
+        }
+        _ => {}
     }
     if name == "shares-closing" {
-        g.set_opened("truenas.home.arpa/tank/audio".into());
-        g.set_closing("Mounted now on media-server. What you pick below for them stays allowed. Not checked: web. If one of them uses it, pick that below, or it loses it. Also connected to this TrueNAS: 192.168.1.77. If it uses this dataset, pick that below, too.".into());
-        let strange = MountRow { other: true, ..server("192.168.1.77", "Connected to this TrueNAS by NFS now, but Crawlspace can't see what it uses", 0) };
-        g.set_servers(ModelRc::new(VecModel::from(g.get_servers().iter().chain([strange]).collect::<Vec<_>>())));
+        open(0);
+        g.set_closing("Mounted now on media-server. They stay allowed, unless you pick No Access for them. Not checked: web. If one of them uses it, press Add for it, or it loses the share. Also connected to this TrueNAS: 192.168.1.77. If it uses this dataset, press Add for it, too.".into());
+        g.set_closed("media-server can\u{2019}t open some folders in it".into());
         let d = &r.datasets[4];
         let w = Wish { all: Default::default(), readers: vec!["web.home.arpa".into()], ..Wish::of(&r, d) };
         g.set_changes(ModelRc::new(VecModel::from(changes(&r, d, &w).unwrap().iter().map(|c| row(c.text())).collect::<Vec<_>>())));
     }
     if name == "shares-found" {
-        g.set_opened("truenas.home.arpa/tank/audio".into());
+        open(0);
         g.set_offer("They were not made by Crawlspace. Now: 192.168.1.21 may read and change; web.home.arpa may read and change.".into());
         g.set_can_take_over(true);
         g.set_smb(false);
         g.set_new_network(false);
         g.set_changes(ModelRc::default());
+        g.set_touched(false);
     }
     if name == "shares" {
-        g.set_notice("The shares of /mnt/tank/videos are changed.".into());
+        g.set_notice("videos is changed.".into());
     }
     if name == "shares-add" {
         g.set_new_on("truenas.home.arpa".into());
@@ -378,9 +433,15 @@ fn main() {
             ("ubuntu-add", 6, &hosts, "", 0, 1040, 480),
             ("ubuntu-setup", 6, &hosts, "", 0, 1040, 760),
             ("shares", 7, &hosts, "", 0, 1040, 760),
-            ("shares-open", 7, &hosts, "", 0, 1040, 1100),
-            ("shares-found", 7, &hosts, "", 0, 1040, 760),
-            ("shares-closing", 7, &hosts, "", 0, 1040, 1000),
+            ("shares-open", 7, &hosts, "", 0, 1040, 1300),
+            ("shares-open-small", 7, &hosts, "", 0, 780, 480),
+            ("shares-add-people", 7, &hosts, "", 0, 1040, 760),
+            ("shares-options", 7, &hosts, "", 0, 1040, 600),
+            ("shares-reset", 7, &hosts, "", 0, 1040, 600),
+            ("shares-select", 7, &hosts, "", 0, 1040, 760),
+            ("shares-many", 7, &hosts, "", 0, 1040, 1100),
+            ("shares-found", 7, &hosts, "", 0, 1040, 1000),
+            ("shares-closing", 7, &hosts, "", 0, 1040, 1300),
             ("shares-add", 7, &hosts, "", 0, 780, 480),
             ("shares-backup", 7, &hosts, "", 0, 1040, 700),
             ("shares-copy", 7, &hosts, "", 0, 1040, 700),
@@ -388,10 +449,10 @@ fn main() {
             ("shares-none", 7, &hosts, "", 0, 1040, 480),
             ("people", 8, &hosts, "", 0, 1040, 900),
             ("people-add", 8, &hosts, "", 0, 1040, 760),
-            ("people-person", 8, &hosts, "", 0, 1040, 600),
+            ("people-person", 8, &hosts, "", 0, 1040, 760),
+            ("people-datasets", 8, &hosts, "", 0, 1040, 600),
+            ("people-clash", 8, &hosts, "", 0, 1040, 760),
             ("people-group", 8, &hosts, "", 0, 1040, 600),
-            ("people-rights", 8, &hosts, "", 0, 1040, 760),
-            ("people-reset", 8, &hosts, "", 0, 1040, 1100),
             ("people-numbers", 8, &hosts, "", 0, 1040, 760),
             ("updates", 9, &hosts, "", 0, 1040, 760),
             ("new-machine", 0, &hosts, "", 0, 1040, 1650),

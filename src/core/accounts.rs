@@ -194,21 +194,100 @@ pub fn dataset_name(all: &All, address: &str, path: &str) -> String {
     if all.len() > 1 { format!("{name} on {address}") } else { name.into() }
 }
 
+/// The last part of its name, with more of it where another dataset has the same.
+pub fn short_name(all: &All, address: &str, path: &str) -> String {
+    let last = |p: &str| p.rsplit('/').next().unwrap_or_default().to_string();
+    let name = last(path);
+    let same: Vec<(&String, &String)> = all.iter().flat_map(|(a, r)| r.acls.keys().map(move |p| (a, p))).filter(|(_, p)| last(p) == name).collect();
+    let place = address.split('.').next().unwrap_or(address);
+    match same.iter().filter(|(a, _)| *a == address).count() {
+        0 | 1 if same.len() < 2 => name,
+        0 | 1 => format!("{name} on {place}"),
+        _ => format!("{} on {place}", path.strip_prefix("/mnt/").unwrap_or(path)),
+    }
+}
+
+/// "a, b and c". More than four are counted: "a, b, c and 7 more".
+pub fn listed(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first @ .., last] if names.len() < 5 => format!("{} and {last}", first.join(", ")),
+        _ => format!("{} and {} more", names[..3].join(", "), names.len() - 3),
+    }
+}
+
+/// Who may do what, such as "family can change it, guests can read it". Empty for nobody.
+pub fn who_can(who: &[(String, Level)]) -> String {
+    let named = |n: &String| match n.as_str() {
+        EVERY_SMB => "everybody who signs in".to_string(),
+        EVERYBODY => "everybody".into(),
+        _ => n.clone(),
+    };
+    let part = |l: Level, what: &str| {
+        let all: Vec<String> = who.iter().filter(|w| w.1 == l).map(|w| named(&w.0)).collect();
+        (!all.is_empty()).then(|| format!("{} can {what} it", listed(&all)))
+    };
+    [part(Level::Change, "change"), part(Level::Read, "read")].into_iter().flatten().collect::<Vec<_>>().join(", ")
+}
+
+/// What a person or a group may do in one dataset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Open {
+    pub on: String,
+    pub path: String,
+    /// By an entry of its own.
+    pub own: Level,
+    /// The group that gives a person more than that, and how much.
+    pub by: Option<(String, Level)>,
+    /// It can only be changed in TrueNAS.
+    pub fixed: bool,
+}
+
+/// All datasets, with what this person or group may do there. `with` are the groups of the person.
+/// `own` says what was picked for a dataset meanwhile.
+pub fn opens(all: &All, a: &Account, person: bool, with: &[String], own: impl Fn(&str, &str) -> Option<Level>) -> Vec<Open> {
+    let mut out = vec![];
+    for (on, r) in all {
+        let who = a.on.get(on).map(|n| if person { Who::Person(*n) } else { Who::Group(*n) });
+        for (path, acl) in &r.acls {
+            let level = own(on, path).unwrap_or_else(|| who.map_or(Level::None, |w| acl.level(w)));
+            let mut by: Option<(String, Level)> = None;
+            if person && who.is_some() {
+                let groups = r.groups.iter().filter(|g| with.contains(&g.name)).map(|g| (Who::Group(g.gid), g.name.as_str()));
+                let every = [(Who::Group(SMB_USERS), EVERY_SMB)].into_iter().filter(|_| a.smb).chain([(Who::Everybody, EVERYBODY)]);
+                for (w, name) in groups.chain(every) {
+                    let l = acl.level(w);
+                    if l > level && by.as_ref().is_none_or(|b| l > b.1) {
+                        by = Some((name.into(), l));
+                    }
+                }
+            }
+            out.push(Open { on: on.clone(), path: path.clone(), own: level, by, fixed: acl.problem().is_some() });
+        }
+    }
+    out
+}
+
+/// The same in one line: "Can change audio and videos, and read archive".
+pub fn can_open(all: &All, a: &Account, person: bool) -> String {
+    let rows = opens(all, a, person, &a.with, |_, _| None);
+    let names = |l: Level| -> Vec<String> { rows.iter().filter(|o| o.by.as_ref().map_or(o.own, |b| b.1) == l).map(|o| short_name(all, &o.on, &o.path)).collect() };
+    let (change, read) = (names(Level::Change), names(Level::Read));
+    match (change.is_empty(), read.is_empty()) {
+        (true, true) => "Can\u{2019}t open anything yet".into(),
+        (false, true) => format!("Can change {}", listed(&change)),
+        (true, false) => format!("Can read {}", listed(&read)),
+        _ => format!("Can change {}, and read {}", listed(&change), listed(&read)),
+    }
+}
+
 /// Why this can't be the name of a new person or group.
 pub fn name_problem(all: &All, name: &str) -> Option<&'static str> {
     if all.is_empty() {
         return Some("No TrueNAS answers now. The Connections page says why.");
     }
     all.values().find_map(|r| super::rights::name_problem(r, name))
-}
-
-/// Whom the user can pick a level for in the datasets of all servers at once.
-pub fn everyone(all: &All) -> Vec<String> {
-    let mut names: Vec<String> = people(all).into_iter().filter(|p| p.smb && !p.admin).map(|p| p.name).collect();
-    names.extend(groups(all).into_iter().map(|g| g.name));
-    names.push(EVERY_SMB.into());
-    names.push(EVERYBODY.into());
-    names
 }
 
 pub const EVERY_SMB: &str = "Everybody Who Signs In by SMB";
@@ -220,24 +299,6 @@ pub fn through(p: &Account, picked: &[(String, Level)]) -> Option<(String, Level
     let is_in = |n: &str| n == EVERYBODY || n == EVERY_SMB && p.smb || p.with.iter().any(|g| g == n);
     let best = picked.iter().filter(|(n, l)| *l > own && is_in(n)).fold(None, |a: Option<&(String, Level)>, b| if a.is_some_and(|a| a.1 >= b.1) { a } else { Some(b) });
     best.cloned()
-}
-
-/// Who has this name on one server.
-fn who(r: &Rights, name: &str) -> Option<Who> {
-    match name {
-        EVERY_SMB => Some(Who::Group(SMB_USERS)),
-        EVERYBODY => Some(Who::Everybody),
-        n => r.groups.iter().find(|g| g.name == n).map(|g| Who::Group(g.gid)).or_else(|| r.members.iter().find(|m| m.name == n).map(|m| Who::Person(m.uid))),
-    }
-}
-
-pub fn is_known(r: &Rights, name: &str) -> bool {
-    who(r, name).is_some()
-}
-
-/// The same levels by the numbers of one server. Whom it does not have is left out.
-pub fn levels_on(r: &Rights, picked: &[(String, Level)]) -> Vec<(Who, Level)> {
-    picked.iter().filter_map(|(n, l)| Some((who(r, n)?, *l))).collect()
 }
 
 /// Made-up servers for `--demo` and for pictures: the second one lacks something.
@@ -338,17 +399,37 @@ mod tests {
     }
 
     #[test]
-    fn levels_go_by_name() {
+    fn what_each_can_open() {
         let mut all = demo();
-        let two = all.get_mut("truenas-2.home.arpa").unwrap();
-        two.groups.retain(|g| g.name != "guests");
-        two.groups[0].gid = 4005;
-        let picked = [("family".to_string(), Level::Read), ("guests".to_string(), Level::Change), (EVERYBODY.to_string(), Level::None)];
-        assert_eq!(levels_on(two, &picked), [(Who::Group(4005), Level::Read), (Who::Everybody, Level::None)]);
-        assert_eq!(everyone(&all), ["alex", "sam", "family", "guests", EVERY_SMB, EVERYBODY]);
-        // a person by the number there
-        all.get_mut("truenas-2.home.arpa").unwrap().members.iter_mut().find(|m| m.name == "alex").unwrap().uid = 4001;
-        assert_eq!(levels_on(&all["truenas-2.home.arpa"], &[("alex".to_string(), Level::Read)]), [(Who::Person(4001), Level::Read)]);
+        let find = |all: &All, n: &str| people(all).into_iter().chain(groups(all)).find(|p| p.name == n).unwrap();
+        assert_eq!(can_open(&all, &find(&all, "alex"), true), "Can change audio, photos and videos");
+        assert_eq!(can_open(&all, &find(&all, "sam"), true), "Can read videos");
+        assert_eq!(can_open(&all, &find(&all, "guests"), false), "Can read videos");
+        // its own entry, and one that is only picked yet
+        let path = "/mnt/tank/archive";
+        let a = all.get_mut("truenas.home.arpa").unwrap().acls.get_mut(path).unwrap();
+        a.acl = Some(a.with(&[(Who::Person(3101), Level::Read)]));
+        let alex = find(&all, "alex");
+        assert_eq!(can_open(&all, &alex, true), "Can change audio, photos and videos, and read archive");
+        let rows = opens(&all, &alex, true, &["family".to_string()], |_, p| (p == "/mnt/tank/photos").then_some(Level::Read));
+        let row = |p: &str| rows.iter().find(|o| o.path == p).unwrap();
+        assert_eq!((row(path).own, row(path).by.clone()), (Level::Read, None));
+        let photos = row("/mnt/tank/photos");
+        assert_eq!((photos.own, photos.by.clone()), (Level::Read, Some(("family".into(), Level::Change))));
+        // out of the group again
+        assert!(opens(&all, &alex, true, &[], |_, _| None).iter().all(|o| o.by.is_none()));
+        // the same name on both
+        let copy = all["truenas.home.arpa"].acls["/mnt/tank/audio"].clone();
+        all.get_mut("truenas-2.home.arpa").unwrap().acls.insert("/mnt/tank/audio".into(), copy);
+        assert_eq!(short_name(&all, "truenas-2.home.arpa", "/mnt/tank/audio"), "audio on truenas-2");
+    }
+
+    #[test]
+    fn who_can_do_what() {
+        let who = |all: &[(&str, Level)]| who_can(&all.iter().map(|(n, l)| (n.to_string(), *l)).collect::<Vec<_>>());
+        assert_eq!(who(&[("a", Level::Read), ("b", Level::Change), ("c", Level::Change), (EVERYBODY, Level::Read), ("d", Level::None)]), "b and c can change it, a and everybody can read it");
+        assert_eq!(who(&[]), "");
+        assert_eq!(listed(&["a", "b", "c", "d", "e"].map(String::from)), "a, b, c and 2 more");
     }
 
     #[test]

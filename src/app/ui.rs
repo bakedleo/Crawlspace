@@ -1674,7 +1674,7 @@ impl App {
                     1 => self.check_keys(),
                     8 => self.open_people(),
                     7 => {
-                        self.read_nas();
+                        self.open_people();
                         self.check_servers(false);
                     }
                     2 => {
