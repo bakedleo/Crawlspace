@@ -217,14 +217,22 @@ pub fn through(p: &Account, picked: &[(String, Level)]) -> Option<(String, Level
     best.cloned()
 }
 
-/// The same levels by the numbers of one server. Whom it does not have is left out.
-pub fn levels_on(r: &Rights, picked: &[(String, Level)]) -> Vec<(Who, Level)> {
-    let who = |n: &str| match n {
+/// Who has this name on one server.
+fn who(r: &Rights, name: &str) -> Option<Who> {
+    match name {
         EVERY_SMB => Some(Who::Group(SMB_USERS)),
         EVERYBODY => Some(Who::Everybody),
         n => r.groups.iter().find(|g| g.name == n).map(|g| Who::Group(g.gid)).or_else(|| r.members.iter().find(|m| m.name == n).map(|m| Who::Person(m.uid))),
-    };
-    picked.iter().filter_map(|(n, l)| Some((who(n)?, *l))).collect()
+    }
+}
+
+pub fn is_known(r: &Rights, name: &str) -> bool {
+    who(r, name).is_some()
+}
+
+/// The same levels by the numbers of one server. Whom it does not have is left out.
+pub fn levels_on(r: &Rights, picked: &[(String, Level)]) -> Vec<(Who, Level)> {
+    picked.iter().filter_map(|(n, l)| Some((who(r, n)?, *l))).collect()
 }
 
 /// Made-up servers for `--demo` and for pictures: the second one lacks something.

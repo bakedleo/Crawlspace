@@ -85,9 +85,25 @@ pub struct Unfinished {
     pub dns: String,
 }
 
+/// A change of the shares of a dataset, written down until it is done or undone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OpenChange {
+    /// The TrueNAS, and the path there.
+    pub nas: String,
+    pub path: String,
+    /// The NFS shares of this path before.
+    pub shares: Vec<crate::core::nas::Nfs>,
+    /// What is taken out of fstab: the server as user@host, the folder and the lines.
+    pub lines: Vec<(String, String, String)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
+    /// The file is there but could not be read, so it is left alone.
+    #[serde(skip)]
+    pub unread: bool,
     pub connections: Vec<Connection>,
     /// The user of the Ubuntu servers, for SSH.
     pub ssh_user: String,
@@ -115,6 +131,7 @@ pub struct Settings {
     /// Optional, for the reservations and DNS names of new machines.
     pub unifi: Option<Unifi>,
     pub truenas: Vec<Truenas>,
+    pub open_change: Option<OpenChange>,
     /// The last number that a new person of the TrueNAS servers got.
     pub last_number: i64,
     /// The same for a new group.
@@ -156,7 +173,24 @@ pub struct Updates {
 impl Settings {
     /// Reads the file. One that can't be read is kept beside the new one as settings.bad.json.
     pub fn load(path: &Path) -> Settings {
-        let Ok(text) = std::fs::read_to_string(path) else { return Settings::default() };
+        let mut read = std::fs::read_to_string(path);
+        for _ in 0..10 {
+            if !read.as_ref().is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound && e.kind() != std::io::ErrorKind::InvalidData) {
+                break;
+            }
+            // (another program may have it open for a moment)
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            read = std::fs::read_to_string(path);
+        }
+        let text = match read {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Settings::default(),
+            Err(e) => {
+                // (all keys are in it, so it is not written over)
+                log::error!("settings file not read: {e}");
+                return Settings { unread: true, ..Settings::default() };
+            }
+        };
         match serde_json::from_str::<Settings>(&text) {
             Ok(s) => s.without_ips().with_names(),
             Err(e) => {
@@ -185,6 +219,9 @@ impl Settings {
 
     /// Writes the file whole or not at all.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if self.unread {
+            return Err(std::io::Error::other("the settings file could not be read at the start"));
+        }
         let new = path.with_extension("json.new");
         std::fs::write(&new, serde_json::to_string_pretty(self)?)?;
         std::fs::rename(&new, path)

@@ -10,7 +10,7 @@ export struct LevelRow { name: string, level: int, person: bool, note: string }
 export struct AccountRow { name: string, details: string, state: string }
 // the number of somebody who was deleted. used: files or permissions still have it
 export struct NumberRow { number: int, details: string, used: bool, ready: bool }
-export struct PickRow { name: string, details: string, on: bool }
+export struct PickRow { key: string, name: string, details: string, on: bool }
 
 export global People {
     // how many TrueNAS servers are connected
@@ -51,6 +51,8 @@ export global People {
     // the groups of the person, or the people of the group
     in property <[PickRow]> picks;
     in property <bool> changed-picks;
+    // the datasets that are picked for the reset
+    in property <string> picked-names;
     in property <string> message;
     callback open(string);
     callback level(int, int);
@@ -83,7 +85,10 @@ component RightsPage inherits Page {
     title: root.d.name;
     back => { People.open(""); }
     save: "Save";
-    save-ready: (People.changed-levels || People.all-files) && !People.busy;
+    save-ready: People.changed-levels && !People.busy;
+    also: People.all-files && !People.changed-levels ? "Apply to Existing Files" : "";
+    also-ready: !People.busy;
+    also-clicked => { People.save-levels(); }
     saved => { People.save-levels(); }
     dirty: People.changed-levels;
     message: People.message;
@@ -95,7 +100,7 @@ component RightsPage inherits Page {
     SettingCard {
         icon: Ic.share;
         title: "Apply to Existing Files";
-        description: People.all-files ? "Files that are there now get these permissions too, whoever wrote them. Special ones that some of them have are lost" : "Off: files that are there now keep their old permissions, also for whom gets No Access";
+        description: People.all-files ? "Files that are there now get these permissions too, whoever wrote them. Special ones that some of them have are lost. Crawlspace takes a snapshot first" : "Off: files that are there now keep their old permissions, also for whom gets No Access";
         control-width: 80px;
         Switch { accessible-label: "Apply to Existing Files"; checked <=> People.all-files; }
     }
@@ -129,7 +134,7 @@ component PersonPage inherits Page {
     Heading { text: "Groups"; hint: People.picks.length == 0 ? "There is no group yet" : ""; }
     Picks { icon: Ic.people; }
     if People.clash && !root.new: Gap { }
-    if People.clash && !root.new: AskRow { icon: Ic.tag; name: "Give a New Number"; about: "One that is free on all TrueNAS servers. Files keep the old number, so this person uses them by its groups, and no longer as their owner"; action: "Give"; label: "Give a New Number"; question: "Give " + People.name + " a new number on all TrueNAS servers now?"; yes: "Give It"; ready: !People.busy; act => { People.renumber(); } }
+    if People.clash && !root.new: AskRow { icon: Ic.tag; name: "Give a New Number"; about: "One that is free on all TrueNAS servers. What datasets let this person do goes along, after a snapshot of each. Files keep the old number, so this person is no longer their owner"; action: "Give"; label: "Give a New Number"; question: "Give " + People.name + " a new number on all TrueNAS servers now?"; yes: "Give It"; ready: !People.busy; act => { People.renumber(); } }
     if !root.new && !People.admin: Gap { }
     if !root.new && !People.admin: EndCard { name: "Delete This Person"; about: People.servers > 1 ? "On " + People.places + ". Files that belong to this person stay, without an owner" : "Files that belong to this person stay, without an owner"; action: "Delete"; label: "Delete " + People.name; question: "Delete " + People.name + (People.servers > 1 ? " on " + People.places : "") + "? Files that belong to this person stay, without an owner."; ready: !People.busy; act => { People.drop-member(People.name); } }
 }
@@ -151,7 +156,7 @@ component GroupPage inherits Page {
     Heading { text: "People in It"; hint: People.picks.length == 0 ? "There is nobody yet" : ""; }
     Picks { icon: Ic.person; }
     if People.clash && !root.new: Gap { }
-    if People.clash && !root.new: AskRow { icon: Ic.tag; name: "Give a New Number"; about: "One that is free on all TrueNAS servers. The datasets let it do the same as before"; action: "Give"; label: "Give a New Number"; question: "Give " + People.name + " a new number on all TrueNAS servers now?"; yes: "Give It"; ready: !People.busy; act => { People.renumber(); } }
+    if People.clash && !root.new: AskRow { icon: Ic.tag; name: "Give a New Number"; about: "One that is free on all TrueNAS servers. The datasets let it do the same as before. Crawlspace takes a snapshot of each first"; action: "Give"; label: "Give a New Number"; question: "Give " + People.name + " a new number on all TrueNAS servers now?"; yes: "Give It"; ready: !People.busy; act => { People.renumber(); } }
     if !root.new && !People.admin: Gap { }
     if !root.new && !People.admin: EndCard { name: "Delete This Group"; about: People.servers > 1 ? "On " + People.places + ". Its people stay, but lose what it lets them do" : "Its people stay, but lose what it lets them do"; action: "Delete"; label: "Delete the group " + People.name; question: "Delete " + People.name + (People.servers > 1 ? " on " + People.places : "") + "? Its people stay, but lose what it lets them do."; ready: !People.busy; act => { People.drop-group(People.name); } }
 }
@@ -178,7 +183,7 @@ component ResetPage inherits Page {
         action: People.busy ? "Working…" : "Reset";
         yes: "Reset";
         label: "Reset the Permissions";
-        question: "Replace all permissions in the picked datasets? Who has access by the old ones and is not in this list loses it.";
+        question: "Replace all permissions in " + People.picked-names + "? Who has access by the old ones and is not in this list loses it.";
         ready: People.changed-picks && !People.busy;
         act => { People.reset(); }
     }

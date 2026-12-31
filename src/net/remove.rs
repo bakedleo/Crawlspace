@@ -20,6 +20,8 @@ pub struct Removal {
     /// Such as "scsi0 on tank".
     pub disks: Vec<String>,
     pub entries: Vec<Found>,
+    /// Those that other machines have too, such as a copy from a backup.
+    pub shared: Vec<String>,
     /// Why nobody knows about its entry in UniFi.
     pub unifi: Option<String>,
 }
@@ -33,6 +35,22 @@ fn told(e: Error) -> String {
     }
 }
 
+impl Removal {
+    /// The MAC addresses that no other machine has.
+    fn own(&self) -> Vec<String> {
+        self.macs.iter().filter(|m| !self.shared.contains(m)).cloned().collect()
+    }
+}
+
+/// Which of these MAC addresses another machine has as well. An error when a host does not say.
+async fn others(client: &Client, node: &str, vmid: u32, macs: &[String]) -> Result<Vec<String>, String> {
+    let (all, whole) = client.cards().await.map_err(told)?;
+    if !whole {
+        return Err("A host is off or does not answer, so nobody knows if another machine has the same MAC address.".into());
+    }
+    Ok(macs.iter().filter(|m| all.iter().any(|c| (c.vmid != vmid || c.node != node) && c.has(m))).cloned().collect())
+}
+
 /// Looks at what would go. Changes nothing.
 pub async fn look(client: &Client, unifi: Option<&Unifi>, node: &str, vmid: u32) -> Result<Removal, String> {
     let c = client.config(node, vmid).await.map_err(told)?;
@@ -44,7 +62,15 @@ pub async fn look(client: &Client, unifi: Option<&Unifi>, node: &str, vmid: u32)
     }
     let mut r = Removal { node: node.into(), vmid, name: c.name, macs: c.macs, disks: c.disks, ..Default::default() };
     if let Some(u) = unifi {
-        match u.entries(&r.macs).await {
+        let others = others(client, node, vmid, &r.macs).await;
+        if let Ok(shared) = &others {
+            r.shared = shared.clone();
+        }
+        if let Err(why) = others {
+            r.unifi = Some(why);
+            return Ok(r);
+        }
+        match u.entries(&r.own()).await {
             Ok(e) => r.entries = e,
             Err(e) => r.unifi = Some(e.text().into()),
         }
@@ -56,12 +82,20 @@ pub async fn look(client: &Client, unifi: Option<&Unifi>, node: &str, vmid: u32)
 /// only UniFi failed: the first is whether the machine is gone.
 pub async fn remove(client: &Client, unifi: Option<&Unifi>, r: &Removal) -> Result<String, (bool, String)> {
     let now = client.config(&r.node, r.vmid).await.map_err(|e| (false, told(e)))?;
-    if now.name != r.name || now.macs != r.macs {
+    if now.name != r.name || now.macs != r.macs || now.disks != r.disks || now.protected {
         return Err((false, "The machine changed in the meantime, so it stays. Look at it again.".into()));
     }
+    let shared = match unifi {
+        Some(_) => others(client, &r.node, r.vmid, &r.macs).await.map_err(|e| (false, format!("{e} So nothing was deleted.")))?,
+        None => vec![],
+    };
     client.delete(&r.node, r.vmid).await.map_err(|e| (false, told(e)))?;
     log::info!("deleted machine {} on {}", r.vmid, r.node);
-    after(unifi, &r.name, &r.macs).await.map_err(|e| (true, e))
+    let own = Removal { shared, ..r.clone() }.own();
+    if own.is_empty() && !r.macs.is_empty() && unifi.is_some() {
+        return Ok(format!("{} and its disks are deleted. Its entry in UniFi stays, because another machine has the same MAC address.", r.name));
+    }
+    after(unifi, &r.name, &own).await.map_err(|e| (true, e))
 }
 
 /// The machine is gone. Its entry goes now.
@@ -75,7 +109,8 @@ async fn after(unifi: Option<&Unifi>, name: &str, macs: &[String]) -> Result<Str
 }
 
 /// Removes what is there of a machine that was not finished. Can be done again after an error.
-pub async fn clean_up(client: &Client, unifi: Option<&Unifi>, name: &str, mac: &str) -> Result<String, String> {
+/// `fresh`: it failed just now, so nobody can use it yet, and it may be stopped hard.
+pub async fn clean_up(client: &Client, unifi: Option<&Unifi>, name: &str, mac: &str, fresh: bool) -> Result<String, String> {
     let (all, whole) = client.cards().await.map_err(told)?;
     let there: Vec<&Card> = all.iter().filter(|c| c.has(mac)).collect();
     match there[..] {
@@ -85,6 +120,9 @@ pub async fn clean_up(client: &Client, unifi: Option<&Unifi>, name: &str, mac: &
             let now = client.config(&c.node, c.vmid).await.map_err(told)?;
             if now.protected || now.template {
                 return Err("The machine is protected in Proxmox by now, so it stays.".into());
+            }
+            if c.running && !fresh {
+                return Err(format!("{name} is running, so it may be in use by now, and nothing was deleted. If you don't need it, shut it down first. If you do, press Keep."));
             }
             if c.running {
                 client.ask(Method::POST, &c.node, &format!("qemu/{}/status/stop", c.vmid), &[], 120).await.map_err(told)?;
@@ -145,6 +183,8 @@ mod tests {
                 log.lock().unwrap().push(line.to_string());
             }
             let data = match line {
+                "GET /cluster/resources" if other == "copy" => r#"[{"type":"node","node":"a","status":"online"},{"type":"qemu","node":"a","vmid":104,"name":"files","status":"stopped"},{"type":"qemu","node":"a","vmid":204,"name":"files","status":"running"}]"#.into(),
+                "GET /nodes/a/qemu/204/config" => r#"{"name":"files","net0":"virtio=BC:24:11:00:00:01,bridge=vmbr0"}"#.into(),
                 "GET /cluster/resources" => format!(
                     r#"[{{"type":"node","node":"a","status":"online"}},{{"type":"node","node":"b","status":"{other}"}},
                     {{"type":"qemu","node":"a","vmid":104,"name":"files","status":"running"}},
@@ -173,7 +213,10 @@ mod tests {
         assert_eq!((r.entries[0].ip.as_str(), r.entries[0].dns.as_str()), ("10.0.0.20", "files-1.lan"));
         assert!(asked.lock().unwrap().is_empty());
         let other = Removal { name: "photos".into(), ..r.clone() };
-        assert!(remove(&c, Some(&u), &other).await.is_err() && asked.lock().unwrap().is_empty());
+        let disks = Removal { disks: vec![], ..r.clone() };
+        for r in [other, disks] {
+            assert!(remove(&c, Some(&u), &r).await.is_err() && asked.lock().unwrap().is_empty());
+        }
         assert!(remove(&c, Some(&u), &r).await.unwrap().contains("free again"));
         assert_eq!(*asked.lock().unwrap(), ["DELETE /nodes/a/qemu/104?purge=1"]);
         assert_eq!(unifi.lock().unwrap().last().unwrap(), r#"{"cmd":"forget-sta","macs":["bc:24:11:00:00:01"]}"#);
@@ -181,16 +224,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_copy_leaves_the_entry_of_the_original() {
+        let (c, asked) = proxmox("copy").await;
+        let (u, unifi) = gateway(99, true).await;
+        let r = look(&c, Some(&u), "a", 104).await.unwrap();
+        assert_eq!((r.entries.len(), r.shared.len()), (0, 1));
+        assert!(remove(&c, Some(&u), &r).await.unwrap().contains("another machine has the same MAC address"));
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        assert!(!unifi.lock().unwrap().iter().any(|l| l.contains("forget-sta")));
+        // nobody knows it while a host is off
+        let (c, asked) = proxmox("offline").await;
+        assert!(look(&c, Some(&u), "a", 104).await.unwrap().unifi.unwrap().contains("host is off"));
+        assert!(remove(&c, Some(&u), &r).await.is_err() && asked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn cleaning_up_goes_by_the_mac_address() {
         let (c, asked) = proxmox("online").await;
         let (u, unifi) = gateway(99, true).await;
-        assert!(clean_up(&c, Some(&u), "photos", "BC:24:11:00:00:01").await.unwrap_err().contains("called files"));
-        assert!(clean_up(&c, Some(&u), "photos", "BC:24:11:00:00:99").await.unwrap().contains("Nothing is left"));
+        assert!(clean_up(&c, Some(&u), "photos", "BC:24:11:00:00:01", false).await.unwrap_err().contains("called files"));
+        assert!(clean_up(&c, Some(&u), "photos", "BC:24:11:00:00:99", false).await.unwrap().contains("Nothing is left"));
         assert!(asked.lock().unwrap().is_empty() && unifi.lock().unwrap().len() == 1);
-        clean_up(&c, Some(&u), "files", "bc:24:11:00:00:01").await.unwrap();
+        assert!(clean_up(&c, Some(&u), "files", "bc:24:11:00:00:01", false).await.unwrap_err().contains("is running"));
+        assert!(asked.lock().unwrap().is_empty());
+        clean_up(&c, Some(&u), "files", "bc:24:11:00:00:01", true).await.unwrap();
         assert_eq!(*asked.lock().unwrap(), ["POST /nodes/a/qemu/104/status/stop", "DELETE /nodes/a/qemu/104?purge=1"]);
         let (c, _) = proxmox("offline").await;
-        assert!(clean_up(&c, Some(&u), "photos", "BC:24:11:00:00:99").await.unwrap_err().contains("host is off"));
+        assert!(clean_up(&c, Some(&u), "photos", "BC:24:11:00:00:99", false).await.unwrap_err().contains("host is off"));
     }
 
     #[tokio::test]

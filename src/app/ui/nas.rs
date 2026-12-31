@@ -5,7 +5,7 @@ use super::*;
 use crate::{ChangeRow, FoundRow, MountRow, Shares};
 use crawlspace::core::nas::{self as shares, Change, Dataset, Reading as Read, Wish};
 use crawlspace::core::rights::Level;
-use crawlspace::core::settings::Truenas;
+use crawlspace::core::settings::{OpenChange, Truenas};
 use crawlspace::core::ubuntu::{Mount, Share};
 use crawlspace::net::nas::{is_there, Nas, Secret};
 use crawlspace::net::ubuntu::Job;
@@ -39,6 +39,9 @@ impl All {
 struct Edit {
     nas: String,
     id: String,
+    /// What there was when it was opened.
+    read: Wish,
+    /// The same, or what taking over begins with.
     base: Wish,
     wish: Wish,
     /// By user@host, or by the host alone for one that Crawlspace does not look after: 0 not
@@ -50,10 +53,10 @@ struct Edit {
 #[derive(Default)]
 struct Plan {
     /// Servers that let go of the share first, then the changes on the NAS, then the servers
-    /// that mount it.
+    /// that mount it: at a folder where it is now in another way, or anew.
     off: Vec<(String, String)>,
     changes: Vec<Change>,
-    on: Vec<(String, Share)>,
+    on: Vec<(String, Option<String>, Share)>,
     problem: String,
 }
 
@@ -63,9 +66,23 @@ struct Apply {
     /// The servers whose jobs still run.
     waiting: Vec<String>,
     changes: Vec<Change>,
-    on: Vec<(String, Share)>,
-    mounting: bool,
+    /// The NFS shares that the changes were made for.
+    seen: Vec<shares::Nfs>,
+    on: Vec<(String, Option<String>, Share)>,
+    /// What a server let go of, which comes back if the rest does not work: the folder and its
+    /// lines in fstab.
+    gone: Vec<(String, String, String)>,
+    step: Phase,
     problems: Vec<String>,
+    /// Something could not be put back, so it stays written down.
+    lost: bool,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Phase {
+    LettingGo,
+    Mounting,
+    PuttingBack,
 }
 
 pub enum Done {
@@ -81,6 +98,8 @@ pub enum Done {
 
 pub enum What {
     Shares,
+    /// An interrupted change was undone on the TrueNAS.
+    Undone,
     Ssh,
     Dataset,
 }
@@ -90,7 +109,11 @@ pub enum Click {
     Smb(String, String, bool),
     Nfs(String, String, bool),
     Edited,
-    Server(i32, i32),
+    /// The server by its user@host or its host, and what it may do.
+    Server(String, i32),
+    /// Undoes the change that was interrupted, or leaves all as it is now.
+    PutBack,
+    LeaveIt,
     TakeOver,
     Apply,
     Cancel,
@@ -112,7 +135,9 @@ pub fn wire(w: &MainWindow) {
     g.on_switch_smb(move |n, d, on| send(Click::Smb(n.into(), d.into(), on)));
     g.on_switch_nfs(move |n, d, on| send(Click::Nfs(n.into(), d.into(), on)));
     g.on_edited(move || send(Click::Edited));
-    g.on_server_how(move |i, how| send(Click::Server(i, how)));
+    g.on_server_how(move |key, how| send(Click::Server(key.into(), how)));
+    g.on_put_back(move || send(Click::PutBack));
+    g.on_leave_it(move || send(Click::LeaveIt));
     g.on_take_over(move || send(Click::TakeOver));
     g.on_apply(move || send(Click::Apply));
     g.on_cancel(move || send(Click::Cancel));
@@ -267,6 +292,11 @@ impl App {
             })
             .collect();
         view::nas(&w.global::<Shares>(), rows);
+        let open = self.settings.open_change.as_ref().filter(|_| self.nas.apply.is_none());
+        w.global::<Shares>().set_interrupted(open.map(|c| {
+            let who = if c.lines.is_empty() { String::new() } else { format!(", and {} its mount", c.lines.iter().map(|l| self.servers().into_iter().find(|s| s.target == l.0).map_or(l.0.clone(), |s| s.name)).collect::<Vec<_>>().join(" and ")) };
+            format!("The last change of {} on {} was not finished. Put Back gives it the NFS shares from before{who}.", c.path, c.nas)
+        }).unwrap_or_default().into());
         self.show_edit();
     }
 
@@ -299,7 +329,7 @@ impl App {
         if base.all == Level::None && (!base.nfs || r.access(d).is_some()) {
             wish.network = self.usual_network(r);
         }
-        self.nas.edit = Some(Edit { nas, id, base, wish, servers: BTreeMap::new(), plan: Plan::default() });
+        self.nas.edit = Some(Edit { nas, id, read: base.clone(), base, wish, servers: BTreeMap::new(), plan: Plan::default() });
         self.look_up_places();
         self.fill_edit();
         self.check_servers(false);
@@ -458,7 +488,9 @@ impl App {
                 if how > 0 && !m.target.starts_with("/mnt/") {
                     p.problem = format!("{} mounts it at {}. Press Change for it on the page of that server.", s.name, m.target);
                 }
-                p.off.push((s.target.clone(), m.target.clone()));
+                if how == 0 {
+                    p.off.push((s.target.clone(), m.target.clone()));
+                }
             }
             if how > 0 {
                 let name = mount.and_then(|m| m.target.strip_prefix("/mnt/")).unwrap_or(d.name()).to_string();
@@ -466,12 +498,15 @@ impl App {
                 if let Some(why) = share.problem() {
                     p.problem = why.into();
                 }
-                p.on.push((s.target.clone(), share));
+                p.on.push((s.target.clone(), mount.map(|m| m.target.clone()), share));
             }
         }
         match shares::changes(r, d, &wish) {
             Ok(c) => p.changes = c,
             Err(why) => p.problem = why.into(),
+        }
+        if self.settings.open_change.is_some() && self.nas.apply.is_none() {
+            p.problem = "A change before this one was interrupted. Go back to the list, and press Put Back or Leave It there first.".into();
         }
         if let Some(e) = &mut self.nas.edit {
             e.plan = p;
@@ -498,10 +533,10 @@ impl App {
                     None if c.is_some_and(|c| c.is_busy()) => "Checking what it mounts…".into(),
                     None => "Not checked, so Crawlspace does not know what it mounts".into(),
                 };
-                MountRow { name: s.name.as_str().into(), details: details.into(), how: e.servers.get(&s.target).copied().unwrap_or_else(|| self.has(e, &d.path, &s.target)), other: false }
+                MountRow { key: s.target.as_str().into(), name: s.name.as_str().into(), details: details.into(), how: e.servers.get(&s.target).copied().unwrap_or_else(|| self.has(e, &d.path, &s.target)), other: false }
             })
             .collect();
-        servers.extend(self.others(e).into_iter().map(|(h, how, line)| MountRow { name: h.into(), details: line.into(), how, other: true }));
+        servers.extend(self.others(e).into_iter().map(|(h, how, line)| MountRow { key: h.as_str().into(), name: h.into(), details: line.into(), how, other: true }));
         g.set_closing(self.closing(e, &d.path).into());
         let mut rows: Vec<ChangeRow> = vec![];
         for (t, at) in &e.plan.off {
@@ -511,10 +546,10 @@ impl App {
             Change::DropNfs(_) if e.wish.over.is_some() => (c.text().0, "The files stay, and its servers get in by the new ones. They may wait for a moment".into()),
             c => c.text(),
         }).map(|(t, d)| ChangeRow { title: t.into(), details: d.into() }));
-        for (t, s) in &e.plan.on {
-            rows.push(ChangeRow { title: format!("Mount It on {}", name(t)).into(), details: format!("At {}, {}, now and at each start", s.target(), if s.read_only { "read only" } else { "read and change" }).into() });
+        for (t, at, s) in &e.plan.on {
+            rows.push(ChangeRow { title: format!("{} on {}", if at.is_some() { "Mount It Again" } else { "Mount It" }, name(t)).into(), details: format!("At {}, {}, now and at each start", s.target(), if s.read_only { "read only" } else { "read and change" }).into() });
         }
-        if let Some(all) = view::renew(&g.get_servers(), servers, |a, b| a.name == b.name, |_, r| r) {
+        if let Some(all) = view::renew(&g.get_servers(), servers, |a, b| a.key == b.key, |_, r| r) {
             g.set_servers(all);
         }
         if let Some(all) = view::renew(&g.get_changes(), rows, |a, b| a.title == b.title, |_, r| r) {
@@ -537,7 +572,13 @@ impl App {
         let g = w.global::<Shares>();
         e.wish.network = g.get_network().trim().into();
         e.wish.all = Level::from_index(g.get_all());
-        e.wish.owner = owners.get(g.get_owner().max(0) as usize).and_then(|o| o.1.clone());
+        // (by the name, as the list may have changed since it was shown)
+        use slint::Model;
+        if let Some(name) = g.get_owners().row_data(g.get_owner().max(0) as usize) {
+            if let Some(o) = owners.iter().find(|o| name == o.0.as_str()) {
+                e.wish.owner = o.1.clone();
+            }
+        }
         self.plan_edit();
         self.show_edit();
     }
@@ -548,10 +589,17 @@ impl App {
         let busy = |a: &All, n: &str| a.apply.is_some() || a.list.get(n).is_some_and(|o| o.busy);
         self.plan_edit();
         let Some(e) = self.nas.edit.as_ref().filter(|e| e.plan.problem.is_empty() && !busy(&self.nas, &e.nas)) else { return self.show_edit() };
-        let Some((_, d)) = self.dataset(&e.nas, &e.id) else { return };
-        let path = d.path.clone();
+        let Some((r, d)) = self.dataset(&e.nas, &e.id) else { return };
+        let (path, seen) = (d.path.clone(), r.nfs.clone());
         let e = self.nas.edit.take().unwrap();
-        self.nas.apply = Some(Apply { nas: e.nas.clone(), path, waiting: e.plan.off.iter().map(|o| o.0.clone()).collect(), changes: e.plan.changes, on: e.plan.on, mounting: false, problems: vec![] });
+        // (written down first, for when the PC goes off in the middle of it)
+        let lines = |(t, at): &(String, String)| Some((t.clone(), at.clone(), crawlspace::core::ubuntu::lines_of(&self.care.get(t)?.report()?.fstab, at)));
+        let gone: Vec<_> = e.plan.off.iter().filter_map(lines).collect();
+        let before: Vec<_> = seen.iter().filter(|s| s.path.trim_end_matches('/') == path).cloned().collect();
+        let nfs = e.plan.changes.iter().any(|c| matches!(c, Change::MakeNfs(_) | Change::SetNfs(_) | Change::DropNfs(_)));
+        self.settings.open_change = (nfs || !gone.is_empty()).then(|| OpenChange { nas: e.nas.clone(), path: path.clone(), shares: before, lines: gone.clone() });
+        self.save();
+        self.nas.apply = Some(Apply { nas: e.nas.clone(), path, waiting: e.plan.off.iter().map(|o| o.0.clone()).collect(), changes: e.plan.changes, seen, on: e.plan.on, gone, step: Phase::LettingGo, problems: vec![], lost: false });
         if let Some(o) = self.nas.list.get_mut(&e.nas) {
             o.busy = true;
         }
@@ -585,14 +633,48 @@ impl App {
         a.waiting.retain(|t| t != target);
         if let Err(why) = done {
             a.problems.push(format!("{name}: {why}"));
+            if a.step == Phase::LettingGo {
+                // (it still has it)
+                a.gone.retain(|g| g.0 != target);
+            }
+            a.lost |= a.step == Phase::PuttingBack;
         }
         if !a.waiting.is_empty() {
             return;
         }
-        if a.mounting || !a.problems.is_empty() {
+        match a.step {
+            Phase::LettingGo if a.problems.is_empty() => self.apply_changes(),
+            Phase::LettingGo => self.mount_again(),
+            _ => self.applied(),
+        }
+    }
+
+    /// The change did not work, so the servers that let go of the share get it back.
+    fn mount_again(&mut self) {
+        let Some(a) = &mut self.nas.apply else { return };
+        a.step = Phase::PuttingBack;
+        let gone = std::mem::take(&mut a.gone);
+        if gone.is_empty() {
             return self.applied();
         }
-        self.apply_changes();
+        a.waiting = gone.iter().map(|g| g.0.clone()).collect();
+        for (target, at, lines) in gone {
+            self.start_on(&target, Job::PutBack(at, lines));
+        }
+    }
+
+    /// Undoes a change that was interrupted: first the NFS shares, then what servers let go of.
+    fn put_back(&mut self) {
+        let Some(c) = self.settings.open_change.clone().filter(|_| self.nas.apply.is_none()) else { return };
+        let Some(o) = self.nas.list.get_mut(&c.nas).filter(|o| !o.busy) else { return self.say_nas(&format!("{} is not connected or busy. Try again in a moment.", c.nas), true) };
+        o.busy = true;
+        self.nas.apply = Some(Apply { nas: c.nas.clone(), path: c.path.clone(), waiting: vec![], changes: vec![], seen: vec![], on: vec![], gone: c.lines, step: Phase::PuttingBack, problems: vec![], lost: false });
+        let (client, demo) = (o.client.clone(), self.demo);
+        self.rt.spawn(async move {
+            let (done, r) = if demo { (Ok(()), None) } else { client.put_back(&c.path, &c.shares).await };
+            push(Cmd::Nas(Done::Changed(c.nas, done, r.map(Box::new), What::Undone)));
+        });
+        self.show_nas();
     }
 
     fn apply_changes(&mut self) {
@@ -610,23 +692,27 @@ impl App {
             slint::Timer::single_shot(Duration::from_millis(800), move || push(Cmd::Nas(Done::Changed(nas, Ok(()), Some(Box::new(r)), What::Shares))));
             return;
         }
-        let client = one.client.clone();
+        let (client, seen) = (one.client.clone(), a.seen.clone());
         self.rt.spawn(async move {
-            let (done, r) = client.change(&changes).await;
+            let (done, r) = client.change(&changes, &seen).await;
             push(Cmd::Nas(Done::Changed(nas, done, r.map(Box::new), What::Shares)));
         });
     }
 
     fn apply_mounts(&mut self) {
         let Some(a) = &mut self.nas.apply else { return };
-        a.mounting = true;
+        a.step = Phase::Mounting;
         let on = std::mem::take(&mut a.on);
         if on.is_empty() {
             return self.applied();
         }
         a.waiting = on.iter().map(|o| o.0.clone()).collect();
-        for (target, share) in on {
-            self.start_on(&target, Job::Add(share));
+        for (target, at, share) in on {
+            // (a line that is there is changed in one step, and comes back if that fails)
+            self.start_on(&target, match at {
+                Some(at) => Job::Replace(at, share),
+                None => Job::Add(share),
+            });
         }
     }
 
@@ -635,8 +721,13 @@ impl App {
         if let Some(o) = self.nas.list.get_mut(&a.nas) {
             o.busy = false;
         }
+        let back = a.step == Phase::PuttingBack;
+        if !a.lost {
+            self.settings.open_change = None;
+            self.save();
+        }
         if a.problems.is_empty() {
-            self.say_nas(&format!("The shares of {} are changed.", a.path), false);
+            self.say_nas(&if back { format!("The shares of {} are as they were before.", a.path) } else { format!("The shares of {} are changed.", a.path) }, false);
         } else {
             self.say_nas(&a.problems.join("\n"), true);
         }
@@ -722,17 +813,25 @@ impl App {
                 }
                 let why = done.as_ref().err().cloned().unwrap_or_default();
                 match what {
-                    What::Shares => {
+                    What::Shares | What::Undone => {
                         if let Some(o) = self.nas.list.get_mut(&address) {
                             o.busy = true;
+                        }
+                        if let (What::Undone, Some(a)) = (&what, &mut self.nas.apply) {
+                            if !why.is_empty() {
+                                a.problems.push(why);
+                                a.lost = true;
+                            }
+                            return self.mount_again();
                         }
                         if done.is_ok() {
                             return self.apply_mounts();
                         }
                         if let Some(a) = &mut self.nas.apply {
+                            a.lost = why.contains("could not be put back");
                             a.problems.push(why);
                         }
-                        return self.applied();
+                        return self.mount_again();
                     }
                     What::Ssh if done.is_ok() => self.say_nas("SSH is on, now and at each start of the TrueNAS, and this PC's key opens it. sudo there still asks for the password.", false),
                     What::Ssh => self.say_nas(&why, true),
@@ -756,7 +855,7 @@ impl App {
     fn renew_edit(&mut self) {
         let Some(e) = &self.nas.edit else { return };
         match self.dataset(&e.nas, &e.id).map(|(r, d)| Wish::of(r, d)) {
-            Some(base) if base == e.base => self.plan_edit(),
+            Some(now) if now == e.read => self.plan_edit(),
             // (it was changed elsewhere meanwhile)
             _ => self.nas.edit = None,
         }
@@ -780,12 +879,15 @@ impl App {
                 self.fill_edit();
             }
             Click::Edited => self.edited(),
-            Click::Server(i, how) => {
-                let mut all: Vec<String> = self.servers().into_iter().map(|s| s.target).collect();
-                all.extend(self.nas.edit.iter().flat_map(|e| self.others(e)).map(|o| o.0));
-                let target = all.into_iter().nth(i.max(0) as usize);
-                if let (Some(t), Some(e)) = (target, &mut self.nas.edit) {
-                    e.servers.insert(t, how);
+            Click::PutBack => self.put_back(),
+            Click::LeaveIt => {
+                self.settings.open_change = None;
+                self.save();
+                self.show_nas();
+            }
+            Click::Server(key, how) => {
+                if let Some(e) = &mut self.nas.edit {
+                    e.servers.insert(key, how);
                 }
                 self.plan_edit();
                 self.show_edit();

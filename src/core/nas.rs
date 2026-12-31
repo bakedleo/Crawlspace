@@ -2,7 +2,7 @@
 //! from one to the other. TrueNAS Scale 25.04 and later.
 
 use super::rights::Level;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 
 /// The user that the web page of TrueNAS signs in with.
@@ -18,7 +18,7 @@ pub struct Smb {
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Nfs {
     pub id: i64,
@@ -28,10 +28,13 @@ pub struct Nfs {
     pub networks: Vec<String>,
     pub hosts: Vec<String>,
     pub maproot_user: Option<String>,
+    pub maproot_group: Option<String>,
     pub mapall_user: Option<String>,
     pub mapall_group: Option<String>,
     /// How servers sign in. Empty or SYS: by their address, as Crawlspace mounts them.
     pub security: Vec<String>,
+    pub comment: String,
+    pub expose_snapshots: bool,
 }
 
 /// A user of the NAS that files can belong to.
@@ -439,7 +442,7 @@ fn nfs_over(r: &Reading, d: &Dataset, w: &Wish) -> Result<Vec<Change>, &'static 
 fn owned(w: &Wish, s: Nfs) -> Nfs {
     match &w.owner {
         // (TrueNAS takes only one of the two)
-        Some((u, g)) => Nfs { mapall_user: Some(u.clone()), mapall_group: Some(g.clone()).filter(|g| !g.is_empty()), maproot_user: None, ..s },
+        Some((u, g)) => Nfs { mapall_user: Some(u.clone()), mapall_group: Some(g.clone()).filter(|g| !g.is_empty()), maproot_user: None, maproot_group: None, ..s },
         None if s.mapall_user.as_ref().is_some_and(|u| !u.is_empty()) => Nfs { mapall_user: None, mapall_group: None, ..s },
         None => s,
     }

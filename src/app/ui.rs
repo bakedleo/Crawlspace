@@ -172,6 +172,9 @@ fn handle(c: Cmd) {
 
 pub fn start(demo: bool, show_main: bool, rt: tokio::runtime::Handle) {
     let app = App::new(demo, rt);
+    if app.settings.unread {
+        tray::notify("Settings Not Read", "Windows did not let Crawlspace read its settings, so it shows none and saves none. Close Crawlspace, wait a moment, and start it again.");
+    }
     let first = app.hosts.is_empty();
     APP.with(|a| *a.borrow_mut() = Some(app));
     push(Cmd::Tick);

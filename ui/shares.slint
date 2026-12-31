@@ -12,7 +12,7 @@ export struct NasRow {
 }
 // how is 0 not at all, 1 read only, 2 read and change
 // other: no server that Crawlspace looks after, so it can only be let in
-export struct MountRow { name: string, details: string, how: int, other: bool }
+export struct MountRow { key: string, name: string, details: string, how: int, other: bool }
 export struct ChangeRow { title: string, details: string }
 // a name in DNS that could be a TrueNAS. address is "" when it has none yet
 export struct FoundRow { address: string, details: string, good: bool }
@@ -40,12 +40,16 @@ export global Shares {
     callback switch-smb(string, string, bool);
     callback switch-nfs(string, string, bool);
     callback edited();
-    callback server-how(int, int);
+    callback server-how(string, int);
     // about NFS shares that Crawlspace did not make, or ""
     in property <string> offer;
     in property <bool> can-take-over;
     callback take-over();
     callback apply();
+    // a change that the app did not finish, or ""
+    in property <string> interrupted;
+    callback put-back();
+    callback leave-it();
     callback cancel();
     callback refresh();
     callback ssh(string);
@@ -112,7 +116,7 @@ component DatasetPage inherits Page {
     if Shares.nfs && Shares.servers.length > 0: Heading { text: "Servers"; hint: "Where it is mounted, at /mnt/" + root.d.name; }
     if Shares.nfs: VerticalLayout {
         spacing: 6px;
-        for s[i] in Shares.servers: SettingCard { icon: Ic.server; title: s.name; description: s.details; control-width: 260px; fill: true; ComboBox { accessible-label: root.d.name + " on " + s.name; model: [s.other ? "No Access" : "Not Mounted", "Read Only", "Read and Change"]; current-index: s.how; selected => { Shares.server-how(i, self.current-index); } } }
+        for s in Shares.servers: SettingCard { icon: Ic.server; title: s.name; description: s.details; control-width: 260px; fill: true; ComboBox { accessible-label: root.d.name + " on " + s.name; model: [s.other ? "No Access" : "Not Mounted", "Read Only", "Read and Change"]; current-index: s.how; selected => { Shares.server-how(s.key, self.current-index); } } }
     }
     if Shares.changes.length > 0: Gap { }
     if Shares.changes.length > 0: Heading { text: "What Will Change"; hint: "When you press Save, in this order"; }
@@ -145,6 +149,7 @@ export component SharesPage inherits Rectangle {
         notice-bad: Shares.notice-bad;
         close-notice => { Shares.close-notice(); }
         if Shares.rows.length == 0: EmptyCard { icon: Ic.storage; title: "No TrueNAS Yet"; sub: "Connect one, and its datasets appear here to share by SMB and NFS."; action: "Connect TrueNAS"; act => { root.connections(); } }
+        if Shares.interrupted != "": AskRow { icon: Ic.info; name: "A Change Was Interrupted"; about: Shares.interrupted; action: "Put Back"; label: "Put the Shares Back"; other: "Leave It"; act => { Shares.put-back(); } other-act => { Shares.leave-it(); } }
         for n[i] in Shares.rows: VerticalLayout {
             spacing: 6px;
             if i > 0: Gap { }

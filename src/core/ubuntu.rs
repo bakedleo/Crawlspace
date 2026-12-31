@@ -454,6 +454,20 @@ pub fn remove(fstab: &str, target: &str) -> Option<String> {
     Some(lines[..i - marked as usize].iter().chain(&lines[i + 1..]).copied().collect())
 }
 
+/// The line of a share with the comment of Crawlspace above it, as they are in the file.
+pub fn lines_of(fstab: &str, target: &str) -> String {
+    let lines: Vec<&str> = fstab.split_inclusive('\n').collect();
+    let Some(i) = line_of(&lines, target) else { return String::new() };
+    let marked = i > 0 && lines[i - 1].starts_with(MARK);
+    lines[i - marked as usize..=i].concat().trim_end().to_string() + "\n"
+}
+
+/// The file with such lines again.
+pub fn put_back(fstab: &str, lines: &str) -> String {
+    let end = if fstab.is_empty() || fstab.ends_with('\n') { "" } else { "\n" };
+    format!("{fstab}{end}{lines}")
+}
+
 fn line_of(lines: &[&str], target: &str) -> Option<usize> {
     lines.iter().position(|l| fields(l).is_some_and(|f| f.1 == target && matches!(f.2, "nfs" | "nfs4" | "cifs")))
 }
@@ -463,6 +477,8 @@ pub enum Change {
     Add,
     Remove,
     Replace,
+    /// It was there before, so the line stays also when the share does not answer yet.
+    PutBack,
 }
 
 /// Installs what mounts NFS shares, where it is missing.
@@ -488,6 +504,12 @@ if ! findmnt -rn -t nfs,nfs4 --mountpoint "$t" >/dev/null; then
   [ $made = 1 ] && rmdir "$t" 2>/dev/null
   exit 32
 fi"#,
+        ),
+        Change::PutBack => (
+            "",
+            r#"mkdir -p "$t"; systemctl start "$auto" 2>/dev/null
+timeout -k 2 40 stat -t "$t/." >/dev/null 2>&1
+findmnt -rn -t nfs,nfs4,cifs --mountpoint "$t" >/dev/null || timeout -k 2 40 mount "$t" >&2 || exit 39"#,
         ),
         Change::Remove => (
             r#"lazy=; timeout -k 1 8 stat -t "$t/." >/dev/null 2>&1; [ $? -ge 124 ] && lazy=-l
@@ -519,8 +541,8 @@ fi"#,
     format!(
         r#"{{
 old=$(mktemp); echo {old} | base64 -d > "$old"
-cmp -s "$old" /etc/fstab || exit 30
-rm -f "$old"
+cmp -s "$old" /etc/fstab; same=$?; rm -f "$old"
+[ $same = 0 ] || exit 30
 t={target}
 auto=$(systemd-escape -p --suffix=automount "$t"); unit=$(systemd-escape -p --suffix=mount "$t")
 {nfs}
@@ -609,6 +631,7 @@ pub fn why(code: Option<i32>) -> &'static str {
     match code {
         Some(255) | None => "The server does not answer over SSH.",
         Some(UPDATE_RUNS) => "An update is running on this server already.",
+        Some(crate::core::create::WRONG_MACHINE) => "Another server answers at this DNS name, so nothing was done there. Correct the name on the page of the machine.",
         Some(41) => "Ubuntu's own program for this is not on the server. Install ubuntu-release-upgrader-core and try again.",
         Some(30) => "The file /etc/fstab changed in the meantime. Press Check Now and try again.",
         Some(31) => "The new /etc/fstab has a mistake, so nothing was changed.",
@@ -618,6 +641,7 @@ pub fn why(code: Option<i32>) -> &'static str {
         Some(35) => "Something on the server still uses this share, so it stays. Stop that first.",
         Some(36) => "The NAS did not give the new share, so the old one is back. Check that the NAS allows this server.",
         Some(37) => "The NAS did not give the new share. The old line is back in fstab, but that share could not be mounted again either.",
+        Some(39) => "Its line is back in fstab, but the share could not be mounted. Press Mount on the page of the server.",
         Some(38) => "This server may not look into the new share.",
         _ => "It did not work. The log says why.",
     }
@@ -696,5 +720,17 @@ mod tests {
         assert!(!compared("old=3\nnew=4\nend=1\n").unwrap().1);
         assert!(compared("new=0\nend=1").unwrap().0.contains("is empty") && compared("new=2\nend=1").unwrap().0.contains("does not answer"));
         assert_eq!(compared("old=3\nnew=4\n"), None);
+    }
+
+    #[test]
+    fn a_share_comes_back_as_it_was() {
+        let old = "a / ext4\n# Crawlspace: b\nnas:/b  /mnt/b  nfs  ro  0  0\nx:/y /mnt/y nfs defaults 0 0";
+        for t in ["/mnt/b", "/mnt/y"] {
+            let less = remove(old, t).unwrap();
+            let again = put_back(&less, &lines_of(old, t));
+            assert_eq!((mounts(&again).len(), lines_of(&again, t)), (2, lines_of(old, t)));
+        }
+        assert_eq!(lines_of(old, "/mnt/b"), "# Crawlspace: b\nnas:/b  /mnt/b  nfs  ro  0  0\n");
+        assert_eq!(lines_of(old, "/mnt/z"), "");
     }
 }

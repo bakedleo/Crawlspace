@@ -34,6 +34,8 @@ struct Work {
     said: String,
 }
 
+const SNAPSHOT: &str = " TrueNAS has a snapshot from before, with crawlspace-before in its name.";
+
 /// The page that resets permissions (People.form).
 const RESET: i32 = 5;
 /// The one with the numbers of deleted people and groups.
@@ -310,7 +312,7 @@ impl App {
                 let all = self.main.as_ref().is_some_and(|w| w.global::<People>().get_all_files());
                 // (also without a change: files from before may not have these permissions yet)
                 if changed || all {
-                    self.do_deeds(vec![(on, Deed::Rights(path.clone(), new, all))], format!("The permissions of {} are changed.", path.trim_start_matches("/mnt/")));
+                    self.do_deeds(vec![(on, Deed::Rights(path.clone(), new, all))], format!("The permissions of {} are changed.{}", path.trim_start_matches("/mnt/"), if all { SNAPSHOT } else { "" }));
                 }
             }
             Click::Start(form, name) => self.start_form(form, &name),
@@ -319,6 +321,7 @@ impl App {
                     let g = w.global::<People>();
                     g.set_changed_picks(g.get_picks().iter().map(|p| p.on).ne(self.people.before.iter().copied()));
                     g.set_message(SharedString::new());
+                    g.set_picked_names(g.get_picks().iter().filter(|p| p.on).map(|p| p.name.to_string()).collect::<Vec<_>>().join(", ").into());
                 }
             }
             Click::Reset => self.reset_rights(),
@@ -374,11 +377,11 @@ impl App {
         g.set_clash(one.is_some_and(|a| accounts::clash(all, a, form == 3).is_some()));
         g.set_lacking(one.is_some_and(|a| !a.admin && !a.missing.is_empty()));
         g.set_places(one.map(|a| a.on.keys().cloned().collect::<Vec<_>>().join(" and ")).unwrap_or_default().into());
-        let row = |name: &str, details: &str, on| PickRow { name: name.into(), details: details.into(), on };
+        let row = |name: &str, details: &str, on| PickRow { key: name.into(), name: name.into(), details: details.into(), on };
         let on = |name: &str| one.is_some_and(|a| a.with.iter().any(|w| w == name));
         let picks: Vec<PickRow> = match form {
             2 | 4 => people.iter().filter(|p| !p.admin).map(|p| row(&p.name, "", on(&p.name))).collect(),
-            RESET => all.iter().flat_map(|(a, r)| r.acls.keys().map(move |p| (a, r, p))).map(|(a, r, p)| row(&accounts::dataset_name(all, a, p), &r.summary(p), false)).collect(),
+            RESET => all.iter().flat_map(|(a, r)| r.acls.keys().map(move |p| (a, r, p))).map(|(a, r, p)| PickRow { key: format!("{a}|{p}").into(), ..row(&accounts::dataset_name(all, a, p), &r.summary(p), false) }).collect(),
             _ => groups.iter().filter(|x| !one.is_some_and(|m| m.admin) || !x.admin).map(|x| row(&x.name, "", on(&x.name))).collect(),
         };
         self.people.before = picks.iter().map(|p| p.on).collect();
@@ -393,18 +396,32 @@ impl App {
     fn reset_rights(&mut self) {
         let Some(w) = &self.main else { return };
         let all = &self.people.all;
-        let datasets: Vec<(&String, &Rights, &String)> = all.iter().flat_map(|(a, r)| r.acls.keys().map(move |p| (a, r, p))).collect();
-        let picked: Vec<_> = w.global::<People>().get_picks().iter().zip(datasets).filter(|(p, _)| p.on).map(|(_, d)| d).collect();
+        // (what is known can have changed since the page was opened, so each is looked up)
+        let mut picked: Vec<(&String, &Rights, &String)> = vec![];
+        for p in w.global::<People>().get_picks().iter().filter(|p| p.on) {
+            let (on, path) = p.key.split_once('|').unwrap_or_default();
+            let Some(d) = all.get_key_value(on).and_then(|(a, r)| Some((a, r, r.acls.get_key_value(path)?.0))) else {
+                return w.global::<People>().set_message(format!("{} is not there any more, or its TrueNAS does not answer. Nothing was reset.", p.name).into());
+            };
+            picked.push(d);
+        }
         let levels: Vec<(String, Level)> = self.people.picked.iter().map(|(_, n, l)| (n.clone(), *l)).collect();
         let said = match &picked[..] {
             [] => return,
-            [(a, _, p)] => format!("The permissions of {} are reset.", accounts::dataset_name(all, a, p)),
-            more => format!("The permissions of {} datasets are reset.", more.len()),
+            [(a, _, p)] => format!("The permissions of {} are reset.{SNAPSHOT}", accounts::dataset_name(all, a, p)),
+            more => format!("The permissions of {} datasets are reset.{SNAPSHOT}", more.len()),
         };
         let lost: Vec<String> = picked.iter().filter(|(_, r, p)| r.unknown_servers(p)).map(|(a, _, p)| accounts::dataset_name(all, a, p)).collect();
         if !lost.is_empty() {
             // (a new list can only name whom the TrueNAS knows)
             return w.global::<People>().set_message(format!("Servers would lose {} by NFS, as the TrueNAS does not know their users. Open it on the Shares page first, and press Take Over or pick Automatic (servers) for Files Belong To.", lost.join(" and ")).into());
+        }
+        // (they would get nothing there, and nobody would be told)
+        for (a, r, _) in &picked {
+            let missing: Vec<&str> = levels.iter().filter(|(n, l)| *l != Level::None && !accounts::is_known(r, n)).map(|(n, _)| n.as_str()).collect();
+            if !missing.is_empty() {
+                return w.global::<People>().set_message(format!("{a} does not have {} yet. Open that on the page Users and Groups and press Save to make it there, too. Nothing was reset.", missing.join(" and ")).into());
+            }
         }
         let mut each: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (a, _, p) in picked {
@@ -458,7 +475,7 @@ impl App {
             } else {
                 Deed::Team { group: Join { name: name.clone(), gid: if renumber { number } else { number_on(now, on) } }, join: picks(true), leave: picks(false) }
             };
-            let d = if renumber { Deed::Renumber(Box::new(d), self.paths(on)) } else { d };
+            let d = if renumber { Deed::Renumber(Box::new(d)) } else { d };
             deeds.push((on.clone(), d));
         }
         let mut said = match form {
@@ -525,7 +542,7 @@ fn made_up(r: &mut Rights, d: &Deed) {
                 m.groups.extend(&join);
             }
         }
-        Deed::Renumber(d, _) => {
+        Deed::Renumber(d) => {
             match &**d {
                 Deed::Person { name, uid, .. } => r.members.iter_mut().filter(|m| m.name == *name).for_each(|m| m.uid = *uid),
                 Deed::Team { group, .. } => r.groups.iter_mut().filter(|g| g.name == group.name).for_each(|g| g.gid = group.gid),

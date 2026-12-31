@@ -197,6 +197,7 @@ impl App {
             mounted: report.iter().flat_map(|r| &r.mounts).filter(|m| m.state == MountState::Mounted).map(|m| m.target.clone()).collect(),
             nas,
             ssh: Arc::new(sys::WindowsSsh),
+            guard: Default::default(),
         }
     }
 

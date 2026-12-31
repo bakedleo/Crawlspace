@@ -76,7 +76,7 @@ pub fn wire_new(w: &New<'_>) {
 }
 
 /// What goes and what stays.
-fn question(r: &Removal) -> String {
+fn question(r: &Removal, twice: bool) -> String {
     let disks = match &r.disks[..] {
         [] => String::new(),
         [one] => format!(" and its disk ({one})"),
@@ -84,13 +84,19 @@ fn question(r: &Removal) -> String {
     };
     let entry = match (&r.unifi, &r.entries[..]) {
         (Some(why), _) => format!(" Its entry in UniFi stays: {why}"),
+        (None, []) if !r.shared.is_empty() => " Its entry in UniFi stays, because another machine has the same MAC address.".into(),
         (None, []) => String::new(),
         (None, all) => {
             let about: Vec<String> = all.iter().map(about).collect();
             format!(" Its entry in UniFi goes too: {}.", about.join("; "))
         }
     };
-    format!("This deletes {}, VM {}{disks}, for good.{entry} Its backups stay. Type {} to confirm.", r.name, r.vmid, r.name)
+    format!("This deletes {}, VM {} on {}{disks}, for good.{entry} Its backups stay. Type {} to confirm.", r.name, r.vmid, r.node, confirm(r, twice))
+}
+
+/// What has to be typed: the name, or the number when there are more with this name.
+fn confirm(r: &Removal, twice: bool) -> String {
+    if twice { r.vmid.to_string() } else { r.name.clone() }
 }
 
 fn about(e: &Found) -> String {
@@ -104,7 +110,7 @@ impl App {
             Click::Ask(id, vmid) => self.ask_removal(id, vmid),
             Click::Now => self.remove_now(),
             Click::CloseNotice => self.notice("", false),
-            Click::CleanUp(mac) => self.clean_up(mac),
+            Click::CleanUp(mac) => self.clean_up(mac, false),
             Click::Keep(mac) => {
                 self.settings.unfinished.retain(|u| u.mac != mac);
                 self.save();
@@ -117,7 +123,7 @@ impl App {
                     if !self.settings.unfinished.iter().any(|x| x.mac == mac) {
                         self.settings.unfinished.push(u);
                     }
-                    self.clean_up(mac);
+                    self.clean_up(mac, true);
                 }
             }
             Click::FindLeft => {
@@ -141,7 +147,7 @@ impl App {
                     return;
                 }
                 let text = match &r {
-                    Ok(r) => question(r),
+                    Ok(r) => question(r, self.is_twice(&r.name)),
                     Err(why) => why.clone(),
                 };
                 self.tidy.removal = Some((id, vmid, r.ok()));
@@ -274,9 +280,13 @@ impl App {
     fn show_removal(&self, text: &str) {
         let Some(w) = &self.main else { return };
         let g = w.global::<Machines>();
-        let r = self.tidy.removal.as_ref().and_then(|(_, _, r)| r.as_ref());
+        let r = self.tidy.removal.as_ref().and_then(|(_, _, r)| r.as_ref()).map(|r| confirm(r, self.is_twice(&r.name)));
         g.set_remove_text(text.into());
-        g.set_remove_name(r.map(|r| r.name.as_str()).unwrap_or_default().into());
+        g.set_remove_name(r.unwrap_or_default().into());
+    }
+
+    fn is_twice(&self, name: &str) -> bool {
+        machines::shown(&self.hosts).flat_map(|h| &h.reading.machines).filter(|m| m.name == name).count() > 1
     }
 
     pub(super) fn notice(&self, text: &str, bad: bool) {
@@ -296,7 +306,10 @@ impl App {
     /// Writes down what there may be of a machine, until it is finished.
     pub fn note_unfinished(&mut self, m: &Making) {
         let steps = m.plan.steps();
+        // (what comes after that can fail, but the machine works, and may be in use)
+        let works = steps.iter().position(|s| matches!(s, Step::SetUp)).is_some_and(|i| m.done > i);
         let begun = match steps.get(m.done) {
+            _ if works => false,
             None | Some(Step::Download) => false,
             // (this step only fails before it has written anything)
             Some(Step::Reserve) => m.failed.is_none(),
@@ -332,7 +345,7 @@ impl App {
         }
     }
 
-    fn clean_up(&mut self, mac: String) {
+    fn clean_up(&mut self, mac: String, fresh: bool) {
         if self.tidy.cleaning.is_some() || self.making.as_ref().is_some_and(|m| m.plan.mac == mac && m.running()) {
             return;
         }
@@ -351,7 +364,7 @@ impl App {
         };
         let unifi = self.unifi.as_ref().map(|(_, u)| u.clone());
         self.rt.spawn(async move {
-            let r = remove::clean_up(&client, unifi.as_deref(), &u.name, &mac).await;
+            let r = remove::clean_up(&client, unifi.as_deref(), &u.name, &mac, fresh).await;
             done(Done::CleanedUp(mac, r));
         });
     }

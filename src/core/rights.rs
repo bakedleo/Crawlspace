@@ -156,6 +156,65 @@ impl Acl {
         Acl { acltype: self.acltype.clone(), uid: Some(0), gid: Some(0), acl: Some(start) }.with(new)
     }
 
+    /// Whether the dataset belongs to this user or group.
+    pub fn is_owner(&self, who: Who) -> bool {
+        match who {
+            Who::Person(u) => self.uid == Some(u),
+            Who::Group(g) => self.gid == Some(g),
+            _ => false,
+        }
+    }
+
+    /// The people and groups with an entry by number that lets them at least read.
+    fn known(&self) -> Vec<Who> {
+        let one = |e: &Value| match (e["tag"].as_str()?, e["id"].as_i64()?) {
+            _ if e["default"] == true || level_of(&e["perms"]) == Level::None => None,
+            ("USER", n) => Some(Who::Person(n)),
+            ("GROUP", n) => Some(Who::Group(n)),
+            _ => None,
+        };
+        let mut all: Vec<Who> = self.entries().iter().filter_map(one).collect();
+        all.extend(self.gid.filter(|g| *g > 0).map(Who::Group).filter(|w| self.level(*w) != Level::None));
+        all.sort();
+        all.dedup();
+        all
+    }
+
+    /// Its list, in which whoever may use a dataset inside of this one can pass through this one.
+    /// They see nothing of its files by that, and new files don't get it.
+    pub fn passing(&self, inside: &[Acl]) -> Vec<Value> {
+        let mut all = self.entries().to_vec();
+        let mut whom: Vec<Who> = inside.iter().flat_map(Acl::known).filter(|w| self.level(*w) == Level::None).collect();
+        whom.sort();
+        whom.dedup();
+        for who in whom {
+            let (tag, id) = match who {
+                Who::Person(n) => ("USER", n),
+                Who::Group(n) => ("GROUP", n),
+                _ => continue,
+            };
+            if self.entries().iter().any(|e| e["default"] != true && self.about(e, who)) {
+                // (there is one for that already, or it is the group of the dataset)
+                continue;
+            }
+            all.push(if self.is_nfs4() {
+                json!({ "tag": tag, "type": "ALLOW", "perms": { "BASIC": "TRAVERSE" }, "flags": { "BASIC": "NOINHERIT" }, "id": id })
+            } else {
+                json!({ "tag": tag, "default": false, "perms": { "READ": false, "WRITE": false, "EXECUTE": true }, "id": id })
+            });
+        }
+        if !self.is_nfs4() && all.len() > self.entries().len() {
+            match all.iter_mut().find(|e| e["tag"] == "MASK" && e["default"] != true) {
+                Some(m) => m["perms"]["EXECUTE"] = json!(true),
+                None => {
+                    let group = all.iter().find(|e| e["tag"] == "GROUP_OBJ" && e["default"] != true).map(|e| e["perms"].clone()).unwrap_or_default();
+                    all.push(json!({ "tag": "MASK", "default": false, "perms": { "READ": group["READ"] == true, "WRITE": group["WRITE"] == true, "EXECUTE": true }, "id": null }));
+                }
+            }
+        }
+        all
+    }
+
     /// The entry of a person counts alone, without what the groups may do: so it is in the older
     /// kind.
     pub fn alone(&self, uid: i64) -> bool {
@@ -555,5 +614,25 @@ mod tests {
         for bad in ["", "Kim", "a b", "1x", "alex", "family", "@x"] {
             assert!(name_problem(&r, bad).is_some(), "{bad}");
         }
+    }
+
+    #[test]
+    fn who_may_use_an_inner_dataset_gets_through() {
+        let e = |tag: &str, id: i64, what: &str| json!({ "tag": tag, "type": "ALLOW", "perms": { "BASIC": what }, "flags": { "BASIC": "INHERIT" }, "id": id });
+        let of = |list: Vec<Value>| Acl { acltype: "NFS4".into(), uid: Some(0), gid: Some(0), acl: Some(list) };
+        let outer = of(vec![e("GROUP", 5001, "READ")]);
+        let inner = of(vec![e("GROUP", 5000, "MODIFY"), e("GROUP", 5001, "READ"), e("USER", 4000, "READ"), e("USER", 4001, "TRAVERSE")]);
+        let new = Acl { acl: Some(outer.passing(&[inner.clone()])), ..outer.clone() };
+        let more = &new.acl.as_ref().unwrap()[1..];
+        assert_eq!(more.iter().map(|e| (e["id"].as_i64().unwrap(), e["perms"]["BASIC"].as_str().unwrap(), e["flags"]["BASIC"].as_str().unwrap())).collect::<Vec<_>>(), [(4000, "TRAVERSE", "NOINHERIT"), (5000, "TRAVERSE", "NOINHERIT")]);
+        // that is no access, and once is enough
+        assert_eq!((new.level(Who::Group(5000)), new.passing(&[inner.clone()]).len()), (Level::None, 3));
+        // the older kind
+        let p = |tag: &str, id: Value, r: bool| json!({ "tag": tag, "default": false, "perms": { "READ": r, "WRITE": false, "EXECUTE": r }, "id": id });
+        let old = Acl { acltype: "POSIX1E".into(), uid: Some(0), gid: Some(0), acl: Some(vec![p("USER_OBJ", Value::Null, true), p("GROUP_OBJ", Value::Null, true), p("OTHER", Value::Null, false)]) };
+        let list = old.passing(&[inner]);
+        assert_eq!(list.iter().filter(|e| e["tag"] == "GROUP" || e["tag"] == "USER").count(), 3);
+        assert_eq!(list.last().unwrap()["perms"]["EXECUTE"], true);
+        assert_eq!(list.last().unwrap()["tag"], "MASK");
     }
 }

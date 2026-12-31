@@ -103,7 +103,7 @@ fn people(g: &People, name: &str) {
     g.set_servers(2);
     g.set_ready(true);
     view::people(g, &all);
-    let picks = |all: &[(&str, &str, bool)]| ModelRc::new(VecModel::from(all.iter().map(|(n, d, on)| PickRow { name: (*n).into(), details: (*d).into(), on: *on }).collect::<Vec<_>>()));
+    let picks = |all: &[(&str, &str, bool)]| ModelRc::new(VecModel::from(all.iter().map(|(n, d, on)| PickRow { key: (*n).into(), name: (*n).into(), details: (*d).into(), on: *on }).collect::<Vec<_>>()));
     let form = |f, name: &str| {
         g.set_form(f);
         g.set_name(name.into());
@@ -172,7 +172,7 @@ fn truenas(g: &Shares, name: &str) {
     g.set_new_network(true);
     g.set_owners(view::strings(["Automatic (servers)", "The User on the Server", "alex", "media"].into_iter()));
     g.set_owner(3);
-    let server = |n: &str, d: &str, how| MountRow { name: n.into(), details: d.into(), how, other: false };
+    let server = |n: &str, d: &str, how| MountRow { key: n.into(), name: n.into(), details: d.into(), how, other: false };
     g.set_servers(ModelRc::new(VecModel::from(vec![server("media-server", "VM 101 on pve", 2), server("web", "Not checked, so Crawlspace does not know what it mounts", 0)])));
     if name == "shares-open" {
         g.set_opened("truenas.home.arpa/tank/audio".into());

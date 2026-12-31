@@ -1,6 +1,6 @@
 //! Looks after an Ubuntu server over SSH, and takes a snapshot on Proxmox before updates.
 
-use crate::core::create::Setup;
+use crate::core::create::{Setup, WRONG_MACHINE};
 use crate::core::ssh::{self, KeyState};
 use crate::core::ubuntu::*;
 use crate::net::create::{talk, Ssh};
@@ -10,9 +10,11 @@ use reqwest::Method;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// How long the snapshots from before updates are kept.
+/// How long the snapshots from before updates are kept, and those from before a new release.
 const KEPT: i64 = 7 * 24 * 3600;
+const KEPT_UPGRADE: i64 = 30 * 24 * 3600;
 const OURS: &str = "crawlspace-";
+const UPGRADES: &str = "crawlspace-release-";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Job {
@@ -25,6 +27,8 @@ pub enum Job {
     Add(Share),
     Mount(String),
     Remove(String),
+    /// The lines of a share that `Remove` took out, for this folder, come back.
+    PutBack(String, String),
     /// This folder shows another share from now on.
     Replace(String, Share),
 }
@@ -40,6 +44,7 @@ impl Job {
             Job::Add(s) => format!("Mounting {}…", s.target()),
             Job::Mount(t) => format!("Mounting {t}…"),
             Job::Remove(t) => format!("Removing {t}…"),
+            Job::PutBack(t, _) => format!("Putting {t} back…"),
             Job::Replace(t, _) => format!("Changing {t}…"),
         }
     }
@@ -66,16 +71,43 @@ pub struct Around {
     /// The TrueNAS of a new share, if it is connected here.
     pub nas: Option<Arc<Nas>>,
     pub ssh: Arc<dyn Ssh>,
+    /// Goes before each script: ends it on any other server than the one that is meant. Set by
+    /// `run` and `compare`.
+    pub guard: std::sync::OnceLock<String>,
+}
+
+impl Around {
+    /// A name in DNS can lead to another server than the machine that Proxmox takes the snapshot of.
+    /// The network cards say which one it is.
+    async fn watch_out(&self) -> Result<(), String> {
+        let Some(m) = &self.machine else { return Ok(()) };
+        if self.guard.get().is_some() {
+            return Ok(());
+        }
+        let macs = m.client.config(&m.node, m.vmid).await.map_err(|e| format!("Proxmox did not say which machine this is, so nothing was done. {}", e.for_people()))?.macs;
+        let _ = self.guard.set(guard(&macs));
+        Ok(())
+    }
+}
+
+fn guard(macs: &[String]) -> String {
+    let all: String = macs.iter().filter(|m| m.chars().all(|c| c.is_ascii_hexdigit() || c == ':')).map(|m| format!(" -e {m}")).collect();
+    if all.is_empty() { String::new() } else { format!("grep -qixF{all} /sys/class/net/*/address || exit {WRONG_MACHINE}\n") }
 }
 
 /// Whether a share has what is mounted at a folder now, in words.
 pub async fn compare(a: &Around, target: &str, s: &Share) -> Result<(String, bool), String> {
+    a.watch_out().await?;
     compared(&root(a, compare_script(target, s)).await?).ok_or("The server gave an answer that Crawlspace does not understand.".into())
 }
 
 /// Does the job and checks the server afterwards. The second is what the check found, if it did.
 pub async fn run(job: Job, a: &Around, say: impl Fn(String) + Send + Sync) -> (Result<(), String>, Option<Report>) {
-    let done = act(&job, a, &say).await;
+    let done = match a.watch_out().await {
+        // (a check changes nothing)
+        Err(why) if job != Job::Check => return (Err(why), None),
+        _ => act(&job, a, &say).await,
+    };
     if let Err(why) = &done {
         log::warn!("{}: {}: {why}", a.target, job.busy());
         // nobody there: a check would only take as long again
@@ -105,7 +137,7 @@ async fn act(job: &Job, a: &Around, say: &(impl Fn(String) + Send + Sync)) -> Re
         Job::Update => {
             if let (Some(m), true) = (&a.machine, a.snapshot) {
                 say("Taking a snapshot…".into());
-                m.snapshot().await?;
+                m.snapshot(false).await?;
             }
             update_script(false)
         }
@@ -122,6 +154,9 @@ async fn act(job: &Job, a: &Around, say: &(impl Fn(String) + Send + Sync)) -> Re
             script
         }
         Job::Mount(t) => mount_script(t),
+        // (it can be there again)
+        Job::PutBack(t, _) if a.fstab.lines().any(|l| mounts(l).iter().any(|m| m.target == *t)) => mount_script(t),
+        Job::PutBack(t, lines) => edit(Some(put_back(&a.fstab, lines)), Change::PutBack, t)?,
         Job::Remove(t) => edit(remove(&a.fstab, t), Change::Remove, t)?,
         Job::Replace(t, s) => {
             let script = edit(replace(&a.fstab, t, s), Change::Replace, t)?;
@@ -146,7 +181,7 @@ async fn allow(a: &Around, s: &crate::core::ubuntu::Share, say: &(impl Fn(String
 
 /// Runs a script as root and gives back what it prints.
 async fn root(a: &Around, script: String) -> Result<String, String> {
-    let said = talk(&a.ssh, ssh::run_args(&a.target, "sudo -n bash -s"), script).await?;
+    let said = talk(&a.ssh, ssh::run_args(&a.target, "sudo -n bash -s"), format!("{}{script}", a.guard.get().map(String::as_str).unwrap_or_default())).await?;
     if said.code == Some(0) {
         return Ok(said.output);
     }
@@ -198,7 +233,7 @@ async fn upgrade(a: &Around, to: &str, say: &(impl Fn(String) + Send + Sync)) ->
     if !before.running {
         if let (Some(m), true) = (&a.machine, a.snapshot) {
             say("Taking a snapshot…".into());
-            m.snapshot().await?;
+            m.snapshot(true).await?;
         }
         say(Job::Update.busy());
         root(a, update_script(true)).await?;
@@ -244,13 +279,13 @@ impl Machine {
         format!("qemu/{}/{end}", self.vmid)
     }
 
-    async fn snapshot(&self) -> Result<(), String> {
+    async fn snapshot(&self, upgrade: bool) -> Result<(), String> {
         let can: serde_json::Value = self.client.ask_now(&self.node, &self.path("feature?feature=snapshot")).await.map_err(proxmox)?;
         if !matches!(&can["hasFeature"], v if v.as_u64() == Some(1) || v.as_str() == Some("1") || v.as_bool() == Some(true)) {
             return Err("Proxmox can't take a snapshot of this machine, because its storage or disk format has none. Turn off Take a Snapshot Before Updates to update without one.".into());
         }
-        let name = format!("{OURS}{}", chrono::Local::now().format("%Y%m%d-%H%M%S"));
-        let form = [("snapname", name), ("description", "Before updates by Crawlspace, which removes it after 7 days".to_string())];
+        let name = format!("{}{}", if upgrade { UPGRADES } else { OURS }, chrono::Local::now().format("%Y%m%d-%H%M%S"));
+        let form = [("snapname", name), ("description", if upgrade { "Before the upgrade to a new release by Crawlspace, which removes it after 30 days" } else { "Before updates by Crawlspace, which removes it after 7 days" }.to_string())];
         self.client.ask(Method::POST, &self.node, &self.path("snapshot"), &form, 900).await.map_err(proxmox)
     }
 
@@ -259,7 +294,8 @@ impl Machine {
         let all: Vec<serde_json::Value> = self.client.ask_now(&self.node, &self.path("snapshot")).await?;
         for s in all {
             let (Some(name), Some(at)) = (s["name"].as_str(), s["snaptime"].as_i64()) else { continue };
-            if name.starts_with(OURS) && now - at > KEPT {
+            let kept = if name.starts_with(UPGRADES) { KEPT_UPGRADE } else { KEPT };
+            if name.starts_with(OURS) && now - at > kept {
                 self.client.ask(Method::DELETE, &self.node, &self.path(&format!("snapshot/{name}")), &[], 900).await?;
             }
         }
@@ -315,10 +351,11 @@ pub fn made_up(r: &mut Report, job: &Job, setup: &Setup) {
         Job::Apply(Difference::Packages(_)) => r.missing.clear(),
         Job::Apply(Difference::DiskSpace(_)) => r.unused = 0,
         Job::Mount(t) => r.mounts.iter_mut().filter(|m| m.target == *t).for_each(|m| m.state = MountState::Mounted),
-        Job::Add(_) | Job::Remove(_) | Job::Replace(..) => {
+        Job::Add(_) | Job::Remove(_) | Job::Replace(..) | Job::PutBack(..) => {
             let new = match job {
                 Job::Add(s) => add(&r.fstab, s).ok(),
                 Job::Remove(t) => remove(&r.fstab, t),
+                Job::PutBack(_, lines) => Some(put_back(&r.fstab, lines)),
                 Job::Replace(t, s) => replace(&r.fstab, t, s),
                 _ => None,
             };
@@ -367,6 +404,7 @@ mod tests {
             }
             let data = match line {
                 l if l.contains("/tasks/") => r#"{"status":"stopped","exitstatus":"OK"}"#.to_string(),
+                "GET /nodes/pve/qemu/104/config" => r#"{"name":"x","net0":"virtio=BC:24:11:00:00:01,bridge=vmbr0"}"#.to_string(),
                 l if l.contains("feature") => format!(r#"{{"hasFeature":{can}}}"#),
                 l if l.starts_with("GET") => format!(r#"[{{"name":"crawlspace-1","snaptime":5}},{{"name":"mine","snaptime":5}},{{"name":"crawlspace-2","snaptime":{}}},{{"name":"current"}}]"#, chrono::Utc::now().timestamp()),
                 _ => r#""UPID:pve:1:2:3:x:104:y:""#.into(),
@@ -378,7 +416,7 @@ mod tests {
     }
 
     fn around(shell: &Arc<Shell>, machine: Option<Machine>) -> Around {
-        Around { target: "alex@x".into(), setup: Setup::default(), fstab: "a:/b /mnt/b nfs ro 0 0\n".into(), machine, snapshot: true, mounted: vec![], nas: None, ssh: shell.clone() }
+        Around { target: "alex@x".into(), setup: Setup::default(), fstab: "a:/b /mnt/b nfs ro 0 0\n".into(), machine, snapshot: true, mounted: vec![], nas: None, ssh: shell.clone(), guard: Default::default() }
     }
 
     #[tokio::test]
@@ -390,8 +428,10 @@ mod tests {
         // and only the app's own old one goes
         assert_eq!(
             *asked.lock().unwrap(),
-            ["GET /nodes/pve/qemu/104/feature?feature=snapshot", "POST /nodes/pve/qemu/104/snapshot", "GET /nodes/pve/qemu/104/snapshot", "DELETE /nodes/pve/qemu/104/snapshot/crawlspace-1"]
+            ["GET /nodes/pve/qemu/104/config", "GET /nodes/pve/qemu/104/feature?feature=snapshot", "POST /nodes/pve/qemu/104/snapshot", "GET /nodes/pve/qemu/104/snapshot", "DELETE /nodes/pve/qemu/104/snapshot/crawlspace-1"]
         );
+        // each script ends at once on a server with another network card
+        assert!(shell.ran.lock().unwrap().iter().all(|s| s.starts_with("grep -qixF -e BC:24:11:00:00:01 /sys/class/net/*/address || exit 90\n")));
         assert!(shell.ran.lock().unwrap()[0].contains("upgrade"));
     }
 
@@ -463,7 +503,7 @@ mod tests {
 
     async fn upgraded(end: &'static str) -> (String, Vec<&'static str>) {
         let shell = Arc::new(Upgrading { end, asked: Mutex::new(0), boots: Mutex::new(0), ran: Mutex::default() });
-        let a = Around { target: "alex@x".into(), setup: Setup::default(), fstab: String::new(), machine: None, snapshot: true, mounted: vec!["/mnt/b".into()], nas: None, ssh: shell.clone() };
+        let a = Around { target: "alex@x".into(), setup: Setup::default(), fstab: String::new(), machine: None, snapshot: true, mounted: vec!["/mnt/b".into()], nas: None, ssh: shell.clone(), guard: Default::default() };
         let (done, _) = run(Job::Upgrade("26.04.1 LTS".into()), &a, |_| {}).await;
         let ran = shell.ran.lock().unwrap().clone();
         (done.err().unwrap_or_default(), ran)
