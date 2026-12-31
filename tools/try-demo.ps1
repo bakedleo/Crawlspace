@@ -36,6 +36,8 @@ function Find($name, $tries = 20) {
     }
     Start-Sleep -Milliseconds 250
   }
+  # (it can be further down on the page)
+  if ($tries -gt 1) { Reach $name; return Find $name 1 }
   throw "not found: $name"
 }
 function Gone($name) {
@@ -73,6 +75,7 @@ function Choose($name, $keys) {
     (New-Object System.Windows.Automation.PropertyCondition($auto::NameProperty, $name)),
     (New-Object System.Windows.Automation.PropertyCondition($auto::ControlTypeProperty, [System.Windows.Automation.ControlType]::ComboBox)))
   $e = $auto::RootElement.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $is)
+  if (-not $e) { Reach $name; $e = $auto::RootElement.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $is) }
   if (-not $e) { throw "no list: $name" }
   $b = $e.Current.BoundingRectangle
   [void][W]::SetCursorPos([int]($b.X + $b.Width / 2), [int]($b.Y + $b.Height / 2))
@@ -88,6 +91,7 @@ function Fill($name, $text) {
     (New-Object System.Windows.Automation.PropertyCondition($auto::NameProperty, $name)),
     (New-Object System.Windows.Automation.PropertyCondition($auto::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)))
   $e = $auto::RootElement.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $is)
+  if (-not $e) { Reach $name; $e = $auto::RootElement.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $is) }
   if (-not $e) { throw "no text box: $name" }
   $e.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($text)
   Start-Sleep -Milliseconds 300
@@ -106,7 +110,7 @@ function Reach($name) {
   for ($n = 0; $n -lt 30; $n++) {
     try { [void](Find $name 1); Scroll "Crawlspace" -1 264; return } catch { Scroll "Crawlspace" -1 264 }
   }
-  throw "nowhere on the page: $name"
+  throw "not found: $name"
 }
 try {
   Start-Sleep 3
