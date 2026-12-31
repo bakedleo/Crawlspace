@@ -239,14 +239,12 @@ try {
   [void](Find "Open SSH to truenas.home.arpa")
   Press "OK"
   Press "Open photos"
-  Scroll "Crawlspace" -40 264
   Press "Back Up photos"
   [void](Find "The dataset has 640 GB, and only 615 GB are free there.")
   Press "Cancel"                # back to the dataset
   Press "Back"
   Scroll "Crawlspace" 40 264
   Press "Open audio"
-  Scroll "Crawlspace" -40 264
   Press "Back Up audio"
   Choose "Every Night At" "{DOWN}{ENTER}"
   Shot "6-backup-start"

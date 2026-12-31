@@ -100,6 +100,7 @@ component DatasetPage inherits Page {
     if Shares.offer != "" && Shares.nfs: AskRow { icon: Ic.plug; name: "NFS Shares Found"; about: Shares.offer; action: Shares.can-take-over ? "Take Over" : ""; label: "Take Over the NFS Shares of " + root.d.name; ready: !root.busy; act => { Shares.take-over(); } }
     SettingCard { icon: Ic.desktop; title: "SMB"; description: "For Windows PCs. People sign in to it"; control-width: 80px; Follow { label: "SMB for " + root.d.name; enabled: !root.d.locked && !root.busy; on: Shares.smb; switched(on) => { Shares.switch-smb(root.nas, root.d.id, on); } } }
     SettingCard { icon: Ic.server; title: "NFS"; description: "For Ubuntu servers"; control-width: 80px; Follow { label: "NFS for " + root.d.name; enabled: !root.d.locked && !root.busy; on: Shares.nfs; switched(on) => { Shares.switch-nfs(root.nas, root.d.id, on); } } }
+    AskRow { icon: Ic.shield; name: "Back Up to Another TrueNAS"; about: root.d.backup-text; action: root.d.backup; label: root.d.backup + " " + root.d.name; ready: !root.busy && !root.d.locked && Shares.changes.length == 0; act => { Shares.back-up(root.nas, root.d.id); } }
     if Shares.nfs: Gap { }
     if Shares.nfs: SectionTitle { text: "NFS"; }
     if Shares.nfs: SettingCard { icon: Ic.plug; title: "Who Can Connect"; description: Shares.all == 0 ? "Nobody but the servers that you pick below" : Shares.new-network || Shares.network == "" ? "Also servers that are not picked below, if they are in the network" : "Also servers that are not picked below, in " + Shares.network; control-width: 260px; fill: true; ComboBox { accessible-label: "Who Can Connect"; model: ["Only Picked Servers", "Every Server May Read", "Every Server May Read and Change"]; current-index <=> Shares.all; selected => { Shares.edited(); } } }
@@ -112,8 +113,6 @@ component DatasetPage inherits Page {
         spacing: 6px;
         for s in Shares.servers: SettingCard { icon: Ic.server; title: s.name; description: s.details; control-width: 260px; fill: true; ComboBox { accessible-label: root.d.name + " on " + s.name; model: [s.other ? "No Access" : "Not Mounted", "Read Only", "Read and Change"]; current-index: s.how; selected => { Shares.server-how(s.key, self.current-index); } } }
     }
-    Gap { }
-    AskRow { icon: Ic.shield; name: "Back Up to Another TrueNAS"; about: root.d.backup-text; action: root.d.backup; label: root.d.backup + " " + root.d.name; ready: !root.busy && !root.d.locked && Shares.changes.length == 0; act => { Shares.back-up(root.nas, root.d.id); } }
     if Shares.changes.length > 0: Gap { }
     if Shares.changes.length > 0: Heading { text: "What Will Change"; hint: "When you press Save, in this order"; }
     if Shares.changes.length > 0: VerticalLayout {
