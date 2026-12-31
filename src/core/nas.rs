@@ -2,6 +2,7 @@
 //! from one to the other. TrueNAS Scale 25.04 and later.
 
 use super::rights::Level;
+use super::copies::Copy;
 use super::watch::Space;
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
@@ -67,6 +68,8 @@ pub struct Dataset {
     pub path: String,
     pub used: u64,
     pub locked: bool,
+    /// Nothing can be changed in it, its permissions neither.
+    pub read_only: bool,
 }
 
 impl Dataset {
@@ -86,6 +89,8 @@ impl Dataset {
 pub struct Reading {
     pub version: String,
     pub datasets: Vec<Dataset>,
+    /// Those that are copies from another TrueNAS. They are not among the datasets.
+    pub copies: Vec<Copy>,
     pub smb: Vec<Smb>,
     pub nfs: Vec<Nfs>,
     /// The services that run, such as "nfs".
@@ -525,11 +530,12 @@ impl Change {
 
 /// Made-up NAS for `--demo` and for pictures.
 pub fn demo() -> Reading {
-    let d = |name: &str, gb: u64| Dataset { id: format!("tank/{name}"), path: format!("/mnt/tank/{name}"), used: gb << 30, locked: false };
+    let d = |name: &str, gb: u64| Dataset { id: format!("tank/{name}"), path: format!("/mnt/tank/{name}"), used: gb << 30, locked: false, read_only: false };
     let smb = |id, name: &str, purpose: &str| Smb { id, name: name.into(), path: format!("/mnt/tank/{name}"), purpose: purpose.into(), enabled: true };
     let nfs = |id, name: &str| Nfs { id, path: format!("/mnt/tank/{name}"), enabled: true, ro: true, networks: vec!["192.168.1.0/24".into()], mapall_user: Some("media".into()), mapall_group: Some("media".into()), ..Default::default() };
     Reading {
         version: "25.10".into(),
+        copies: vec![],
         datasets: vec![d("apps", 32), d("archive", 1434), d("audio", 86), d("photos", 640), d("videos", 2150)],
         smb: vec![smb(1, "videos", TOGETHER), smb(2, "photos", ALONE)],
         nfs: vec![nfs(1, "videos"), Nfs { ro: false, networks: vec![], hosts: vec!["media-server.home.arpa".into()], ..nfs(2, "videos") }, nfs(3, "archive")],

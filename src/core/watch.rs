@@ -32,11 +32,12 @@ pub struct Warn {
     /// In percent.
     pub limit: u32,
     pub shares: bool,
+    pub backups: bool,
 }
 
 impl Default for Warn {
     fn default() -> Warn {
-        Warn { space: true, limit: 80, shares: true }
+        Warn { space: true, limit: 80, shares: true, backups: true }
     }
 }
 

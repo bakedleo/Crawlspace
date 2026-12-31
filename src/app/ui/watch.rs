@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::{Watch, WarnRow};
+use crawlspace::core::copies::Went;
 use crawlspace::core::nas::Reading as Read;
 use crawlspace::core::ubuntu::{Mount, Report};
 use crawlspace::core::watch::{self as eye, Item, Kind, Space, State as Is, Warn};
@@ -64,6 +65,11 @@ impl App {
         }
     }
 
+    /// To see how a copy that was started gets on.
+    pub fn look_again(&mut self) {
+        self.watch.nas_at = Some(Instant::now() + Duration::from_secs(8));
+    }
+
     /// For the panel, which should not show what was an hour ago.
     pub fn look_soon(&mut self) {
         let half = Instant::now() + NAS_EVERY - Duration::from_secs(60);
@@ -99,11 +105,15 @@ impl App {
 
     pub fn on_watch(&mut self, n: News) {
         let mut looked = String::new();
+        let copying = |r: &Read| r.copies.iter().any(|c| c.task.as_ref().is_some_and(|t| t.went == Went::Running));
         match n {
             News::Nas(address, was, r) => {
                 let good = r.is_ok();
                 if !self.nas.heard(&address, *was, r) {
                     return;
+                }
+                if self.main.is_some() && self.nas.readings().any(|(_, r)| copying(r)) {
+                    self.watch.nas_at = Some(Instant::now() + Duration::from_secs(15));
                 }
                 if !good {
                     self.watch.nas_at = Some(Instant::now() + SOON);
@@ -133,6 +143,7 @@ impl App {
         let mut all = vec![];
         for (address, r) in self.nas.readings() {
             all.extend(r.space.iter().filter_map(|s| eye::space(Kind::Pool, short(address), s, w)));
+            all.extend(r.copies.iter().filter_map(|c| c.watch(short(address), chrono::Local::now().timestamp_millis(), w)));
         }
         for h in machines::shown(&self.hosts).filter(|h| h.link == Link::Connected) {
             for n in &h.reading.nodes {
@@ -197,15 +208,16 @@ impl App {
         let (g, s) = (w.global::<Watch>(), &self.settings.warn);
         g.set_space(s.space);
         g.set_shares(s.shares);
+        g.set_backups(s.backups);
         g.set_limit(eye::LIMITS.iter().position(|l| *l == s.limit).unwrap_or(1) as i32);
     }
 
     pub fn save_warn_settings(&mut self) {
         let Some(w) = &self.main else { return };
         let g = w.global::<Watch>();
-        let new = Warn { space: g.get_space(), limit: eye::LIMITS[(g.get_limit().max(0) as usize).min(eye::LIMITS.len() - 1)], shares: g.get_shares() };
+        let new = Warn { space: g.get_space(), limit: eye::LIMITS[(g.get_limit().max(0) as usize).min(eye::LIMITS.len() - 1)], shares: g.get_shares(), backups: g.get_backups() };
         // (switched on again: what is wrong then is told anew)
-        for (on, was, key) in [(new.space, self.settings.warn.space, "space "), (new.shares, self.settings.warn.shares, "share ")] {
+        for (on, was, key) in [(new.space, self.settings.warn.space, "space "), (new.shares, self.settings.warn.shares, "share "), (new.backups, self.settings.warn.backups, "copy ")] {
             if on && !was {
                 self.settings.warned.retain(|k| !k.starts_with(key));
             }

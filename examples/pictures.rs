@@ -82,6 +82,48 @@ fn write_png(path: &Path, w: u32, h: u32, px: &[Rgb8Pixel]) {
     e.write_header().unwrap().write_image_data(&raw).unwrap();
 }
 
+/// Backups to another TrueNAS.
+fn copies(w: &MainWindow, name: &str) {
+    use crawlspace::core::copies::{Copy, Task, Went};
+    let at = |hours: i64| Some(chrono::Local::now().timestamp_millis() - hours * 3_600_000);
+    let one = |id: &str, gb: u64, task| Copy { id: format!("tank/backups/truenas-{id}"), path: format!("/mnt/tank/backups/truenas-{id}"), used: gb << 30, task };
+    let task = |id: &str, went, why: &str| Some(Task { source: format!("tank/{id}"), host: "truenas.home.arpa".into(), days: 30, hour: 2, went, at: at(1), why: why.into(), whole: true, ..Default::default() });
+    let photos = one("photos", 640, task("photos", Went::Good, ""));
+    let g = w.global::<Shares>();
+    if name == "shares-open" {
+        let rows = g.get_rows().row_data(0).unwrap().datasets;
+        for (i, d) in rows.iter().enumerate() {
+            rows.set_row_data(i, DatasetRow { backup: "Back Up".into(), backup_text: "A copy each night that nobody can change, with older versions".into(), ..d });
+        }
+    }
+    let c = w.global::<Copies>();
+    match name {
+        "shares-copies" => {
+            let r = crawlspace::core::nas::Reading { datasets: vec![], copies: vec![one("archive", 1434, task("archive", Went::Bad, "Connection refused")), photos], ..crawlspace::core::nas::demo() };
+            let row = view::nas_row("truenas-2.home.arpa", Some(&r), "", false, |_| 0);
+            let first = g.get_rows().row_data(0).unwrap();
+            g.set_rows(ModelRc::new(VecModel::from(vec![row, first])));
+        }
+        "shares-backup" => {
+            c.set_of("truenas.home.arpa/tank/photos".into());
+            c.set_of_name("photos".into());
+            c.set_of_on("truenas.home.arpa".into());
+            c.set_places(view::strings(["truenas-2.home.arpa: tank, 1.4 TB free"].into_iter()));
+            c.set_warning("Both TrueNAS servers are virtual machines on pve. This copy helps when a file or a pool is lost, but not when that host is.".into());
+        }
+        "shares-copy" => {
+            c.set_opened("truenas-2.home.arpa/tank/backups/truenas-photos".into());
+            c.set_row(view::copy_row("truenas-2.home.arpa", &photos));
+            c.set_renewed(true);
+            c.set_there(true);
+            c.set_shared(true);
+            c.set_host("truenas.home.arpa".into());
+            c.set_share_path(r"\\truenas-2.home.arpa\truenas-photos".into());
+        }
+        _ => {}
+    }
+}
+
 /// Made-up Ubuntu servers; the first is open.
 fn servers(g: &Servers) {
     let share = |source: &str, target: &str, state, text: &str, can_mount| ShareRow { source: source.into(), target: target.into(), state, state_text: text.into(), question: "Take it off?".into(), can_mount };
@@ -334,6 +376,9 @@ fn main() {
             ("shares-found", 7, &hosts, "", 0, 1040, 760),
             ("shares-closing", 7, &hosts, "", 0, 1040, 1000),
             ("shares-add", 7, &hosts, "", 0, 780, 480),
+            ("shares-backup", 7, &hosts, "", 0, 1040, 700),
+            ("shares-copy", 7, &hosts, "", 0, 1040, 700),
+            ("shares-copies", 7, &hosts, "", 0, 1040, 760),
             ("shares-none", 7, &hosts, "", 0, 1040, 480),
             ("people", 8, &hosts, "", 0, 1040, 900),
             ("people-add", 8, &hosts, "", 0, 1040, 760),
@@ -398,6 +443,7 @@ fn main() {
             }
             if name != "shares-none" && name != "connections-empty" {
                 truenas(&w.global::<Shares>(), name);
+                copies(&w, name);
                 people(&w.global::<People>(), name);
                 if name == "updates" {
                     let g = w.global::<Updates>();

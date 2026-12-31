@@ -7,6 +7,8 @@ import { UbuntuPage } from "ubuntu.slint";
 export { Servers, ServerRow, ShareRow, DifferenceRow } from "ubuntu.slint";
 import { Shares, SharesPage, NasRow, DatasetRow, MountRow, ChangeRow, FoundRow } from "shares.slint";
 export { Shares, NasRow, DatasetRow, MountRow, ChangeRow, FoundRow }
+import { Copies, CopyRow } from "copies.slint";
+export { Copies, CopyRow }
 import { People, PeoplePage, RightsRow, LevelRow, AccountRow, PickRow } from "people.slint";
 export { People, RightsRow, LevelRow, AccountRow, PickRow }
 import { Updates, UpdatesPage } from "updates.slint";
@@ -310,6 +312,7 @@ export component MainWindow inherits Window {
         if (root.c-form != 0) { root.edit-connection(""); root.c-form = 0; }
         if (Shares.opened != "") { Shares.cancel(); Shares.opened = ""; }
         Shares.new-on = "";
+        if (Copies.of != "" || Copies.opened != "") { Copies.close(); }
         if (People.opened != "") { People.open(""); People.opened = ""; }
         People.password = "";
         People.form = 0;

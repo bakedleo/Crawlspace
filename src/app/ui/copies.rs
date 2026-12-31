@@ -1,0 +1,297 @@
+//! The copies of datasets on another TrueNAS, on the Shares page.
+
+use super::nas::{host_of, Done, What};
+use super::*;
+use crate::{Copies, NasRow, Shares};
+use crawlspace::core::copies::{self as copy, Copy, Place, Task, Went};
+use crawlspace::core::nas::Reading;
+use crawlspace::net::copies as work;
+use crawlspace::net::nas::Nas;
+use slint::Model;
+
+pub enum Click {
+    /// The dataset of a TrueNAS: its copy, or the page that starts one.
+    BackUp(String, String),
+    Open(String),
+    Picked,
+    Start,
+    Now,
+    Save,
+    Share(bool),
+    Stop,
+    Use,
+    Close,
+}
+
+pub fn wire(w: &MainWindow) {
+    let send = |c| click(super::Click::Nas(nas::Click::Copy(c)));
+    w.global::<Shares>().on_back_up(move |n, d| send(Click::BackUp(n.into(), d.into())));
+    let g = w.global::<Copies>();
+    g.on_open(move |key| send(Click::Open(key.into())));
+    g.on_picked(move || send(Click::Picked));
+    g.on_start(move || send(Click::Start));
+    g.on_now(move || send(Click::Now));
+    g.on_save(move || send(Click::Save));
+    g.on_share(move |on| send(Click::Share(on)));
+    g.on_stop(move || send(Click::Stop));
+    g.on_use(move || send(Click::Use));
+    g.on_close(move || send(Click::Close));
+}
+
+fn hour_and_days(g: &Copies<'_>) -> (u32, u32) {
+    (g.get_hour().clamp(0, 23) as u32, copy::DAYS[(g.get_keep().max(0) as usize).min(copy::DAYS.len() - 1)])
+}
+
+/// Which of the choices is nearest.
+fn keep(days: u32) -> i32 {
+    (0..copy::DAYS.len()).min_by_key(|i| copy::DAYS[*i].abs_diff(days)).unwrap_or(2) as i32
+}
+
+impl App {
+    /// The copy that is renewed from a dataset, and the TrueNAS with it.
+    fn copy_of(&self, address: &str, id: &str) -> Option<(&String, &Copy)> {
+        let is = |t: &Task| t.source == id && t.host.eq_ignore_ascii_case(host_of(address));
+        self.nas.readings().find_map(|(on, r)| Some((on, r.copies.iter().find(|c| c.task.as_ref().is_some_and(is))?)))
+    }
+
+    /// What each dataset page says about backups.
+    pub fn with_backups(&self, address: &str, row: NasRow) -> NasRow {
+        let now = chrono::Local::now();
+        let others = self.nas.list.len() > 1;
+        for (i, mut d) in row.datasets.iter().enumerate() {
+            let (action, text) = match self.copy_of(address, &d.id) {
+                Some((on, c)) => {
+                    let (_, state, details) = c.about(now);
+                    ("Open", format!("To {on}. {state}. {}", details.split_once(". ").map_or("", |(_, r)| r)))
+                }
+                None if others => ("Back Up", "A copy each night that nobody can change, with older versions".into()),
+                None => ("", "Connect a second TrueNAS for this".into()),
+            };
+            d.backup = action.into();
+            d.backup_text = text.trim().into();
+            row.datasets.set_row_data(i, d);
+        }
+        row
+    }
+
+    fn places(&self, address: &str) -> Vec<Place> {
+        copy::places(self.nas.readings(), address)
+    }
+
+    /// The TrueNAS and the copy that are open.
+    fn opened(&self) -> Option<(String, Copy)> {
+        let key = self.main.as_ref()?.global::<Copies>().get_opened();
+        let (on, id) = key.split_once('/')?;
+        let c = self.nas.list.get(on)?.reading.as_ref()?.copies.iter().find(|c| c.id == id)?;
+        Some((on.into(), c.clone()))
+    }
+
+    /// The connected TrueNAS that a copy comes from.
+    fn origin(&self, t: &Task) -> Option<(&String, &nas::One)> {
+        self.nas.list.iter().find(|(a, _)| host_of(a).eq_ignore_ascii_case(&t.host))
+    }
+
+    /// Another TrueNAS copies the same dataset, too.
+    fn is_shared(&self, on: &str, c: &Copy) -> bool {
+        let Some(t) = &c.task else { return false };
+        self.nas.readings().flat_map(|(a, r)| r.copies.iter().map(move |o| (a, o))).any(|(a, o)| (a != on || o.id != c.id) && o.task.as_ref().is_some_and(|o| o.source == t.source && o.host == t.host))
+    }
+
+    /// Both are virtual machines of the same Proxmox host.
+    fn together(&self, a: &str, b: &str) -> Option<String> {
+        let host = |n: &str| {
+            let mut all = machines::shown(&self.hosts).flat_map(|h| h.reading.machines.iter().map(move |m| (&h.id, m))).filter(|(_, m)| m.is_nas() && m.address().is_some_and(|x| x.eq_ignore_ascii_case(host_of(n)))).map(|(h, m)| (h.clone(), m.node.clone()));
+            all.next()
+        };
+        let (a, b) = (host(a)?, host(b)?);
+        (a == b).then_some(a.1)
+    }
+
+    /// The open page, with what is known now. What the user picked stays.
+    pub fn show_copy(&self) {
+        let Some(w) = &self.main else { return };
+        let g = w.global::<Copies>();
+        g.set_busy(self.nas.is_busy());
+        let of = g.get_of();
+        if let Some((on, id)) = of.split_once('/') {
+            let places = self.places(on);
+            let Some(d) = self.nas.list.get(on).and_then(|o| o.reading.as_ref()).and_then(|r| r.datasets.iter().find(|d| d.id == id)) else { return };
+            let Some(p) = places.get(g.get_place().max(0) as usize) else {
+                return g.set_message("No other TrueNAS answers now.".into());
+            };
+            // (a message about what failed stays until something else is picked)
+            if let Some(why) = copy::no_room(d.used, p.free) {
+                g.set_message(why.into());
+            }
+            let same = self.together(on, &p.nas).map(|h| format!("Both TrueNAS servers are virtual machines on {h}. This copy helps when a file or a pool is lost, but not when that host is."));
+            g.set_warning(same.unwrap_or_default().into());
+        }
+        if g.get_opened().is_empty() {
+            return;
+        }
+        let Some((on, c)) = self.opened() else {
+            // (it became a dataset, or it is gone)
+            if self.nas.list.values().all(|o| o.reading.is_some() || !o.is_reading()) {
+                g.set_opened(SharedString::new());
+            }
+            return;
+        };
+        g.set_row(view::copy_row(&on, &c));
+        g.set_renewed(c.task.is_some());
+        g.set_there(!c.path.is_empty());
+        if let Some(t) = &c.task {
+            g.set_host(t.host.as_str().into());
+            g.set_running(t.went == Went::Running);
+            let (hour, days) = hour_and_days(&g);
+            g.set_changed_times(hour != t.hour || keep(days) != keep(t.days));
+        } else {
+            g.set_running(false);
+            g.set_changed_times(false);
+        }
+        g.set_alive(c.task.as_ref().and_then(|t| self.origin(t)).is_some_and(|(_, o)| o.answers()));
+        let share = self.nas.list.get(&on).and_then(|o| o.reading.as_ref()).and_then(|r| r.smb.iter().find(|s| s.enabled && !c.path.is_empty() && s.path.trim_end_matches('/') == c.path));
+        g.set_shared(share.is_some());
+        g.set_share_path(share.map(|s| format!(r"\\{}\{}", host_of(&on), s.name)).unwrap_or_default().into());
+    }
+
+    fn open_copy(&mut self, key: String) {
+        let Some(w) = &self.main else { return };
+        let g = w.global::<Copies>();
+        g.set_message(SharedString::new());
+        g.set_of(SharedString::new());
+        g.set_opened(key.into());
+        if let Some(t) = self.opened().and_then(|(_, c)| c.task) {
+            g.set_hour(t.hour as i32);
+            g.set_keep(keep(t.days));
+        }
+        self.show_copy();
+    }
+
+    pub fn on_copy_click(&mut self, c: Click) {
+        let Some(w) = &self.main else { return };
+        let g = w.global::<Copies>();
+        let (hour, days) = hour_and_days(&g);
+        match c {
+            Click::Open(key) => self.open_copy(key),
+            Click::BackUp(nas, id) => {
+                if let Some(key) = self.copy_of(&nas, &id).map(|(on, c)| format!("{on}/{}", c.id)) {
+                    return self.open_copy(key);
+                }
+                let names = self.places(&nas).into_iter().map(|p| format!("{}: {}, {} free", p.nas, p.pool, machines::size(p.free)));
+                g.set_places(view::strings(names));
+                g.set_place(0);
+                g.set_hour(2);
+                g.set_keep(2);
+                g.set_message(SharedString::new());
+                g.set_warning(SharedString::new());
+                g.set_of_name(id.rsplit('/').next().unwrap_or_default().into());
+                g.set_of_on(host_of(&nas).into());
+                g.set_of(format!("{nas}/{id}").into());
+                self.show_copy();
+            }
+            Click::Picked => {
+                g.set_message(SharedString::new());
+                self.show_copy();
+            }
+            Click::Close => {
+                g.set_of(SharedString::new());
+                g.set_opened(SharedString::new());
+                g.set_message(SharedString::new());
+            }
+            Click::Start => {
+                let of = g.get_of();
+                let Some((on, id)) = of.split_once('/') else { return };
+                let Some(p) = self.places(on).into_iter().nth(g.get_place().max(0) as usize) else { return };
+                let o = work::Order { source: id.into(), pool: p.pool, days, hour };
+                let (from, name) = (on.to_string(), id.rsplit('/').next().unwrap_or_default());
+                let text = format!("{name} is being copied to {} now, and each night at {hour:02}:00 from now on. The first time takes a while.", p.nas);
+                self.two(Some(from), p.nas, text, true, move |a, b| Box::pin(async move { work::start(a.as_ref().ok_or("The TrueNAS is not connected.")?, &b, &o).await.map(|()| String::new()) }));
+            }
+            Click::Now | Click::Save | Click::Share(_) | Click::Stop | Click::Use => {
+                let Some((on, copy)) = self.opened() else { return };
+                let from = copy.task.as_ref().and_then(|t| self.origin(t)).map(|(a, _)| a.clone());
+                let away = copy.task.as_ref().map(|t| format!("{} is not connected.", t.host)).unwrap_or_default();
+                let shared = self.is_shared(&on, &copy);
+                let name = copy.name().to_string();
+                match c {
+                    Click::Now => self.two(from, on, String::new(), false, move |a, b| Box::pin(async move { work::run(a.as_ref().ok_or(away)?, &b, &copy).await.map(|()| String::new()) })),
+                    Click::Save => self.two(from, on, String::new(), false, move |a, b| Box::pin(async move { work::change(a.as_ref().ok_or(away)?, &b, &copy, days, hour).await.map(|()| String::new()) })),
+                    Click::Share(open) => self.two(None, on, String::new(), false, move |_, b| Box::pin(async move { work::share(&b, &copy, open).await.map(|()| String::new()) })),
+                    Click::Stop => self.two(from, on, format!("{name} is not renewed any more. It stays as it is."), true, move |a, b| Box::pin(async move { work::stop(a.as_deref(), &b, &copy, shared).await })),
+                    _ => {
+                        let text = format!("{name} is a dataset like the others now. Open it here to share it.");
+                        self.two(from, on, text, true, move |a, b| Box::pin(async move { work::take(a.as_deref(), &b, &copy, shared).await }))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Work on the TrueNAS with a copy, and on the one that it comes from if that is connected.
+    /// `text` is for when it worked, and `ends` closes the page then.
+    fn two(&mut self, from: Option<String>, to: String, text: String, ends: bool, job: impl FnOnce(Option<Arc<Nas>>, Arc<Nas>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send>> + Send + 'static) {
+        if self.nas.is_busy() {
+            return;
+        }
+        if self.demo {
+            return self.made_up(from, to, text, ends);
+        }
+        let client = |a: &String| self.nas.list.get(a).map(|o| o.client.clone());
+        let (a, Some(b)) = (from.as_ref().and_then(client), client(&to)) else { return };
+        self.nas.copying = true;
+        self.rt.spawn(async move {
+            let done = job(a.clone(), b.clone()).await;
+            // (the shares and pools of the first one did not change)
+            let r = b.read().await.ok().map(Box::new);
+            let (note, done) = match done {
+                Ok(note) => (format!("{text}{note}"), Ok(())),
+                Err(why) => (String::new(), Err(why)),
+            };
+            push(Cmd::Nas(Done::Changed(to, done, r, What::Copy(note, ends))));
+        });
+        self.show_nas();
+    }
+
+    pub fn copy_done(&mut self, why: Option<&str>, text: &str, ends: bool) {
+        self.nas.copying = false;
+        let Some(w) = &self.main else { return };
+        let g = w.global::<Copies>();
+        g.set_message(why.unwrap_or_default().into());
+        if why.is_none() {
+            if ends {
+                g.set_of(SharedString::new());
+                g.set_opened(SharedString::new());
+                self.nas.close();
+                w.global::<Shares>().set_opened(SharedString::new());
+            }
+            self.say_nas(text, false);
+        }
+        self.look_again();
+    }
+
+    /// What the same would do, for `--demo`.
+    fn made_up(&mut self, from: Option<String>, to: String, text: String, ends: bool) {
+        let Some(w) = &self.main else { return };
+        let g = w.global::<Copies>();
+        let (hour, days) = hour_and_days(&g);
+        let of = g.get_of();
+        let opened = self.opened().map(|(_, c)| c.id);
+        let Some(mut r) = self.nas.list.get(&to).and_then(|o| o.reading.clone()) else { return };
+        let r2: &mut Reading = &mut r;
+        if let (Some((on, id)), Some(from)) = (of.split_once('/'), &from) {
+            let used = self.nas.list.get(on).and_then(|o| o.reading.as_ref()).and_then(|r| r.datasets.iter().find(|d| d.id == id)).map_or(0, |d| d.used);
+            let name = copy::target(&[], r2.pools.first().map_or("tank", String::as_str), host_of(from), id);
+            r2.copies.push(Copy { path: format!("/mnt/{name}"), id: name, used, task: Some(Task { id: 9, source: id.into(), host: host_of(from).into(), days, hour, went: Went::Running, ..Default::default() }) });
+        } else if let Some(i) = r2.copies.iter().position(|c| Some(&c.id) == opened.as_ref()) {
+            if text.contains("like the others") {
+                let c = r2.copies.remove(i);
+                r2.datasets.push(crawlspace::core::nas::Dataset { id: c.id, path: c.path, used: c.used, ..Default::default() });
+            } else if ends {
+                r2.copies[i].task = None;
+            } else if let Some(t) = &mut r2.copies[i].task {
+                (t.hour, t.days) = (hour, days);
+            }
+        }
+        push(Cmd::Nas(Done::Changed(to, Ok(()), Some(Box::new(r)), What::Copy(text, ends))));
+    }
+}

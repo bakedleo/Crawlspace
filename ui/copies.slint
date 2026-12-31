@@ -1,0 +1,98 @@
+// Copies of datasets on another TrueNAS: the page that starts one, and the page of one.
+import { ComboBox } from "std-widgets.slint";
+import { Look, Ic, Page, AskRow, EndCard, Gap, Mid, Hint, SettingCard, Heading, Follow } from "shared.slint";
+
+// key: the TrueNAS that has it and the dataset, as "address/id"
+export struct CopyRow { key: string, name: string, details: string, state: int, state-text: string }
+
+export global Copies {
+    // the dataset that a copy is made of, as "address/id" of its TrueNAS, or ""
+    in-out property <string> of;
+    in property <string> of-name;
+    in property <string> of-on;
+    in property <[string]> places;
+    in-out property <int> place;
+    // the same Proxmox host has both, or another thing to think about, or ""
+    in property <string> warning;
+    // it can't be done there
+    in property <string> message;
+    // both pages: at which hour, and how long older versions stay (which of the choices)
+    in-out property <int> hour: 2;
+    in-out property <int> keep: 2;
+    in property <bool> busy;
+    callback open(string);
+    callback picked();
+    callback start();
+    // the opened copy
+    in-out property <string> opened;
+    in property <CopyRow> row;
+    // it is renewed each night, and from where
+    in property <bool> renewed;
+    in property <string> host;
+    // the first one still answers
+    in property <bool> alive;
+    in property <bool> there;
+    in property <bool> running;
+    in property <bool> shared;
+    in property <string> share-path;
+    in property <bool> changed-times;
+    callback now();
+    callback save();
+    callback share(bool);
+    callback stop();
+    callback use();
+    callback close();
+}
+
+component Times inherits VerticalLayout {
+    spacing: 6px;
+    SettingCard { icon: Ic.restart; title: "Every Night At"; description: "The time on the TrueNAS servers"; control-width: 260px; fill: true; ComboBox { accessible-label: "Every Night At"; model: ["00:00", "01:00", "02:00", "03:00", "04:00", "05:00", "06:00", "07:00", "08:00", "09:00", "10:00", "11:00", "12:00", "13:00", "14:00", "15:00", "16:00", "17:00", "18:00", "19:00", "20:00", "21:00", "22:00", "23:00"]; current-index <=> Copies.hour; selected => { Copies.picked(); } } }
+    SettingCard { icon: Ic.tag; title: "Keep Older Versions"; description: "To get back what was deleted or changed since"; control-width: 260px; fill: true; ComboBox { accessible-label: "Keep Older Versions"; model: ["7 Days", "14 Days", "30 Days", "60 Days", "90 Days"]; current-index <=> Copies.keep; selected => { Copies.picked(); } } }
+}
+
+export component BackUpPage inherits Page {
+    of: "Shares";
+    title: "Back Up " + Copies.of-name;
+    back => { Copies.close(); }
+    save: "Start";
+    save-label: "Start the Backup";
+    save-ready: Copies.message == "" && !Copies.busy;
+    saved => { Copies.start(); }
+    message: Copies.message;
+    note: Copies.busy ? "Setting it up on both TrueNAS servers…" : "";
+    Hint { text: "Each night, another TrueNAS fetches what is new in " + Copies.of-name + ". Nobody can change the copy, and this TrueNAS can't either. Datasets inside of this one are not in it: back them up on their own pages."; }
+    SettingCard { icon: Ic.storage; title: "Copy To"; description: "In the dataset backups there, under a name that nothing has yet"; control-width: 260px; fill: true; ComboBox { accessible-label: "Copy To"; model: Copies.places; current-index <=> Copies.place; selected => { Copies.picked(); } } }
+    Times { }
+    if Copies.warning != "": Text { text: Copies.warning; font-size: 12px; color: Look.bad; wrap: word-wrap; }
+    Gap { }
+    Hint { text: "For this, Crawlspace turns on SSH on " + Copies.of-on + " and lets the other TrueNAS sign in there with a key of its own. With sudo, it can use zfs without a password, and nothing else."; }
+}
+
+export component CopyPage inherits Page {
+    of: "Shares";
+    title: Copies.row.name;
+    back => { Copies.close(); }
+    save: Copies.renewed ? "Save" : "";
+    save-ready: Copies.changed-times && !Copies.busy;
+    saved => { Copies.save(); }
+    dirty: Copies.changed-times;
+    message: Copies.message;
+    note: Copies.busy ? "Working…" : "";
+    AskRow { icon: Ic.storage; name: Copies.row.state-text; about: Copies.row.details; action: Copies.renewed ? "Back Up Now" : ""; label: "Back Up Now"; ready: !Copies.busy && !Copies.running; act => { Copies.now(); } }
+    if Copies.renewed: Times { }
+    Gap { }
+    Heading { text: "Get Files Back"; hint: "The copy itself stays as it is"; }
+    SettingCard { icon: Ic.desktop; title: "SMB, Read Only"; description: !Copies.there ? "When the first copy is done" : Copies.shared ? "Open " + Copies.share-path + " in Windows and copy what you need. For an older version, right-click a file or folder there and pick Properties, Previous Versions" : "Opens the copy to the people who may see the original"; control-width: 80px; Follow { label: "SMB for the Copy"; enabled: Copies.there && !Copies.busy; on: Copies.shared; switched(on) => { Copies.share(on); } } }
+    Gap { }
+    AskRow {
+        icon: Ic.check;
+        name: "Use This Copy";
+        about: Copies.renewed ? "For when " + Copies.host + " is gone. It becomes a dataset like the others, to change and to share. To go back later, back it up to the other TrueNAS and use that copy there" : "It becomes a dataset like the others, to change and to share";
+        action: "Use";
+        label: "Use This Copy";
+        question: Copies.alive ? Copies.host + " still answers. From now on there would be two, and changes in one are not in the other. Use the copy anyway?" : "Use the copy in place of the first one? It is not renewed any more.";
+        ready: Copies.there && !Copies.busy && !Copies.running;
+        act => { Copies.use(); }
+    }
+    if Copies.renewed: EndCard { name: "Stop Backing Up"; about: "The copy stays as it is now, with its older versions, and is not renewed any more"; action: "Stop"; label: "Stop Backing Up"; question: "Stop backing up to this copy? It stays as it is now."; ready: !Copies.busy && !Copies.running; act => { Copies.stop(); } }
+}

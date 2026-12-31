@@ -1,7 +1,8 @@
 //! What the windows show, made from what the app knows. No Windows calls here: examples/pictures.rs
 //! draws the same windows into picture files.
 
-use crate::{PoolRow, ConnectionRow, DatasetRow, AccountRow, LevelRow, NumberRow, People, RightsRow, NasRow, Shares, FirstIp, HostRow, IconTile, Look, MachineRow, Machines, MainWindow, New, StepRow};
+use crawlspace::core::copies::{Copy, Went};
+use crate::{CopyRow, PoolRow, ConnectionRow, DatasetRow, AccountRow, LevelRow, NumberRow, People, RightsRow, NasRow, Shares, FirstIp, HostRow, IconTile, Look, MachineRow, Machines, MainWindow, New, StepRow};
 use crawlspace::core::appearance::{Appearance, Palette, ThemeMode};
 use crawlspace::core::icon::{icon_style, render_icon, IconStyle, ICONS};
 use crawlspace::core::create::{Place, Plan, Setup, Step, System};
@@ -216,6 +217,18 @@ pub fn unifi(w: &MainWindow, address: Option<&str>, state: Option<&Result<(), St
 }
 
 /// A TrueNAS with its datasets. `mounted` says on how many servers one is.
+/// A copy from another TrueNAS.
+pub fn copy_row(address: &str, c: &Copy) -> CopyRow {
+    let (went, text, details) = c.about(chrono::Local::now());
+    let dot = match went {
+        Went::Good => Dot::Good,
+        Went::Running | Went::Waiting => Dot::Busy,
+        Went::Bad => Dot::Problem,
+        Went::Off => Dot::Idle,
+    };
+    CopyRow { key: format!("{address}/{}", c.id).into(), name: c.name().into(), details: details.into(), state: dot as i32, state_text: text.into() }
+}
+
 pub fn nas_row(address: &str, r: Option<&Reading>, problem: &str, busy: bool, mounted: impl Fn(&Dataset) -> usize) -> NasRow {
     let (dot, text) = match r {
         _ if !problem.is_empty() => (Dot::Problem, "Not connected"),
@@ -240,24 +253,25 @@ pub fn nas_row(address: &str, r: Option<&Reading>, problem: &str, busy: bool, mo
         if !inside.is_empty() {
             details += &format!(". Folders in it are shared too: {}", inside.join(", "));
         }
-        DatasetRow { id: d.id.as_str().into(), name: d.name().into(), details: details.into(), smb: r.smb_of(d).is_some_and(|s| s.enabled), nfs: r.is_nfs(d), locked: d.locked || d.path.is_empty() }
+        DatasetRow { id: d.id.as_str().into(), name: d.name().into(), details: details.into(), smb: r.smb_of(d).is_some_and(|s| s.enabled), nfs: r.is_nfs(d), locked: d.locked || d.path.is_empty(), ..Default::default() }
     };
     let datasets: Vec<DatasetRow> = r.map(|r| r.datasets.iter().map(|d| row(r, d)).collect()).unwrap_or_default();
     NasRow {
         address: address.into(),
-        details: r.map_or("TrueNAS".into(), |r| format!("TrueNAS {}{}", r.version, if r.datasets.is_empty() { ". It has no dataset yet" } else { "" })).into(),
+        details: r.map_or("TrueNAS".into(), |r| format!("TrueNAS {}{}", r.version, if r.datasets.is_empty() && r.copies.is_empty() { ". It has no dataset yet" } else { "" })).into(),
         state: dot as i32,
         state_text: text.into(),
         problem: problem.into(),
         busy,
         ssh: SharedString::new(),
         datasets: ModelRc::new(VecModel::from(datasets)),
+        copies: ModelRc::new(VecModel::from(r.map(|r| r.copies.iter().map(|c| copy_row(address, c)).collect::<Vec<_>>()).unwrap_or_default())),
     }
 }
 
 /// The same rows stay in place, so that a switch or a text box is not lost.
 pub fn nas(g: &Shares, rows: Vec<NasRow>) {
-    let keep = |was: &NasRow, new: NasRow| NasRow { datasets: renew(&was.datasets, new.datasets.iter().collect(), |a, b| a.id == b.id, |_, d| d).unwrap_or(was.datasets.clone()), ..new };
+    let keep = |was: &NasRow, new: NasRow| NasRow { datasets: renew(&was.datasets, new.datasets.iter().collect(), |a, b| a.id == b.id, |_, d| d).unwrap_or(was.datasets.clone()), copies: renew(&was.copies, new.copies.iter().collect(), |a, b| a.key == b.key, |_, c| c).unwrap_or(was.copies.clone()), ..new };
     if let Some(all) = renew(&g.get_rows(), rows, |a, b| a.address == b.address, keep) {
         g.set_rows(all);
     }

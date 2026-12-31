@@ -21,12 +21,24 @@ pub struct One {
     can_ask: bool,
 }
 
+impl One {
+    pub fn is_reading(&self) -> bool {
+        self.busy
+    }
+
+    pub fn answers(&self) -> bool {
+        self.reading.is_some() && self.problem.is_empty()
+    }
+}
+
 #[derive(Default)]
 pub struct All {
     /// By address, as in the settings.
     pub list: BTreeMap<String, One>,
     edit: Option<Edit>,
     apply: Option<Apply>,
+    /// Setting up or changing a copy, which is work on two of them.
+    pub(super) copying: bool,
     /// The addresses of the names that servers and TrueNAS go by.
     places: BTreeMap<String, Vec<String>>,
 }
@@ -35,6 +47,10 @@ impl All {
     /// A dataset is open.
     pub fn is_open(&self) -> bool {
         self.edit.is_some()
+    }
+
+    pub fn close(&mut self) {
+        self.edit = None;
     }
 
     pub fn readings(&self) -> impl Iterator<Item = (&String, &Read)> {
@@ -66,7 +82,7 @@ impl All {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.apply.is_some() || self.list.values().any(|o| o.busy)
+        self.apply.is_some() || self.copying || self.list.values().any(|o| o.busy)
     }
 }
 
@@ -135,6 +151,8 @@ pub enum Done {
 
 pub enum What {
     Shares,
+    /// With the notice for when it worked, and whether the page of the copy ends with it.
+    Copy(String, bool),
     /// An interrupted change was undone on the TrueNAS.
     Undone,
     Ssh,
@@ -152,6 +170,7 @@ pub enum Click {
     PutBack,
     LeaveIt,
     TakeOver,
+    Copy(super::copies::Click),
     Apply,
     Cancel,
     Refresh,
@@ -188,7 +207,7 @@ pub fn wire(w: &MainWindow) {
     g.on_remove(move |n| send(Click::Remove(n.into())));
 }
 
-fn host_of(address: &str) -> &str {
+pub(super) fn host_of(address: &str) -> &str {
     address.split(':').next().unwrap_or_default()
 }
 
@@ -269,7 +288,13 @@ impl App {
             self.nas.list.insert("truenas.home.arpa".into(), one);
             // (made by somebody else, a share for each server)
             let found = |id, host: &str| shares::Nfs { id, path: "/mnt/tank/backup".into(), enabled: true, hosts: vec![host.into()], ..Default::default() };
-            let two = Read { datasets: vec![Dataset { id: "tank/backup".into(), path: "/mnt/tank/backup".into(), used: 900 << 30, locked: false }], space: vec![crawlspace::core::watch::Space { name: "tank".into(), used: 3110 << 30, total: 3725 << 30 }], smb: vec![], nfs: vec![found(1, "192.168.1.21"), found(2, "web.home.arpa")], ..shares::demo() };
+            let copy = crawlspace::core::copies::Copy {
+                id: "tank/backups/truenas-archive".into(),
+                path: "/mnt/tank/backups/truenas-archive".into(),
+                used: 1434 << 30,
+                task: Some(crawlspace::core::copies::Task { id: 1, source: "tank/archive".into(), host: "truenas.home.arpa".into(), days: 30, hour: 2, went: crawlspace::core::copies::Went::Good, at: Some(chrono::Local::now().timestamp_millis() - 3_600_000), why: String::new(), whole: true }),
+            };
+            let two = Read { copies: vec![copy], datasets: vec![Dataset { id: "tank/backup".into(), path: "/mnt/tank/backup".into(), used: 900 << 30, ..Default::default() }], space: vec![crawlspace::core::watch::Space { name: "tank".into(), used: 3110 << 30, total: 3725 << 30 }], smb: vec![], nfs: vec![found(1, "192.168.1.21"), found(2, "web.home.arpa")], ..shares::demo() };
             let one = One { client: Arc::new(Nas::new("truenas-2.home.arpa", shares::ADMIN, Secret::Key(String::new()), Arc::default())), pins: Arc::default(), reading: Some(two), problem: String::new(), busy: false, can_ask: true };
             self.nas.list.insert("truenas-2.home.arpa".into(), one);
             self.settings.truenas = ["truenas.home.arpa", "truenas-2.home.arpa"].map(|a| Truenas { address: a.into(), user: shares::ADMIN.into(), ..Default::default() }).to_vec();
@@ -326,6 +351,7 @@ impl App {
                 let mounted = |d: &Dataset| self.care.values().filter_map(|c| c.report()).filter(|r| self.mount_of(&r.mounts, address, &d.path).is_some()).count();
                 let ready = o.reading.as_ref().map(|r| r.on.iter().any(|s| s == "ssh") && (self.demo || shares::has_key(&r.keys, &key)));
                 let row = view::nas_row(address, o.reading.as_ref(), &o.problem, o.busy, mounted);
+                let row = self.with_backups(address, row);
                 crate::NasRow { ssh: match ready { Some(true) => "Open SSH", Some(false) => "Set Up SSH", None => "" }.into(), ..row }
             })
             .collect();
@@ -336,9 +362,10 @@ impl App {
             format!("The last change of {} on {} was not finished. Put Back gives it the NFS shares from before{who}.", c.path, c.nas)
         }).unwrap_or_default().into());
         self.show_edit();
+        self.show_copy();
     }
 
-    fn say_nas(&self, text: &str, bad: bool) {
+    pub(super) fn say_nas(&self, text: &str, bad: bool) {
         if let Some(w) = &self.main {
             w.global::<Shares>().set_notice(text.into());
             w.global::<Shares>().set_notice_bad(bad);
@@ -876,6 +903,9 @@ impl App {
                         }
                         return self.mount_again();
                     }
+                    What::Copy(text, ends) => {
+                        self.copy_done(done.as_ref().err().map(String::as_str), &text, ends);
+                    }
                     What::Ssh if done.is_ok() => self.say_nas("SSH is on, now and at each start of the TrueNAS, and this PC's key opens it. sudo there still asks for the password.", false),
                     What::Ssh => self.say_nas(&why, true),
                     What::Dataset => {
@@ -936,6 +966,7 @@ impl App {
                 self.show_edit();
             }
             Click::TakeOver => self.take_over(),
+            Click::Copy(c) => self.on_copy_click(c),
             Click::Apply => self.apply(),
             Click::Cancel => {
                 self.nas.edit = None;

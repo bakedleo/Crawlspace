@@ -56,7 +56,7 @@ pub struct Session {
     last: u64,
 }
 
-type Said<T> = Result<T, String>;
+pub(super) type Said<T> = Result<T, String>;
 
 /// For work on every file of a dataset.
 const LONG: Duration = Duration::from_secs(24 * 3600);
@@ -174,6 +174,10 @@ impl Nas {
 
     pub async fn read(&self) -> Said<Reading> {
         self.open().await?.read(&self.user).await
+    }
+
+    pub(super) fn user(&self) -> &str {
+        &self.user
     }
 
     /// Host, without a port.
@@ -341,6 +345,7 @@ struct Row {
     locked: Option<bool>,
     used: Value,
     available: Value,
+    readonly: Value,
     service: String,
     state: String,
     username: String,
@@ -360,7 +365,7 @@ struct Row {
 }
 
 /// A property of a dataset that is a number of bytes.
-fn number(v: &Value) -> u64 {
+pub(super) fn number(v: &Value) -> u64 {
     v["parsed"].as_u64().or_else(|| v["rawvalue"].as_str()?.parse().ok()).unwrap_or(0)
 }
 
@@ -371,6 +376,7 @@ impl Row {
             path: self.mountpoint.filter(|m| m.starts_with("/mnt/")).unwrap_or_default().trim_end_matches('/').into(),
             used: number(&self.used),
             locked: self.locked == Some(true),
+            read_only: self.readonly["parsed"] == true || self.readonly["value"] == "ON",
         }
     }
 
@@ -385,7 +391,7 @@ impl Row {
 }
 
 impl Session {
-    async fn call(&mut self, method: &str, params: Value) -> Said<Value> {
+    pub(super) async fn call(&mut self, method: &str, params: Value) -> Said<Value> {
         const LOST: &str = "The connection to the TrueNAS was lost.";
         self.last += 1;
         let ask = json!({ "jsonrpc": "2.0", "id": self.last, "method": method, "params": params }).to_string();
@@ -412,7 +418,7 @@ impl Session {
         tokio::time::timeout(Duration::from_secs(60), work).await.map_err(|_| format!("The TrueNAS did not finish {method} in time."))?
     }
 
-    async fn rows<T: DeserializeOwned>(&mut self, method: &str, params: Value) -> Said<Vec<T>> {
+    pub(super) async fn rows<T: DeserializeOwned>(&mut self, method: &str, params: Value) -> Said<Vec<T>> {
         let v = self.call(method, params).await?;
         serde_json::from_value(v).map_err(|e| {
             log::warn!("TrueNAS: {method}: {e}");
@@ -434,6 +440,8 @@ impl Session {
         let mut datasets: Vec<Dataset> = all.into_iter().filter(Dataset::is_ours).collect();
         datasets.sort_by(|a, b| a.id.cmp(&b.id));
         datasets.dedup_by(|a, b| a.id == b.id);
+        let tasks = self.rows::<Value>("replication.query", json!([])).await.unwrap_or_default();
+        let copies = crate::core::copies::split(&mut datasets, tasks.iter().filter_map(crate::core::copies::task).collect());
         let smb = self.rows::<Smb>("sharing.smb.query", json!([])).await?;
         let nfs = self.rows::<Nfs>("sharing.nfs.query", json!([])).await?;
         let on = self.rows::<Row>("service.query", json!([])).await?.into_iter().filter(|s| s.state == "RUNNING").map(|s| s.service).collect();
@@ -456,7 +464,7 @@ impl Session {
             .filter_map(|u| Some(Person { id: u.id.as_i64()?, group: u.group["bsdgrp_group"].as_str().unwrap_or_default().into(), uid: u.uid, name: u.username }))
             .collect();
         people.sort_by_key(|p| p.name.to_lowercase());
-        Ok(Reading { version, datasets, smb, nfs, on, people, pools, space, keys, guests })
+        Ok(Reading { version, datasets, copies, smb, nfs, on, people, pools, space, keys, guests })
     }
 
     /// All of them, also whole pools and those that TrueNAS made for itself.
@@ -622,7 +630,7 @@ impl Session {
     /// The access lists of the datasets inside of this one, other than these.
     async fn inside(&mut self, path: &str, but: &[String]) -> Said<Vec<Acl>> {
         let mut all = vec![];
-        for d in self.datasets().await?.into_iter().filter(|d| !d.locked && d.path.starts_with(&format!("{path}/")) && !but.contains(&d.path)) {
+        for d in self.datasets().await?.into_iter().filter(|d| !d.locked && !d.read_only && d.path.starts_with(&format!("{path}/")) && !but.contains(&d.path)) {
             all.push(self.any_acl(&d.path).await?);
         }
         Ok(all)
@@ -854,7 +862,8 @@ impl Session {
     /// Where these numbers have permissions. An error when some can't be seen or changed: then
     /// nothing may be taken from them yet.
     async fn named(&mut self, whom: &[Who], name: &str) -> Said<Vec<String>> {
-        let all: Vec<Dataset> = self.datasets().await?.into_iter().filter(|d| d.is_ours() || !d.id.contains('/') && d.id != "boot-pool").collect();
+        // (a copy gets its permissions from where it comes)
+        let all: Vec<Dataset> = self.datasets().await?.into_iter().filter(|d| !d.read_only).filter(|d| d.is_ours() || !d.id.contains('/') && d.id != "boot-pool").collect();
         let locked: Vec<&str> = all.iter().filter(|d| d.locked).map(|d| d.id.as_str()).collect();
         if !locked.is_empty() {
             return Err(format!("{} is locked, and {name} may have permissions there. Unlock it on the web page of the TrueNAS first.", locked.join(" and ")));
@@ -1095,7 +1104,7 @@ impl Session {
     }
 
     /// Starts a service, now and at each start.
-    async fn run(&mut self, service: &str) -> Said<()> {
+    pub(super) async fn run(&mut self, service: &str) -> Said<()> {
         self.call("service.update", json!([service, { "enable": true }])).await?;
         let job = self.call("service.control", json!(["START", service, { "silent": false }])).await?;
         self.wait(job, Duration::from_secs(120)).await
@@ -1170,12 +1179,12 @@ fn reason(e: &Value) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::core::nas::{changes, Wish};
 
     /// A made-up TrueNAS. It answers calls with `answer`: a result, or an error.
-    async fn server(answer: impl Fn(&str, &Value) -> Result<Value, Value> + Send + Sync + 'static) -> Nas {
+    pub async fn server(answer: impl Fn(&str, &Value) -> Result<Value, Value> + Send + Sync + 'static) -> Nas {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = l.local_addr().unwrap().to_string();
         let answer = Arc::new(answer);
@@ -1203,6 +1212,7 @@ mod tests {
     fn there(method: &str) -> Value {
         match method {
             "nfs.get_nfs3_clients" => json!([{ "ip": "192.168.1.8", "export": "192.168.1.8:/mnt/tank/music" }]),
+            "replication.query" => json!([]),
             "nfs.get_nfs4_clients" => json!([{ "id": "4", "info": { "address": "192.168.1.9:790", "status": "confirmed" }, "states": [] }]),
             "auth.login_ex" => json!({ "response_type": "SUCCESS" }),
             "system.info" => json!({ "version": "TrueNAS-25.10.1" }),

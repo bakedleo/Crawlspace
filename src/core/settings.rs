@@ -185,7 +185,7 @@ impl Settings {
         self.shares.retain(|s| host(&s.server) != gone);
         self.open_change = self.open_change.take().filter(|c| c.nas != address);
         let short = gone.split('.').next().unwrap_or_default().to_string();
-        self.warned.retain(|k| !k.starts_with(&format!("space {gone} ")) && !k.starts_with(&format!("space {short} ")));
+        self.warned.retain(|k| !k.starts_with(&format!("space {gone} ")) && !k.starts_with(&format!("space {short} ")) && !k.starts_with(&format!("copy {short} ")));
     }
 
     /// Reads the file. One that can't be read is kept beside the new one as settings.bad.json.

@@ -3,6 +3,7 @@
 pub mod core {
     pub mod accounts;
     pub mod appearance;
+    pub mod copies;
     pub mod create;
     pub mod icon;
     pub mod keys;
@@ -19,6 +20,7 @@ pub mod core {
 }
 
 pub mod net {
+    pub mod copies;
     pub mod create;
     pub mod names;
     pub mod nas;

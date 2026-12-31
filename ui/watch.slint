@@ -14,6 +14,7 @@ export global Watch {
     // which of the limits
     in-out property <int> limit: 1;
     in-out property <bool> shares: true;
+    in-out property <bool> backups: true;
     callback edited();
 }
 
@@ -69,4 +70,5 @@ export component WarnSettings inherits VerticalLayout {
     SettingCard { icon: Ic.storage; title: "Low Space"; description: "On the pools of a TrueNAS, the storage of Proxmox and the drives of Ubuntu servers"; control-width: 120px; Switch { accessible-label: "Warn About Low Space"; checked <=> Watch.space; toggled => { Watch.edited(); } } }
     if Watch.space: SettingCard { icon: Ic.info; title: "Warn From"; description: "Once, when it gets that full"; control-width: 170px; fill: true; ComboBox { accessible-label: "Warn From"; model: ["70%", "80%", "85%", "90%", "95%"]; current-index <=> Watch.limit; selected => { Watch.edited(); } } }
     SettingCard { icon: Ic.share; title: "Lost Shares"; description: "When an Ubuntu server no longer has a share mounted that is in its fstab"; control-width: 120px; Switch { accessible-label: "Warn About Lost Shares"; checked <=> Watch.shares; toggled => { Watch.edited(); } } }
+    SettingCard { icon: Ic.shield; title: "Failed Backups"; description: "When a dataset was not copied to the other TrueNAS, or not for three days"; control-width: 120px; Switch { accessible-label: "Warn About Failed Backups"; checked <=> Watch.backups; toggled => { Watch.edited(); } } }
 }

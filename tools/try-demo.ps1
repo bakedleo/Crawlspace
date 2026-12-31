@@ -215,6 +215,30 @@ try {
   Press "Set Up SSH to truenas.home.arpa"
   [void](Find "Open SSH to truenas.home.arpa")
   Press "OK"
+  Press "Open photos"
+  Scroll "Crawlspace" -40 264
+  Press "Back Up photos"
+  Choose "Every Night At" "{DOWN}{ENTER}"
+  Shot "6-backup-start"
+  Press "Start the Backup"
+  [void](Find "photos is being copied to truenas-2.home.arpa now, and each night at 03:00 from now on. The first time takes a while.")
+  Press "OK"
+  Scroll "Crawlspace" -40 264
+  Shot "6-backup-copies"
+  Press "Open truenas-archive"
+  Shot "6-backup-copy"
+  Scroll "Crawlspace" -40 264
+  Press "Stop Backing Up"       # asks once more
+  Press "Stop"
+  [void](Find "truenas-archive is not renewed any more. It stays as it is.")
+  Press "OK"
+  Scroll "Crawlspace" -40 264
+  Press "Open truenas-archive"
+  Press "Use This Copy"
+  Press "Use"
+  [void](Find "truenas-archive is a dataset like the others now. Open it here to share it.")
+  Press "OK"
+  Scroll "Crawlspace" 40 264
   Press "Add a Dataset on truenas.home.arpa"
   Fill "Name of the Dataset" "music"
   Press "Create the Dataset"

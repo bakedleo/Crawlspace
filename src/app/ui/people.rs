@@ -110,7 +110,7 @@ pub fn wire(w: &MainWindow) {
 impl App {
     /// The paths of the datasets on a TrueNAS.
     fn paths(&self, address: &str) -> Vec<String> {
-        self.nas.list.get(address).and_then(|o| o.reading.as_ref()).map(|r| r.datasets.iter().filter(|d| !d.path.is_empty() && !d.locked).map(|d| d.path.clone()).collect()).unwrap_or_default()
+        self.nas.list.get(address).and_then(|o| o.reading.as_ref()).map(|r| r.datasets.iter().filter(|d| !d.path.is_empty() && !d.locked && !d.read_only).map(|d| d.path.clone()).collect()).unwrap_or_default()
     }
 
     pub fn open_people(&mut self) {
@@ -135,7 +135,7 @@ impl App {
                     // (the datasets may be new, too)
                     let work = async {
                         let r = client.read().await?;
-                        let paths: Vec<String> = r.datasets.iter().filter(|d| !d.path.is_empty() && !d.locked).map(|d| d.path.clone()).collect();
+                        let paths: Vec<String> = r.datasets.iter().filter(|d| !d.path.is_empty() && !d.locked && !d.read_only).map(|d| d.path.clone()).collect();
                         push(Cmd::Nas(super::nas::Done::Read(on.clone(), Ok(Box::new(r)))));
                         client.rights(&paths).await
                     };

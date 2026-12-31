@@ -27,6 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 mod care;
 mod entry;
 mod import;
+mod copies;
 mod nas;
 mod people;
 mod tidy;
@@ -2032,6 +2033,7 @@ fn wire_main(w: &MainWindow) {
     w.on_add_connection(|| click(Click::Add));
     care::wire(w);
     nas::wire(w);
+    copies::wire(w);
     people::wire(w);
     updates::wire(w);
     w.on_open_licenses(|| click(Click::Licenses));

@@ -1,5 +1,5 @@
 // The Windows 11 Settings look shared with Porchlight: colors, cards and menu entries.
-import { Button, ScrollView } from "std-widgets.slint";
+import { Button, ScrollView, Switch } from "std-widgets.slint";
 export global Look {
     // the settings window width, so cards can size their control column without a layout loop
     in-out property <length> window-width: 980px;
@@ -305,6 +305,17 @@ export component AskRow inherits RowCard {
 // when it only leaves a list.
 export component EndCard inherits AskRow {
     icon: Ic.bin;
+}
+
+// A switch that follows what the app says.
+export component Follow inherits Mid {
+    in property <bool> on;
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback switched(bool);
+    changed on => { s.checked = root.on; }
+    init => { s.checked = root.on; }
+    s := Switch { accessible-label: root.label; enabled: root.enabled; toggled => { root.switched(self.checked); } }
 }
 
 // What a list shows while it has nothing.

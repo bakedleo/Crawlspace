@@ -1,14 +1,17 @@
 // The page of the shares: the datasets of each TrueNAS with SMB and NFS, and the servers that
 // mount them. A TrueNAS is connected on the Connections page, in connections.slint.
-import { Button, ComboBox, LineEdit, Switch } from "std-widgets.slint";
-import { Look, Ic, Page, AskRow, Gap, Mid, Hint, SectionTitle, SettingCard, RowCard, EmptyCard, Heading } from "shared.slint";
+import { Button, ComboBox, LineEdit } from "std-widgets.slint";
+import { Look, Ic, Page, AskRow, Gap, Mid, Hint, SectionTitle, SettingCard, RowCard, EmptyCard, Heading, Follow } from "shared.slint";
+import { Copies, CopyRow, BackUpPage, CopyPage } from "copies.slint";
 
-export struct DatasetRow { id: string, name: string, details: string, smb: bool, nfs: bool, locked: bool }
+// backup: "Back Up" or "Open", or "" when there is no other TrueNAS
+export struct DatasetRow { id: string, name: string, details: string, smb: bool, nfs: bool, locked: bool, backup: string, backup-text: string }
 export struct NasRow {
     address: string, details: string, state: int, state-text: string, problem: string, busy: bool,
     // "Set Up SSH", "Open SSH" or ""
     ssh: string,
     datasets: [DatasetRow],
+    copies: [CopyRow],
 }
 // how is 0 not at all, 1 read only, 2 read and change
 // other: no server that Crawlspace looks after, so it can only be let in
@@ -51,6 +54,8 @@ export global Shares {
     callback put-back();
     callback leave-it();
     callback cancel();
+    // the backup of a dataset: the page that starts it, or that of its copy
+    callback back-up(string, string);
     callback refresh();
     callback ssh(string);
     callback close-notice();
@@ -76,17 +81,6 @@ export global Shares {
     callback connect();
     callback edit(string);
     callback remove(string);
-}
-
-// A switch that follows what the app says.
-component Follow inherits Mid {
-    in property <bool> on;
-    in property <string> label;
-    in property <bool> enabled: true;
-    callback switched(bool);
-    changed on => { s.checked = root.on; }
-    init => { s.checked = root.on; }
-    s := Switch { accessible-label: root.label; enabled: root.enabled; toggled => { root.switched(self.checked); } }
 }
 
 // The page of one dataset.
@@ -118,6 +112,8 @@ component DatasetPage inherits Page {
         spacing: 6px;
         for s in Shares.servers: SettingCard { icon: Ic.server; title: s.name; description: s.details; control-width: 260px; fill: true; ComboBox { accessible-label: root.d.name + " on " + s.name; model: [s.other ? "No Access" : "Not Mounted", "Read Only", "Read and Change"]; current-index: s.how; selected => { Shares.server-how(s.key, self.current-index); } } }
     }
+    Gap { }
+    AskRow { icon: Ic.shield; name: "Back Up To Another TrueNAS"; about: root.d.backup-text; action: root.d.backup; label: root.d.backup + " " + root.d.name; ready: !root.busy && !root.d.locked && Shares.changes.length == 0; act => { Shares.back-up(root.nas, root.d.id); } }
     if Shares.changes.length > 0: Gap { }
     if Shares.changes.length > 0: Heading { text: "What Will Change"; hint: "When you press Save, in this order"; }
     if Shares.changes.length > 0: VerticalLayout {
@@ -143,7 +139,9 @@ component AddDataset inherits Page {
 
 export component SharesPage inherits Rectangle {
     callback connections();
-    if Shares.opened == "" && Shares.new-on == "": Page {
+    if Copies.of != "": BackUpPage { }
+    if Copies.opened != "": CopyPage { }
+    if Shares.opened == "" && Shares.new-on == "" && Copies.of == "" && Copies.opened == "": Page {
         title: "Shares";
         notice: Shares.notice;
         notice-bad: Shares.notice-bad;
@@ -173,12 +171,22 @@ export component SharesPage inherits Rectangle {
                 opens: !n.busy;
                 open => { Shares.open(n.address, d.id); }
             }
+            if n.copies.length > 0: Hint { text: "Copies from another TrueNAS"; }
+            for c in n.copies: RowCard {
+                icon: Ic.shield;
+                title: c.name;
+                sub: c.details;
+                state: c.state;
+                state-text: c.state-text;
+                opens: !n.busy;
+                open => { Copies.open(c.key); }
+            }
         }
     }
     if Shares.opened == "" && Shares.new-on != "": AddDataset { }
     for n in Shares.rows: Rectangle {
         for d in n.datasets: Rectangle {
-            if Shares.opened == n.address + "/" + d.id: DatasetPage { nas: n.address; d: d; busy: n.busy; }
+            if Shares.opened == n.address + "/" + d.id && Copies.of == "" && Copies.opened == "": DatasetPage { nas: n.address; d: d; busy: n.busy; }
         }
     }
 }
