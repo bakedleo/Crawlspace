@@ -103,6 +103,12 @@ pub fn next_number(all: &All, last: i64) -> i64 {
     used.max(last).max(FIRST - 1) + 1
 }
 
+/// The name of a dataset, with its TrueNAS if there are several.
+pub fn dataset_name(all: &All, address: &str, path: &str) -> String {
+    let name = path.strip_prefix("/mnt/").unwrap_or(path);
+    if all.len() > 1 { format!("{name} on {address}") } else { name.into() }
+}
+
 /// Why this can't be the name of a new person or group.
 pub fn name_problem(all: &All, name: &str) -> Option<&'static str> {
     if all.is_empty() {

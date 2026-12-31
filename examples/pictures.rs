@@ -169,6 +169,14 @@ fn truenas(g: &Shares, name: &str) {
     if name == "shares-open" {
         g.set_opened("truenas.home.arpa/tank/audio".into());
     }
+    if name == "shares-found" {
+        g.set_opened("truenas.home.arpa/tank/audio".into());
+        g.set_offer("They were not made by Crawlspace. Now: 192.168.1.21 may read and change; web.home.arpa may read and change.".into());
+        g.set_can_take_over(true);
+        g.set_smb(false);
+        g.set_new_network(false);
+        g.set_changes(ModelRc::default());
+    }
     if name == "shares" {
         g.set_notice("The shares of /mnt/tank/videos are changed.".into());
     }
@@ -301,6 +309,7 @@ fn main() {
             ("ubuntu-setup", 6, &hosts, "", 0, 1040, 760),
             ("shares", 7, &hosts, "", 0, 1040, 760),
             ("shares-open", 7, &hosts, "", 0, 1040, 1100),
+            ("shares-found", 7, &hosts, "", 0, 1040, 760),
             ("shares-add", 7, &hosts, "", 0, 780, 480),
             ("shares-none", 7, &hosts, "", 0, 1040, 480),
             ("people", 8, &hosts, "", 0, 1040, 900),

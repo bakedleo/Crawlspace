@@ -239,10 +239,34 @@ impl Nas {
             Err(e) => return (Err(e), None),
         };
         let mut done = Ok(());
-        for c in all {
+        let shares = all.iter().any(|c| matches!(c, Change::DropNfs(_) | Change::SetNfs(_) | Change::MakeNfs(_)));
+        let before = if shares { s.rows::<Nfs>("sharing.nfs.query", json!([])).await } else { Ok(vec![]) };
+        let before = match before {
+            Ok(b) => b,
+            Err(e) => return (Err(e), None),
+        };
+        for (i, c) in all.iter().enumerate() {
             if let Err(e) = s.change(c).await {
                 log::warn!("TrueNAS: {}: {e}", c.text().0);
-                done = Err(format!("{}: {e}", c.text().0));
+                let mut why = format!("{}: {e}", c.text().0);
+                let paths: Vec<&str> = all[..=i].iter().filter_map(|c| match c { Change::MakeNfs(s) | Change::SetNfs(s) => Some(s.path.as_str()), Change::DropNfs(id) => before.iter().find(|b| b.id == *id).map(|b| b.path.as_str()), _ => None }).collect();
+                let mut undone = s.undo(&before, &paths).await;
+                if undone.is_err() {
+                    // (the connection may be what failed)
+                    if let Ok(new) = self.open().await {
+                        s = new;
+                        undone = s.undo(&before, &paths).await;
+                    }
+                }
+                match undone {
+                    Ok(true) => why += " The NFS shares are as they were before.",
+                    Ok(false) => {}
+                    Err(e) => {
+                        log::warn!("TrueNAS: NFS shares not put back: {e}");
+                        why += " The NFS shares could not be put back as they were, so look at them in TrueNAS.";
+                    }
+                }
+                done = Err(why);
                 break;
             }
         }
@@ -357,6 +381,33 @@ impl Session {
         Ok(Reading { version, datasets, smb, nfs, on, people, pools, keys })
     }
 
+    /// Makes the NFS shares of these folders again what they were, so that no server loses its
+    /// files when only half of the changes worked. Says whether there was something to do.
+    async fn undo(&mut self, before: &[Nfs], paths: &[&str]) -> Said<bool> {
+        if paths.is_empty() {
+            return Ok(false);
+        }
+        let ours = |s: &&Nfs| paths.iter().any(|p| p.trim_end_matches('/') == s.path.trim_end_matches('/'));
+        let now = self.rows::<Nfs>("sharing.nfs.query", json!([])).await?;
+        let mut did = false;
+        for s in now.iter().filter(ours).filter(|s| !before.iter().any(|b| b.id == s.id)) {
+            self.call("sharing.nfs.delete", json!([s.id])).await?;
+            did = true;
+        }
+        let there = |s: &Nfs| now.iter().find(|n| n.id == s.id);
+        for s in before.iter().filter(ours).filter(|s| there(s).is_some_and(|n| n != *s)) {
+            self.call("sharing.nfs.update", json!([s.id, form(s, false)])).await?;
+            did = true;
+        }
+        for s in before.iter().filter(ours).filter(|s| there(s).is_none()) {
+            let mut form = form(s, true);
+            form["enabled"] = json!(s.enabled);
+            self.call("sharing.nfs.create", json!([form])).await?;
+            did = true;
+        }
+        Ok(did)
+    }
+
     async fn change(&mut self, c: &Change) -> Said<()> {
         // (the kind of an SMB share is written down in its options once more)
         let kind = |p: &str| json!({ "purpose": p, "options": { "purpose": p } });
@@ -375,7 +426,8 @@ impl Session {
             Change::DropNfs(id) => self.call("sharing.nfs.delete", json!([id])).await,
             Change::Run(service) => return self.run(service).await,
             Change::MakeUser(number) => return self.make_servers(*number).await,
-            Change::Grant { path, user, group, write } => return self.grant(path, user, group, *write).await,
+            Change::Grant { path, user, group, write } => return self.grant(path, user, group, *write, false).await,
+            Change::GrantAll { path, user, group, write } => return self.grant(path, user, group, *write, true).await,
         }
         .map(|_| ())
     }
@@ -408,24 +460,64 @@ impl Session {
     }
 
     /// Lets this user with this one group use the files, those that are there now too. Nothing
-    /// is changed if they can already.
-    async fn grant(&mut self, path: &str, user: &str, group: &str, write: bool) -> Said<()> {
+    /// is changed if they can already, unless each file may have rights of its own (`all`).
+    async fn grant(&mut self, path: &str, user: &str, group: &str, write: bool, all: bool) -> Said<()> {
         let mut r = Rights { acls: [(path.to_string(), Acl::default())].into(), ..Default::default() };
         let share = Nfs { path: path.into(), ro: !write, enabled: true, mapall_user: Some(user.into()), mapall_group: Some(group.into()), ..Default::default() };
         self.servers(&mut r, vec![share]).await?;
         let Some(s) = r.servers.first() else { return Ok(()) };
         // (root may do everything)
         let Some(who) = s.who().filter(|w| !matches!(w, Who::Servers(0, _))) else { return Ok(()) };
+        let need = s.need();
+        if all {
+            let id = path.strip_prefix("/mnt/").unwrap_or_default();
+            let mut acl = self.any_acl(path).await?;
+            if let Some(why) = acl.problem().filter(|_| !acl.is_off()) {
+                return Err(why.into());
+            }
+            self.snapshot(id, "before-take-over").await?;
+            if acl.is_off() {
+                acl = self.turn_on(id, path).await?;
+            }
+            let new = [(who, need.max(acl.level(who)))];
+            return self.set_acl(path, &acl, &new, true).await;
+        }
         let acl = self.acl(path).await?;
-        if acl.level(who) >= s.need() {
+        if acl.level(who) >= need {
             return Ok(());
         }
         self.set_acl(path, &acl, &[(who, s.need())], true).await
     }
 
-    async fn acl(&mut self, path: &str) -> Said<Acl> {
+    /// Also one that is off.
+    async fn any_acl(&mut self, path: &str) -> Said<Acl> {
         let v = self.call("filesystem.getacl", json!([path, true, false])).await?;
-        let acl: Acl = serde_json::from_value(v).map_err(|_| "The TrueNAS sent an access list that Crawlspace does not understand.")?;
+        serde_json::from_value(v).map_err(|_| "The TrueNAS sent an access list that Crawlspace does not understand.".into())
+    }
+
+    async fn snapshot(&mut self, id: &str, what: &str) -> Said<()> {
+        let name = format!("crawlspace-{what}-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()));
+        let form = json!([{ "dataset": id, "name": name }]);
+        // (25.04 still has the older name for it)
+        let made = match self.call("pool.snapshot.create", form.clone()).await {
+            Err(why) => self.call("zfs.snapshot.create", form).await.map_err(|_| why),
+            ok => ok,
+        };
+        made.map(|_| ()).map_err(|why| format!("There is no snapshot, so nothing was changed. {why}"))
+    }
+
+    /// Gives a dataset an access list where it has none.
+    async fn turn_on(&mut self, id: &str, path: &str) -> Said<Acl> {
+        self.call("pool.dataset.update", json!([id, { "acltype": "NFSV4", "aclmode": "PASSTHROUGH" }])).await?;
+        let acl = self.any_acl(path).await?;
+        if acl.is_off() {
+            return Err("The TrueNAS did not turn its access list on.".into());
+        }
+        Ok(acl)
+    }
+
+    async fn acl(&mut self, path: &str) -> Said<Acl> {
+        let acl = self.any_acl(path).await?;
         acl.problem().map_or(Ok(acl), |p| Err(p.into()))
     }
 
@@ -618,26 +710,13 @@ impl Session {
     /// Gives a dataset a new list and root as its owner, with all that is in it but other datasets.
     async fn reset(&mut self, path: &str, new: &[(Who, Level)]) -> Said<()> {
         let id = path.strip_prefix("/mnt/").filter(|id| Dataset { id: id.to_string(), ..Default::default() }.is_ours()).ok_or("Only datasets can be reset, not a whole pool or what TrueNAS keeps for itself.")?;
-        let get = json!([path, true, false]);
-        let read = |v: Value| serde_json::from_value::<Acl>(v).map_err(|_| "The TrueNAS sent an access list that Crawlspace does not understand.".to_string());
-        let mut acl = read(self.call("filesystem.getacl", get.clone()).await?)?;
+        let mut acl = self.any_acl(path).await?;
         let mut r = Rights { acls: [(path.to_string(), Acl::default())].into(), ..Default::default() };
         let shares = self.rows::<Nfs>("sharing.nfs.query", json!([])).await?.into_iter().filter(|s| s.enabled).collect();
         self.servers(&mut r, shares).await?;
-        let name = format!("crawlspace-before-reset-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()));
-        let form = json!([{ "dataset": id, "name": name }]);
-        // (25.04 still has the older name for it)
-        let made = match self.call("pool.snapshot.create", form.clone()).await {
-            Err(why) => self.call("zfs.snapshot.create", form).await.map_err(|_| why),
-            ok => ok,
-        };
-        made.map_err(|why| format!("There is no snapshot, so nothing was changed. {why}"))?;
+        self.snapshot(id, "before-reset").await?;
         if acl.is_off() {
-            self.call("pool.dataset.update", json!([id, { "acltype": "NFSV4", "aclmode": "PASSTHROUGH" }])).await?;
-            acl = read(self.call("filesystem.getacl", get).await?)?;
-            if acl.is_off() {
-                return Err("The TrueNAS did not turn its access list on.".into());
-            }
+            acl = self.turn_on(id, path).await?;
         }
         let mut all: Vec<(Who, Level)> = new.to_vec();
         for s in &r.servers {
@@ -913,6 +992,53 @@ mod tests {
         assert_eq!((&set["uid"], &set["gid"], &set["options"]["traverse"], &set["options"]["recursive"]), (&json!(0), &json!(0), &json!(false), &json!(true)));
         assert_eq!(set["dacl"].as_array().unwrap().iter().map(|e| (e["tag"].as_str().unwrap(), e["id"].as_i64())).collect::<Vec<_>>(), [("owner@", None), ("group@", None), ("GROUP", Some(3002)), ("USER", Some(3005))]);
         assert_eq!(done.len(), 9);
+    }
+
+    #[tokio::test]
+    async fn a_take_over_that_fails_halfway_is_undone() {
+        let shares = Arc::new(Mutex::new(vec![(1, "a.lan"), (2, "b.lan"), (3, "c.lan")]));
+        let done: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (all, log) = (shares.clone(), done.clone());
+        let nas = server(move |method, p| {
+            let mut all = all.lock().unwrap();
+            if !method.contains("query") && !method.contains("getacl") && !method.starts_with("auth") && !method.starts_with("core") && !method.starts_with("system") {
+                log.lock().unwrap().push(method.into());
+            }
+            Ok(match method {
+                "sharing.nfs.query" => all.iter().map(|(id, host)| json!({ "id": id, "path": "/mnt/tank/music", "enabled": true, "ro": false, "hosts": [host], "networks": [], "security": [] })).collect(),
+                "sharing.nfs.delete" => {
+                    all.retain(|s| json!(s.0) != p[0]);
+                    json!(true)
+                }
+                "sharing.nfs.create" if p[0]["ro"] == true => {
+                    all.push((8, "net"));
+                    json!({ "id": 8 })
+                }
+                "sharing.nfs.create" => {
+                    assert_eq!((&p[0]["enabled"], &p[0]["ro"]), (&json!(true), &json!(false)));
+                    all.push((9, if p[0]["hosts"][0] == "b.lan" { "b.lan" } else { "c.lan" }));
+                    json!({ "id": 9 })
+                }
+                "sharing.nfs.update" => return Err(json!({ "code": -32001, "data": { "errname": "EINVAL", "reason": "Unable to resolve host 'c.lan'" } })),
+                "filesystem.getacl" => json!({ "path": p[0], "acltype": "NFS4", "acl": [{ "tag": "owner@", "id": -1, "type": "ALLOW", "perms": { "BASIC": "FULL_CONTROL" }, "flags": { "BASIC": "INHERIT" } }] }),
+                "filesystem.setacl" | "pool.snapshot.create" => json!(5),
+                "core.get_jobs" => json!([{ "state": "SUCCESS" }]),
+                "user.query" => json!([{ "id": 5, "uid": 3900, "username": "servers", "group": { "bsdgrp_group": "servers" } }]),
+                "group.query" => json!([{ "id": 6, "gid": 3900, "group": "servers", "name": "servers" }]),
+                m => there(m),
+            })
+        })
+        .await;
+        let share = |id, ro| Nfs { id, path: "/mnt/tank/music".into(), enabled: true, ro, hosts: if ro { vec![] } else { vec!["a.lan".into(), "b.lan".into(), "c.lan".into()] }, ..Default::default() };
+        let grant = Change::GrantAll { path: "/mnt/tank/music".into(), user: "servers".into(), group: "servers".into(), write: true };
+        let (said, _) = nas.change(&[grant, Change::DropNfs(2), Change::DropNfs(3), Change::MakeNfs(share(0, true)), Change::SetNfs(share(1, false))]).await;
+        let why = said.unwrap_err();
+        assert!(why.contains("Unable to resolve host 'c.lan'") && why.ends_with("The NFS shares are as they were before."), "{why}");
+        let done = done.lock().unwrap();
+        assert_eq!(done[..2], ["pool.snapshot.create", "filesystem.setacl"]);
+        let mut hosts: Vec<_> = shares.lock().unwrap().iter().map(|s| s.1).collect();
+        hosts.sort();
+        assert_eq!(hosts, ["a.lan", "b.lan", "c.lan"]);
     }
 
     #[tokio::test]

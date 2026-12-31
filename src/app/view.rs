@@ -223,8 +223,8 @@ pub fn nas_row(address: &str, r: Option<&Reading>, problem: &str, busy: bool, mo
             1 => details += ". Mounted on 1 server",
             n => details += &format!(". Mounted on {n} servers"),
         }
-        if r.is_nfs(d) && r.access(d).is_none() {
-            details += ". Its NFS shares were made in another way, so they are changed in TrueNAS";
+        if crawlspace::core::nas::take_over(r, d, "", |_| None).is_some() {
+            details += ". Its NFS shares were not made by Crawlspace. Open it to take them over";
         }
         let inside = r.inside(d);
         if !inside.is_empty() {
@@ -251,12 +251,6 @@ pub fn nas(g: &Shares, rows: Vec<NasRow>) {
     if let Some(all) = renew(&g.get_rows(), rows, |a, b| a.address == b.address, keep) {
         g.set_rows(all);
     }
-}
-
-/// The name of a dataset, with its TrueNAS if there are several.
-pub fn dataset_name(all: &All, address: &str, path: &str) -> String {
-    let name = path.strip_prefix("/mnt/").unwrap_or(path);
-    if all.len() > 1 { format!("{name} on {address}") } else { name.into() }
 }
 
 /// The people, the groups, and what these may do in each dataset.

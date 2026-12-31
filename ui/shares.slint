@@ -1,7 +1,7 @@
 // The page of the shares: the datasets of each TrueNAS with SMB and NFS, and the servers that
 // mount them. A TrueNAS is connected on the Connections page, in connections.slint.
 import { Button, ComboBox, LineEdit, Switch } from "std-widgets.slint";
-import { Look, Ic, Page, Gap, Mid, Hint, SectionTitle, SettingCard, RowCard, EmptyCard, Heading } from "shared.slint";
+import { Look, Ic, Page, AskRow, Gap, Mid, Hint, SectionTitle, SettingCard, RowCard, EmptyCard, Heading } from "shared.slint";
 
 export struct DatasetRow { id: string, name: string, details: string, smb: bool, nfs: bool, locked: bool }
 export struct NasRow {
@@ -38,6 +38,10 @@ export global Shares {
     callback switch-nfs(string, string, bool);
     callback edited();
     callback server-how(int, int);
+    // about NFS shares that Crawlspace did not make, or ""
+    in property <string> offer;
+    in property <bool> can-take-over;
+    callback take-over();
     callback apply();
     callback cancel();
     callback refresh();
@@ -92,6 +96,7 @@ component DatasetPage inherits Page {
     message: Shares.message;
     dirty: Shares.changes.length > 0;
     Hint { text: root.d.details; }
+    if Shares.offer != "" && Shares.nfs: AskRow { icon: Ic.plug; name: "NFS Shares Found"; about: Shares.offer; action: Shares.can-take-over ? "Take Over" : ""; label: "Take Over the NFS Shares of " + root.d.name; ready: !root.busy; act => { Shares.take-over(); } }
     SettingCard { icon: Ic.desktop; title: "SMB"; description: "For Windows PCs. People sign in to it"; control-width: 80px; Follow { label: "SMB for " + root.d.name; enabled: !root.d.locked && !root.busy; on: Shares.smb; switched(on) => { Shares.switch-smb(root.nas, root.d.id, on); } } }
     SettingCard { icon: Ic.server; title: "NFS"; description: "For Ubuntu servers"; control-width: 80px; Follow { label: "NFS for " + root.d.name; enabled: !root.d.locked && !root.busy; on: Shares.nfs; switched(on) => { Shares.switch-nfs(root.nas, root.d.id, on); } } }
     if Shares.nfs: Gap { }

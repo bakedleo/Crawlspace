@@ -24,6 +24,8 @@ pub struct All {
     pub list: BTreeMap<String, One>,
     edit: Option<Edit>,
     apply: Option<Apply>,
+    /// The addresses of the names that servers and TrueNAS go by.
+    places: BTreeMap<String, Vec<String>>,
 }
 
 impl All {
@@ -66,6 +68,7 @@ struct Apply {
 
 pub enum Done {
     Found(Vec<(String, String, bool)>),
+    Places(Vec<(String, Vec<String>)>),
     /// The address, the user, and the one that was edited or "".
     Connected(String, String, String, Result<Box<(String, bool, String, Read)>, String>),
     Read(String, Result<Box<Read>, String>),
@@ -86,6 +89,7 @@ pub enum Click {
     Nfs(String, String, bool),
     Edited,
     Server(i32, i32),
+    TakeOver,
     Apply,
     Cancel,
     Refresh,
@@ -107,6 +111,7 @@ pub fn wire(w: &MainWindow) {
     g.on_switch_nfs(move |n, d, on| send(Click::Nfs(n.into(), d.into(), on)));
     g.on_edited(move || send(Click::Edited));
     g.on_server_how(move |i, how| send(Click::Server(i, how)));
+    g.on_take_over(move || send(Click::TakeOver));
     g.on_apply(move || send(Click::Apply));
     g.on_cancel(move || send(Click::Cancel));
     g.on_refresh(move || send(Click::Refresh));
@@ -123,18 +128,84 @@ fn host_of(address: &str) -> &str {
     address.split(':').next().unwrap_or_default()
 }
 
-/// The entry in fstab for this folder of this NAS.
-fn mount_of<'a>(mounts: &'a [Mount], nas: &str, path: &str) -> Option<&'a Mount> {
-    mounts.iter().find(|m| m.source.replace(r"\040", " ").split_once(':').is_some_and(|(s, p)| m.kind.starts_with("nfs") && s.eq_ignore_ascii_case(host_of(nas)) && p.trim_end_matches('/') == path))
-}
-
 impl App {
+    /// The entry in fstab for this folder of this NAS, by whatever name or address it is there.
+    fn mount_of<'a>(&self, mounts: &'a [Mount], nas: &str, path: &str) -> Option<&'a Mount> {
+        let nas = host_of(nas);
+        let at = |h: &str| self.nas.places.get(&h.to_lowercase());
+        let same = |s: &str| s.eq_ignore_ascii_case(nas) || at(s).zip(at(nas)).is_some_and(|(a, b)| a.iter().any(|x| b.contains(x)));
+        mounts.iter().find(|m| m.source.replace(r"\040", " ").rsplit_once(":/").is_some_and(|(s, p)| m.kind.starts_with("nfs") && same(s) && format!("/{}", p.trim_end_matches('/')) == path))
+    }
+
+    /// Asks DNS where the servers and the TrueNAS are, as shares and fstab may have addresses.
+    fn look_up_places(&mut self) {
+        let mut names: Vec<String> = self.nas.list.keys().map(|a| host_of(a).to_lowercase()).collect();
+        for s in self.servers() {
+            names.extend(s.target.split('@').nth(1).map(str::to_lowercase));
+            let report = self.care.get(&s.target).and_then(|c| c.report());
+            names.extend(report.iter().flat_map(|r| &r.mounts).filter(|m| m.kind.starts_with("nfs")).filter_map(|m| Some(m.source.rsplit_once(":/")?.0.to_lowercase())));
+        }
+        names.retain(|n| !n.is_empty() && !self.nas.places.contains_key(n));
+        names.sort();
+        names.dedup();
+        if names.is_empty() {
+            return;
+        }
+        if self.demo {
+            let known: Vec<(String, String)> = machines::shown(&self.hosts).flat_map(|h| &h.reading.machines).filter_map(|m| Some((m.address()?.to_lowercase(), m.guest.address.clone()?))).collect();
+            self.nas.places.extend(names.into_iter().map(|n| (n.clone(), known.iter().filter(|k| k.0 == n).map(|k| k.1.clone()).collect())));
+            return;
+        }
+        self.rt.spawn(async move {
+            let asked: Vec<_> = names.into_iter().map(|n| tokio::spawn(async move {
+                let all = tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((n.trim_matches(['[', ']']).to_string(), 0))).await;
+                let all = all.ok().and_then(|r| r.ok()).map(|r| r.map(|a| a.ip().to_string()).collect()).unwrap_or_default();
+                (n, all)
+            })).collect();
+            let mut found = vec![];
+            for a in asked {
+                found.extend(a.await);
+            }
+            push(Cmd::Nas(Done::Places(found)));
+        });
+    }
+
+    /// The DNS name of the only server at an address.
+    fn name_at(&self, ip: &str) -> Option<String> {
+        let mut all = self.servers().into_iter().filter_map(|s| Some(s.target.split('@').nth(1)?.to_lowercase())).filter(|n| self.nas.places.get(n).is_some_and(|p| p.iter().any(|x| x == ip)));
+        all.next().filter(|first| all.all(|n| n == *first))
+    }
+
+    /// What taking over the shares of the open dataset would begin with.
+    fn offer(&self, e: &Edit) -> Option<Result<Wish, String>> {
+        let (r, d) = self.dataset(&e.nas, &e.id)?;
+        shares::take_over(r, d, &self.usual_network(r), |ip| self.name_at(ip))
+    }
+
+    fn usual_network(&self, r: &Read) -> String {
+        r.nfs.iter().flat_map(|s| &s.networks).next().cloned().or_else(|| self.own.values().next().map(|ip| shares::network_of(*ip))).unwrap_or_default()
+    }
+
+    /// Only plans it, like everything else on the page: Save does it.
+    fn take_over(&mut self) {
+        let Some(mut wish) = self.nas.edit.as_ref().filter(|e| e.wish.over.is_none()).and_then(|e| self.offer(e)?.ok()) else { return };
+        let Some(e) = &mut self.nas.edit else { return };
+        // (what was picked for SMB stays)
+        wish.smb = e.wish.smb;
+        e.base = Wish { smb: e.base.smb, ..wish.clone() };
+        e.wish = wish;
+        e.servers.clear();
+        self.fill_edit();
+    }
+
     pub fn connect_nas(&mut self) {
         self.nas = All::default();
         if self.demo {
             let one = One { client: Arc::new(Nas::new("truenas.home.arpa", shares::ADMIN, Secret::Key(String::new()), Arc::default())), pins: Arc::default(), reading: Some(shares::demo()), problem: String::new(), busy: false };
             self.nas.list.insert("truenas.home.arpa".into(), one);
-            let two = Read { datasets: vec![Dataset { id: "tank/backup".into(), path: "/mnt/tank/backup".into(), used: 900 << 30, locked: false }], smb: vec![], nfs: vec![], ..shares::demo() };
+            // (made by somebody else, a share for each server)
+            let found = |id, host: &str| shares::Nfs { id, path: "/mnt/tank/backup".into(), enabled: true, hosts: vec![host.into()], ..Default::default() };
+            let two = Read { datasets: vec![Dataset { id: "tank/backup".into(), path: "/mnt/tank/backup".into(), used: 900 << 30, locked: false }], smb: vec![], nfs: vec![found(1, "192.168.1.21"), found(2, "web.home.arpa")], ..shares::demo() };
             let one = One { client: Arc::new(Nas::new("truenas-2.home.arpa", shares::ADMIN, Secret::Key(String::new()), Arc::default())), pins: Arc::default(), reading: Some(two), problem: String::new(), busy: false };
             self.nas.list.insert("truenas-2.home.arpa".into(), one);
             self.settings.truenas = ["truenas.home.arpa", "truenas-2.home.arpa"].map(|a| Truenas { address: a.into(), user: shares::ADMIN.into(), ..Default::default() }).to_vec();
@@ -158,6 +229,7 @@ impl App {
     }
 
     pub fn read_nas(&mut self) {
+        self.nas.places.clear();
         if self.demo {
             return self.show_nas();
         }
@@ -186,7 +258,7 @@ impl App {
             .list
             .iter()
             .map(|(address, o)| {
-                let mounted = |d: &Dataset| self.care.values().filter_map(|c| c.report()).filter(|r| mount_of(&r.mounts, address, &d.path).is_some()).count();
+                let mounted = |d: &Dataset| self.care.values().filter_map(|c| c.report()).filter(|r| self.mount_of(&r.mounts, address, &d.path).is_some()).count();
                 let ready = o.reading.as_ref().map(|r| r.on.iter().any(|s| s == "ssh") && (self.demo || shares::has_key(&r.keys, &key)));
                 let row = view::nas_row(address, o.reading.as_ref(), &o.problem, o.busy, mounted);
                 crate::NasRow { ssh: match ready { Some(true) => "Open SSH", Some(false) => "Set Up SSH", None => "" }.into(), ..row }
@@ -220,9 +292,10 @@ impl App {
         if !base.nfs {
             // like the other shares on it
             wish.owner = r.nfs.iter().rev().find_map(|s| Some((s.mapall_user.clone().filter(|u| !u.is_empty())?, s.mapall_group.clone().unwrap_or_default()))).or_else(|| Some((shares::SERVERS.into(), shares::SERVERS.into())));
-            wish.network = r.nfs.iter().flat_map(|s| &s.networks).next().cloned().or_else(|| self.own.values().next().map(|ip| shares::network_of(*ip))).unwrap_or_default();
+            wish.network = self.usual_network(r);
         }
         self.nas.edit = Some(Edit { nas, id, base, wish, servers: BTreeMap::new(), plan: Plan::default() });
+        self.look_up_places();
         self.fill_edit();
         self.check_servers(false);
     }
@@ -236,7 +309,7 @@ impl App {
         g.set_owner(owners.iter().position(|(_, o)| o.as_ref().map(|o| &o.0) == e.wish.owner.as_ref().map(|o| &o.0)).unwrap_or(0) as i32);
         g.set_owners(view::strings(owners.into_iter().map(|o| o.0)));
         g.set_network(e.wish.network.as_str().into());
-        g.set_new_network(!e.base.nfs);
+        g.set_new_network(!e.base.nfs || e.wish.over.as_ref().is_some_and(|o| o.networks.is_empty()));
         g.set_all_write(e.wish.all_write as i32);
         g.set_smb(e.wish.smb);
         g.set_nfs(e.wish.nfs);
@@ -257,7 +330,7 @@ impl App {
     /// How a server has it now: 0 not mounted, 1 read only, 2 read and change.
     fn has(&self, e: &Edit, path: &str, target: &str) -> i32 {
         let host = target.split('@').nth(1).unwrap_or_default();
-        let mount = self.care.get(target).and_then(|c| c.report()).and_then(|r| mount_of(&r.mounts, &e.nas, path));
+        let mount = self.care.get(target).and_then(|c| c.report()).and_then(|r| self.mount_of(&r.mounts, &e.nas, path));
         match mount {
             None => 0,
             Some(m) if !m.read_only && (e.base.all_write || e.base.writers.iter().any(|w| w.eq_ignore_ascii_case(host))) => 2,
@@ -281,11 +354,21 @@ impl App {
                 // (a line in fstab for something that is not shared is not touched)
                 (false, false) => now,
             };
-            let mount = self.care.get(&s.target).and_then(|c| c.report()).and_then(|r| mount_of(&r.mounts, &e.nas, &d.path));
+            let mount = self.care.get(&s.target).and_then(|c| c.report()).and_then(|r| self.mount_of(&r.mounts, &e.nas, &d.path));
             if how != now {
                 wish.writers.retain(|w| !w.eq_ignore_ascii_case(&host));
                 if how == 2 {
-                    wish.writers.push(host);
+                    wish.writers.push(host.clone());
+                }
+            }
+            // (it could by the network until now, and nobody took that from it)
+            if how == 2 && !wish.all_write && !wish.writers.iter().any(|w| w.eq_ignore_ascii_case(&host)) {
+                wish.writers.push(host.clone());
+            }
+            if e.wish.over.as_ref().is_some_and(|o| o.networks.is_empty()) && mount.is_some() {
+                let inside = self.nas.places.get(&host).is_some_and(|p| p.iter().any(|ip| shares::is_in(&wish.network, ip)));
+                if !inside && !wish.writers.iter().any(|w| w.eq_ignore_ascii_case(&host)) {
+                    p.problem = format!("{} mounts it and is not in this network, so it would lose it.", s.name);
                 }
             }
             let fits = match (how, mount) {
@@ -360,6 +443,14 @@ impl App {
             g.set_changes(all);
         }
         g.set_message(e.plan.problem.as_str().into());
+        let offer = if e.wish.over.is_some() { None } else { self.offer(e) };
+        let now = self.dataset(&e.nas, &e.id).map(|(r, d)| shares::who_now(r, d)).unwrap_or_default();
+        g.set_can_take_over(matches!(offer, Some(Ok(_))));
+        g.set_offer(match offer {
+            Some(Ok(_)) => format!("They were not made by Crawlspace. Now: {now}."),
+            Some(Err(why)) => format!("Its NFS shares can't be taken over. {why} Now: {now}."),
+            None => String::new(),
+        }.into());
     }
 
     fn edited(&mut self) {
@@ -409,6 +500,7 @@ impl App {
         let name = self.servers().into_iter().find(|s| s.target == target).map_or(target.to_string(), |s| s.name);
         let Some(a) = self.nas.apply.as_mut().filter(|a| a.waiting.iter().any(|t| t == target)) else {
             // what it mounts can be known now
+            self.look_up_places();
             self.plan_edit();
             return self.show_nas();
         };
@@ -477,6 +569,11 @@ impl App {
 
     pub fn on_nas(&mut self, d: Done) {
         match d {
+            Done::Places(all) => {
+                self.nas.places.extend(all);
+                self.plan_edit();
+                self.show_nas();
+            }
             Done::Found(all) => {
                 let Some(w) = &self.main else { return };
                 let g = w.global::<Shares>();
@@ -613,6 +710,7 @@ impl App {
                 self.plan_edit();
                 self.show_edit();
             }
+            Click::TakeOver => self.take_over(),
             Click::Apply => self.apply(),
             Click::Cancel => {
                 self.nas.edit = None;

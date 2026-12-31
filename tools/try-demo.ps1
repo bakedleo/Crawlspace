@@ -160,8 +160,18 @@ try {
   Press "NFS for videos"
   Scroll "Crawlspace" -40 264
   [void](Find "Share It by NFS")
-  Press "Cancel"                # asks: the switch is not saved
-  Press "Leave"
+  Press "Cancel"                # forgets the switch
+  Scroll "Crawlspace" -40 264
+  Press "Open backup"
+  [void](Find "NFS Shares Found")
+  Press "Take Over the NFS Shares of backup"
+  Scroll "Crawlspace" -40 264
+  [void](Find "Let the Servers Read and Change All the Files")
+  Shot "6-shares-take-over"
+  Press "Save"
+  [void](Find "The shares of /mnt/tank/backup are changed." 40)
+  Press "OK"
+  Scroll "Crawlspace" 40 264
   Press "Set Up SSH to truenas.home.arpa"
   [void](Find "Open SSH to truenas.home.arpa")
   Press "OK"

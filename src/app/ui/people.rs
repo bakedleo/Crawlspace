@@ -321,7 +321,7 @@ impl App {
         let on = |name: &str| one.is_some_and(|a| a.with.iter().any(|w| w == name));
         let picks: Vec<PickRow> = match form {
             2 | 4 => people.iter().filter(|p| !p.admin).map(|p| row(&p.name, "", on(&p.name))).collect(),
-            RESET => all.iter().flat_map(|(a, r)| r.acls.keys().map(move |p| (a, r, p))).map(|(a, r, p)| row(&view::dataset_name(all, a, p), &r.summary(p), false)).collect(),
+            RESET => all.iter().flat_map(|(a, r)| r.acls.keys().map(move |p| (a, r, p))).map(|(a, r, p)| row(&accounts::dataset_name(all, a, p), &r.summary(p), false)).collect(),
             _ => groups.iter().filter(|x| !one.is_some_and(|m| m.admin) || !x.admin).map(|x| row(&x.name, "", on(&x.name))).collect(),
         };
         self.people.before = picks.iter().map(|p| p.on).collect();
@@ -339,14 +339,15 @@ impl App {
         let datasets: Vec<(&String, &Rights, &String)> = all.iter().flat_map(|(a, r)| r.acls.keys().map(move |p| (a, r, p))).collect();
         let picked: Vec<_> = w.global::<People>().get_picks().iter().zip(datasets).filter(|(p, _)| p.on).map(|(_, d)| d).collect();
         let levels: Vec<(String, Level)> = self.people.picked.iter().map(|(_, n, l)| (n.clone(), *l)).collect();
-        let mut said = match &picked[..] {
+        let said = match &picked[..] {
             [] => return,
-            [(a, _, p)] => format!("The permissions of {} are reset.", view::dataset_name(all, a, p)),
+            [(a, _, p)] => format!("The permissions of {} are reset.", accounts::dataset_name(all, a, p)),
             more => format!("The permissions of {} datasets are reset.", more.len()),
         };
-        let lost: Vec<String> = picked.iter().filter(|(_, r, p)| r.unknown_servers(p)).map(|(a, _, p)| view::dataset_name(all, a, p)).collect();
+        let lost: Vec<String> = picked.iter().filter(|(_, r, p)| r.unknown_servers(p)).map(|(a, _, p)| accounts::dataset_name(all, a, p)).collect();
         if !lost.is_empty() {
-            said += &format!(" Servers use {} by NFS as a user that the TrueNAS does not know. Open it on the Shares page and pick Servers (Automatic) for Files Belong To.", lost.join(" and "));
+            // (a new list can only name whom the TrueNAS knows)
+            return w.global::<People>().set_message(format!("Servers would lose {} by NFS, as the TrueNAS does not know their users. Open it on the Shares page first, and press Take Over or pick Servers (Automatic) for Files Belong To.", lost.join(" and ")).into());
         }
         let mut each: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (a, _, p) in picked {
