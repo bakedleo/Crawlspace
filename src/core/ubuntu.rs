@@ -48,6 +48,9 @@ pub struct Report {
     pub updates: Option<u32>,
     /// The next release for the long term, such as "26.04.1 LTS", if Ubuntu offers it already.
     pub next: String,
+    /// Where packages come from that are not Ubuntu's own, and which of them don't answer.
+    pub sources: Vec<String>,
+    pub dead: Vec<String>,
     /// It is on its way there now.
     pub upgrading: bool,
     pub security: u32,
@@ -88,7 +91,14 @@ if systemctl is-active -q crawlspace-upgrade; then
   echo upgrading=1
 elif command -v apt-get >/dev/null; then
   # (without that mode apt is content when nothing could be fetched)
-  timeout 300 apt-get -q -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=4 -o DPkg::Lock::Timeout=120 -o APT::Update::Error-Mode=any update >/dev/null 2>&1 || echo stale=1
+  said=$(timeout 300 apt-get -q -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=4 -o DPkg::Lock::Timeout=120 -o APT::Update::Error-Mode=any update 2>&1 >/dev/null) || {
+    # (what others offer may be gone for good, and does not hide Ubuntu's own updates)
+    dead=$(printf '%s\n' "$said" | sed -n "s#^[EW]: .*https\?://\([^ ']*\).*#\1#p" | sed 's#/dists/.*##; s#/*$##' | sort -u)
+    others=$(printf '%s\n' "$dead" | grep -v '^\([^/]*\.\)\?ubuntu\.com\(/\|$\)' | grep .)
+    [ -n "$others" ] && printf '%s\n' "$others" | sed 's/^/dead=/'
+    [ -n "$dead" ] && [ "$dead" = "$others" ] || echo stale=1
+  }
+  apt-get indextargets --format '$(ORIGIN) $(SITE)' 'Created-By: Packages' 2>/dev/null | grep -v -e '^Ubuntu ' -e '//\([^/]*\.\)\?ubuntu\.com\(/\|$\)' | sed 's#^.*://#source=#; s#/*$##' | sort -u
   if list=$(apt-get -s --with-new-pkgs upgrade 2>/dev/null); then
     echo "updates=$(printf '%s\n' "$list" | grep -c '^Inst ')"
     echo "security=$(printf '%s\n' "$list" | grep '^Inst ' | grep -c -e -security)"
@@ -135,6 +145,8 @@ pub fn read_report(text: &str) -> Option<Report> {
             "updates" => r.updates = v.parse().ok(),
             "security" => r.security = v.parse().unwrap_or(0),
             "next" => r.next = v.chars().filter(|c| c.is_ascii_alphanumeric() || " .".contains(*c)).take(30).collect(),
+            "source" => r.sources.push(v.into()),
+            "dead" => r.dead.push(v.into()),
             "upgrading" => r.upgrading = true,
             "stale" => r.stale = true,
             "restart" => r.restart = true,
@@ -197,7 +209,11 @@ impl Report {
             Some(false) => "There will be no snapshot, because that is turned off. All updates come first.",
             None => "It is not on Proxmox, so there will be no snapshot: make a backup first. All updates come first.",
         };
-        format!("{first} It takes up to an hour and ends with a restart. Settings files that somebody changed stay, and programs that are not from Ubuntu may need attention afterwards")
+        let others = match &self.sources[..] {
+            [] => String::new(),
+            all => format!(". Ubuntu turns off the sources that are not its own: {}. Their programs stay as they are, without updates until you turn the sources on again for the new release", all.join(", ")),
+        };
+        format!("{first} It takes up to an hour and ends with a restart. Settings files that somebody changed stay{others}")
     }
 
     /// The line under the server's name.
@@ -215,6 +231,9 @@ impl Report {
         }];
         if self.stale {
             parts.push("The package lists could not be fetched, so there may be more".into());
+        }
+        if !self.dead.is_empty() {
+            parts.push(format!("{} gave nothing. If it is a source that you no longer need, take it out of /etc/apt", self.dead.join(" and ")));
         }
         if self.restart {
             parts.push("A restart finishes the last update".into());
@@ -278,7 +297,7 @@ pub fn update_script(full: bool) -> String {
 systemctl is-active -q crawlspace-update && exit 40
 systemd-run -q --unit=crawlspace-update --collect --wait --setenv=DEBIAN_FRONTEND=noninteractive /bin/sh -c '
   apt="apt-get -q -y -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=4 -o DPkg::Lock::Timeout=900 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
-  $apt update && $apt @HOW@'
+  $apt update; $apt @HOW@'
 r=$?
 [ $r = 0 ] || journalctl -q -u crawlspace-update -n 25 -o cat --no-pager >&2
 exit $r

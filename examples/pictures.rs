@@ -120,8 +120,9 @@ fn people(g: &People, name: &str) {
             form(3, "sam");
             g.set_signs_in(true);
             g.set_lacking(true);
+            g.set_clash(true);
             g.set_places("truenas.home.arpa".into());
-            g.set_note("Missing on truenas-2.home.arpa. Type the password and press Save to make this person there too. It becomes the password on all of them.".into());
+            g.set_note("Missing on truenas-2.home.arpa, where its number 3103 belongs to the user kim. Press Give a New Number below to make it the same everywhere.".into());
             g.set_picks(picks(&[("family", "", true), ("guests", "", false)]));
         }
         "people-group" => {
@@ -162,7 +163,7 @@ fn truenas(g: &Shares, name: &str) {
     g.set_nfs(true);
     g.set_network(w.network.as_str().into());
     g.set_new_network(true);
-    g.set_owners(view::strings(["Servers (Automatic)", "The User on the Server", "alex", "media"].into_iter()));
+    g.set_owners(view::strings(["Automatic (servers)", "The User on the Server", "alex", "media"].into_iter()));
     g.set_owner(3);
     let server = |n: &str, d: &str, how| MountRow { name: n.into(), details: d.into(), how };
     g.set_servers(ModelRc::new(VecModel::from(vec![server("media-server", "VM 101 on pve", 2), server("web", "Not checked, so Crawlspace does not know what it mounts", 0)])));

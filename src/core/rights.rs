@@ -231,6 +231,8 @@ pub struct Member {
     pub id: i64,
     /// Its number on the system.
     pub uid: i64,
+    /// The number of the group that only it is in.
+    pub gid: i64,
     pub name: String,
     pub full_name: String,
     /// Signs in to SMB shares.
@@ -374,7 +376,7 @@ pub fn name_problem(r: &Rights, name: &str) -> Option<&'static str> {
 /// Made-up rights for `--demo` and for pictures.
 pub fn demo() -> Rights {
     let group = |id, name: &str| Group { id, gid: 3000 + id, name: name.into(), admin: false };
-    let member = |id, name: &str, smb, groups: &[i64]| Member { id, uid: 3100 + id, name: name.into(), full_name: String::new(), smb, admin: false, groups: groups.to_vec() };
+    let member = |id, name: &str, smb, groups: &[i64]| Member { id, uid: 3100 + id, gid: 3100 + id, name: name.into(), full_name: String::new(), smb, admin: false, groups: groups.to_vec() };
     let base = Acl { acltype: "NFS4".into(), uid: Some(0), gid: Some(0), acl: Some(vec![json!({ "tag": "owner@", "type": "ALLOW", "perms": { "BASIC": "FULL_CONTROL" }, "flags": { "BASIC": "INHERIT" }, "id": null })]) };
     let media = Some(("media".to_string(), 3102, 3102));
     let with = |new: &[(i64, Level)]| Acl { acl: Some(base.with(&new.iter().map(|(g, l)| (if *g == 0 { Who::Servers(3102, 3102) } else { Who::Group(3000 + g) }, *l)).collect::<Vec<_>>())), ..base.clone() };

@@ -321,9 +321,9 @@ impl App {
     /// is made when it is needed.
     fn owners(&self) -> Vec<(String, Option<(String, String)>)> {
         let Some(e) = &self.nas.edit else { return vec![] };
-        let mut all: Vec<(String, String)> = self.nas.list.get(&e.nas).and_then(|o| o.reading.as_ref()).into_iter().flat_map(|r| &r.people).map(|p| (p.name.clone(), p.group.clone())).filter(|p| p.0 != shares::SERVERS).collect();
+        let mut all: Vec<(String, String)> = self.nas.list.get(&e.nas).and_then(|o| o.reading.as_ref()).into_iter().flat_map(|r| &r.people).map(|p| (p.name.clone(), p.group.clone())).filter(|p| ![shares::SERVERS, shares::ADMIN, "root", "apps"].contains(&p.0.as_str())).collect();
         all.extend(e.base.owner.clone().filter(|(u, _)| u != shares::SERVERS && !all.iter().any(|a| a.0 == *u)));
-        let first = [("Servers (Automatic)".to_string(), Some((shares::SERVERS.into(), shares::SERVERS.into()))), ("The User on the Server".to_string(), None)];
+        let first = [("Automatic (servers)".to_string(), Some((shares::SERVERS.into(), shares::SERVERS.into()))), ("The User on the Server".to_string(), None)];
         first.into_iter().chain(all.into_iter().map(|o| (o.0.clone(), Some(o)))).collect()
     }
 

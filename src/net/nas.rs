@@ -69,6 +69,9 @@ pub enum Deed {
     /// this TrueNAS are left out, and the others in it stay.
     Team { group: Join, join: Vec<String>, leave: Vec<String> },
     DropTeam(String),
+    /// The same as the person or the group in it, which gets the number there in place of the one
+    /// it has. These datasets let the group do what they did before.
+    Renumber(Box<Deed>, Vec<String>),
     /// A new list for each of these datasets, also for what is in it, after a snapshot. The
     /// servers get what their shares need.
     Reset(Vec<String>, Vec<(Who, Level)>),
@@ -306,6 +309,11 @@ struct Row {
 }
 
 impl Row {
+    /// The name of a group.
+    fn title(&self) -> &str {
+        if self.name.is_empty() { self.group.as_str().unwrap_or_default() } else { &self.name }
+    }
+
     fn is_called(&self, group: &str) -> bool {
         self.name == group || self.group == group
     }
@@ -549,9 +557,9 @@ impl Session {
         if let Some(there) = groups.iter().find(|x| x.is_called(&g.name)) {
             return there.id.as_i64().ok_or_else(|| "The TrueNAS sent a group that Crawlspace does not understand.".into());
         }
-        let users = self.rows::<Row>("user.query", json!([[["uid", "=", g.gid]]])).await?;
-        if self.rows::<Row>("group.query", json!([[["gid", "=", g.gid]]])).await?.iter().any(|x| x.gid == g.gid) || users.iter().any(|u| u.uid == g.gid) {
-            return Err(format!("The number {} of {} belongs to somebody else there.", g.gid, g.name));
+        // (users have numbers of their own, so one of them may have the same)
+        if let Some(whose) = self.rows::<Row>("group.query", json!([[["gid", "=", g.gid]]])).await?.into_iter().find(|x| x.gid == g.gid) {
+            return Err(format!("The number {} of the group {} belongs to the group {} there. Open {} and press Give a New Number.", g.gid, g.name, whose.title(), g.name));
         }
         let made = self.call("group.create", json!([{ "name": g.name, "gid": g.gid, "smb": smb }])).await?;
         groups.push(Row { id: made.clone(), gid: g.gid, name: g.name.clone(), ..Default::default() });
@@ -565,7 +573,7 @@ impl Session {
         let own: Vec<(i64, String)> = users.iter().filter_map(|u| Some((u.group["id"].as_i64()?, u.username.clone()))).collect();
         let mut members: Vec<Member> = users
             .into_iter()
-            .filter_map(|u| Some(Member { id: u.id.as_i64()?, uid: u.uid, admin: self.is_admin(&u), full_name: u.full_name.unwrap_or_default(), smb: u.smb, groups: u.groups, name: u.username }))
+            .filter_map(|u| Some(Member { id: u.id.as_i64()?, uid: u.uid, gid: all_groups.iter().find(|g| g.id.is_i64() && g.id == u.group["id"]).map_or(0, |g| g.gid), admin: self.is_admin(&u), full_name: u.full_name.unwrap_or_default(), smb: u.smb, groups: u.groups, name: u.username }))
             .collect();
         // (servers are not people)
         members.retain(|m| m.name != SERVERS);
@@ -633,8 +641,14 @@ impl Session {
                     if groups.iter().any(|g| g.is_called(name)) {
                         return Err(format!("There is a group called {name}, so there can't be a person with this name."));
                     }
-                    // (its own group with the same number, as TrueNAS does it, but that would take any)
-                    let own = self.group(&Join { name: name.clone(), gid: *uid }, false, &mut groups).await?;
+                    if let Some(whose) = self.rows::<Row>("user.query", json!([[["uid", "=", uid]]])).await?.into_iter().find(|u| u.uid == *uid) {
+                        return Err(format!("The number {uid} of {name} belongs to the user {} there. Open {name} and press Give a New Number.", whose.username));
+                    }
+                    // Its own group gets the same number if no group has that. Another one does as
+                    // well, as files belong to the user.
+                    let all = self.rows::<Row>("group.query", json!([])).await?;
+                    let gid = std::iter::once(*uid).chain(crate::core::accounts::FIRST..).find(|n| !all.iter().any(|g| g.gid == *n)).unwrap_or(*uid);
+                    let own = self.group(&Join { name: name.clone(), gid }, false, &mut groups).await?;
                     let mut form = json!({ "username": name, "full_name": if full_name.is_empty() { name } else { full_name }, "uid": uid, "group": own, "groups": joined, "smb": smb, "shell": "/usr/sbin/nologin" });
                     if *smb {
                         form["password"] = json!(password);
@@ -694,6 +708,7 @@ impl Session {
                 }
                 self.call("group.delete", json!([now.id, { "delete_users": false }])).await?
             }
+            Deed::Renumber(new, paths) => return Box::pin(self.renumber(new, paths)).await,
             Deed::Reset(paths, new) => {
                 let mut problems = vec![];
                 for path in paths {
@@ -704,6 +719,100 @@ impl Session {
                 return if problems.is_empty() { Ok(()) } else { Err(problems.join(" ")) };
             }
         };
+        Ok(())
+    }
+
+    /// TrueNAS never changes a number, so there is a new one by the same name, and the old one goes
+    /// once that works.
+    async fn renumber(&mut self, new: &Deed, paths: &[String]) -> Said<()> {
+        let (name, number, person) = match new {
+            Deed::Person { name, uid, .. } => (name, *uid, true),
+            Deed::Team { group, .. } => (&group.name, group.gid, false),
+            _ => return Err("This has no number.".into()),
+        };
+        let (users, groups) = self.accounts().await?;
+        let user = users.iter().find(|u| person && u.username == *name);
+        let group = groups.iter().find(|g| g.is_called(name));
+        if user.map_or(group.is_none() || person, |u| u.uid == number) || (!person && group.is_some_and(|g| g.gid == number)) {
+            return self.deed(new).await;
+        }
+        if name == SERVERS || user.is_some_and(|u| self.is_admin(u)) || group.is_some_and(|g| !g.roles.is_empty()) {
+            return Err(format!("{name} is needed by this TrueNAS, so it keeps its number."));
+        }
+        let is = |n: &Option<String>| n.as_deref() == Some(name);
+        if self.rows::<Nfs>("sharing.nfs.query", json!([])).await?.iter().any(|s| is(&s.mapall_user) || is(&s.mapall_group) || is(&s.maproot_user)) {
+            return Err(format!("Servers use the files as {name} by NFS. On the Shares page, pick Automatic (servers) for Files Belong To first."));
+        }
+        let old = format!("{}-old", name.chars().take(27).collect::<String>());
+        if users.iter().any(|u| u.username == old) || groups.iter().any(|g| g.is_called(&old)) {
+            return Err(format!("{old} is left from an earlier try. Delete it first."));
+        }
+        let mut new = new.clone();
+        if let (Deed::Person { smb, password, join, leave, .. }, Some(u)) = (&mut new, user) {
+            if *smb && password.is_empty() {
+                return Err("Type a password first. TrueNAS can't take the old one along.".into());
+            }
+            for g in groups.iter().filter(|g| g.id.as_i64().is_some_and(|id| u.groups.contains(&id)) && !g.is_called(name)) {
+                let n = g.title().to_string();
+                if !leave.contains(&n) && !join.iter().any(|j| j.name == n) {
+                    join.push(Join { name: n, gid: g.gid });
+                }
+            }
+        }
+        // (a name can be there only once)
+        if let Some(u) = user {
+            self.call("user.update", json!([u.id, { "username": old }])).await?;
+        }
+        let made = async {
+            if let Some(g) = group {
+                self.call("group.update", json!([g.id, { "name": old }])).await?;
+            }
+            self.deed(&new).await?;
+            if person {
+                return Ok(());
+            }
+            // (admins in it, too)
+            let before = group.map(|g| g.users.clone()).unwrap_or_default();
+            let Deed::Team { leave, .. } = &new else { return Ok(()) };
+            let left: Vec<i64> = users.iter().filter(|u| leave.contains(&u.username)).filter_map(|u| u.id.as_i64()).collect();
+            let now = self.accounts().await?.1.into_iter().find(|g| g.is_called(name)).ok_or("The new group is not there.")?;
+            let mut all = now.users.clone();
+            all.extend(before.iter().filter(|u| !left.contains(u) && !now.users.contains(u)));
+            if all != now.users {
+                self.call("group.update", json!([now.id, { "users": all }])).await?;
+            }
+            Ok(())
+        };
+        let made: Said<()> = made.await;
+        if let Err(why) = made {
+            let (now, there) = self.accounts().await?;
+            if let Some(u) = now.iter().find(|u| person && u.username == *name && u.uid == number) {
+                let _ = self.call("user.delete", json!([u.id, { "delete_group": true }])).await;
+            }
+            if let Some(g) = there.iter().find(|g| g.is_called(name) && g.gid == number) {
+                let _ = self.call("group.delete", json!([g.id, { "delete_users": false }])).await;
+            }
+            if let Some(g) = group {
+                self.call("group.update", json!([g.id, { "name": name }])).await?;
+            }
+            if let Some(u) = user {
+                self.call("user.update", json!([u.id, { "username": name }])).await?;
+            }
+            return Err(format!("{why} {name} keeps the old number."));
+        }
+        if let Some(u) = user {
+            self.call("user.delete", json!([u.id, { "delete_group": true }])).await?;
+        } else if let Some(g) = group {
+            for path in paths {
+                let acl = self.any_acl(path).await?;
+                let level = acl.level(Who::Group(g.gid));
+                if level == Level::None || acl.is_off() {
+                    continue;
+                }
+                self.set_acl(path, &acl, &[(Who::Group(number), level), (Who::Group(g.gid), Level::None)], true).await.map_err(|why| format!("{} still names {old}, because its permissions could not be changed. {why}", path.trim_start_matches("/mnt/")))?;
+            }
+            self.call("group.delete", json!([g.id, { "delete_users": false }])).await?;
+        }
         Ok(())
     }
 
@@ -972,7 +1081,7 @@ mod tests {
         // nothing is made without a password, or with the number of somebody else
         let kim = |uid, password: &str| Deed::Person { name: "kim".into(), full_name: String::new(), uid, smb: true, password: password.into(), join: vec![], leave: vec![] };
         assert!(nas.deed(&kim(4001, ""), &paths).await.0.unwrap_err().contains("Type the password"));
-        assert!(nas.deed(&kim(3002, "pw"), &paths).await.0.unwrap_err().contains("belongs to somebody else"));
+        assert!(nas.deed(&kim(3005, "pw"), &paths).await.0.unwrap_err().contains("belongs to the user alex"));
         assert!(nas.deed(&Deed::DropPerson("admin".into()), &paths).await.0.unwrap_err().contains("runs this TrueNAS"));
         // a whole pool is never reset, and what TrueNAS keeps for itself neither
         let reset = |p: &str| Deed::Reset(vec![p.into()], vec![(Who::Group(3002), Level::Read)]);
@@ -1094,5 +1203,107 @@ mod tests {
         assert_eq!(plain("Share: this one"), "Share: this one.");
         assert!(reason(&json!({ "code": -32001, "data": { "errname": "EACCES" } })).contains("may not"));
         assert_eq!(reason(&json!({ "code": -1, "message": "Odd" })), "Odd.");
+    }
+
+    /// Users and groups that change by what is asked. Each user: id, uid, name; group: id, gid,
+    /// name, users.
+    type Users = (Vec<(i64, i64, String)>, Vec<(i64, i64, String, Vec<i64>)>);
+
+    async fn with_users(all: Arc<Mutex<Users>>, refuse: &'static str, dacl: Arc<Mutex<Value>>) -> Nas {
+        server(move |method, p| {
+            let (users, groups) = &mut *all.lock().unwrap();
+            if method == refuse {
+                return Err(json!({ "code": -32001, "data": { "errname": "EINVAL", "reason": "No" } }));
+            }
+            let asked = p[0][0][2].as_i64().filter(|_| p[0][0][1] == "=" && p[0][0][0] != "local");
+            Ok(match method {
+                "user.query" => users.iter().filter(|u| asked.is_none_or(|n| u.1 == n)).map(|(id, uid, name)| json!({ "id": id, "uid": uid, "username": name, "smb": true, "groups": groups.iter().filter(|g| g.3.contains(id)).map(|g| g.0).collect::<Vec<_>>(), "group": {} })).collect(),
+                "group.query" => groups.iter().filter(|g| asked.is_none_or(|n| g.1 == n)).map(|(id, gid, name, users)| json!({ "id": id, "gid": gid, "name": name, "group": name, "users": users })).collect(),
+                "group.create" => {
+                    let id = groups.iter().map(|g| g.0).max().unwrap() + 1;
+                    groups.push((id, p[0]["gid"].as_i64().unwrap(), p[0]["name"].as_str().unwrap().into(), vec![]));
+                    json!(id)
+                }
+                "user.create" => {
+                    users.push((99, p[0]["uid"].as_i64().unwrap(), p[0]["username"].as_str().unwrap().into()));
+                    groups.iter_mut().filter(|g| p[0]["groups"].as_array().unwrap().contains(&json!(g.0))).for_each(|g| g.3.push(99));
+                    json!({ "id": 99 })
+                }
+                "user.update" => {
+                    users.iter_mut().filter(|u| json!(u.0) == p[0]).for_each(|u| u.2 = p[1]["username"].as_str().unwrap().into());
+                    json!({})
+                }
+                "group.update" => {
+                    for g in groups.iter_mut().filter(|g| json!(g.0) == p[0]) {
+                        if let Some(n) = p[1]["name"].as_str() {
+                            g.2 = n.into();
+                        }
+                        if let Some(u) = p[1]["users"].as_array() {
+                            g.3 = u.iter().filter_map(|u| u.as_i64()).collect();
+                        }
+                    }
+                    json!(1)
+                }
+                "user.delete" => {
+                    let name = users.iter().find(|u| json!(u.0) == p[0]).unwrap().2.clone();
+                    users.retain(|u| json!(u.0) != p[0]);
+                    groups.retain(|g| g.2 != name);
+                    groups.iter_mut().for_each(|g| g.3.retain(|u| json!(u) != p[0]));
+                    json!(1)
+                }
+                "group.delete" => {
+                    groups.retain(|g| json!(g.0) != p[0]);
+                    json!(1)
+                }
+                "filesystem.getacl" => json!({ "path": p[0], "acltype": "NFS4", "acl": [{ "tag": "GROUP", "id": 3001, "type": "ALLOW", "perms": { "BASIC": "MODIFY" }, "flags": { "BASIC": "INHERIT" } }] }),
+                "filesystem.setacl" => {
+                    *dacl.lock().unwrap() = p[0]["dacl"].clone();
+                    json!(5)
+                }
+                "core.get_jobs" => json!([{ "id": 5, "state": "SUCCESS" }]),
+                "sharing.nfs.query" => json!([{ "id": 1, "path": "/mnt/tank/music", "enabled": true, "mapall_user": "media" }]),
+                m => there(m),
+            })
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_new_number_for_a_person_and_a_group() {
+        let start: Users = (vec![(1, 3000, "alex".into()), (2, 3002, "media".into())], vec![(10, 3000, "alex".into(), vec![]), (11, 3001, "family".into(), vec![1, 2])]);
+        let all = Arc::new(Mutex::new(start.clone()));
+        let dacl = Arc::new(Mutex::new(Value::Null));
+        let nas = with_users(all.clone(), "", dacl.clone()).await;
+        let person = |name: &str, password: &str| Deed::Renumber(Box::new(Deed::Person { name: name.into(), full_name: String::new(), uid: 4000, smb: true, password: password.into(), join: vec![], leave: vec![] }), vec![]);
+        assert!(nas.deed(&person("alex", ""), &[]).await.0.unwrap_err().contains("Type a password"));
+        assert!(nas.deed(&person("media", "pw"), &[]).await.0.unwrap_err().contains("by NFS"));
+        assert_eq!(*all.lock().unwrap(), start);
+        assert_eq!(nas.deed(&person("alex", "pw"), &[]).await.0, Ok(()));
+        // still in its group, and nothing of the old one is left
+        assert_eq!(*all.lock().unwrap(), (vec![(2, 3002, "media".into()), (99, 4000, "alex".into())], vec![(11, 3001, "family".into(), vec![2, 99]), (12, 4000, "alex".into(), vec![])]));
+        let team = Deed::Renumber(Box::new(Deed::Team { group: Join { name: "family".into(), gid: 4001 }, join: vec!["alex".into()], leave: vec![] }), vec!["/mnt/tank/music".into()]);
+        assert_eq!(nas.deed(&team, &[]).await.0, Ok(()));
+        assert_eq!(all.lock().unwrap().1, [(12, 4000, "alex".into(), vec![]), (13, 4001, "family".into(), vec![99, 2])]);
+        let ids: Vec<i64> = dacl.lock().unwrap().as_array().unwrap().iter().filter_map(|e| e["id"].as_i64()).filter(|i| *i > 0).collect();
+        assert_eq!(ids, [4001]);
+        // when it fails, all is as before
+        for refuse in ["user.create", "group.create"] {
+            let all = Arc::new(Mutex::new(start.clone()));
+            let nas = with_users(all.clone(), refuse, dacl.clone()).await;
+            assert!(nas.deed(&person("alex", "pw"), &[]).await.0.unwrap_err().ends_with("alex keeps the old number."), "{refuse}");
+            assert_eq!(*all.lock().unwrap(), start, "{refuse}");
+        }
+        // users and groups have numbers of their own: a group with the number of the user is no
+        // problem, and the own group of the user gets another one
+        let there: Users = (vec![(2, 3002, "media".into())], vec![(11, 3000, "readers".into(), vec![])]);
+        let all = Arc::new(Mutex::new(there));
+        let nas = with_users(all.clone(), "", dacl.clone()).await;
+        let kim = |uid| Deed::Person { name: "kim".into(), full_name: String::new(), uid, smb: true, password: "pw".into(), join: vec![Join { name: "readers".into(), gid: 3000 }], leave: vec![] };
+        assert_eq!(nas.deed(&kim(3000), &[]).await.0, Ok(()));
+        assert_eq!(*all.lock().unwrap(), (vec![(2, 3002, "media".into()), (99, 3000, "kim".into())], vec![(11, 3000, "readers".into(), vec![99]), (12, 4000, "kim".into(), vec![])]));
+        // who has the number
+        let nas = with_users(Arc::new(Mutex::new(start.clone())), "", dacl).await;
+        let kim = Deed::Person { name: "kim".into(), full_name: String::new(), uid: 3000, smb: true, password: "pw".into(), join: vec![], leave: vec![] };
+        assert_eq!(nas.deed(&kim, &[]).await.0.unwrap_err(), "The number 3000 of kim belongs to the user alex there. Open kim and press Give a New Number.");
     }
 }

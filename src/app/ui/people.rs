@@ -57,6 +57,7 @@ pub enum Click {
     Picked,
     Reset,
     Save,
+    Renumber,
     DropMember(String),
     DropGroup(String),
     CloseNotice,
@@ -70,6 +71,7 @@ pub fn wire(w: &MainWindow) {
     g.on_save_levels(move || send(Click::SaveLevels));
     g.on_start(move |f, name| send(Click::Start(f, name.into())));
     g.on_save(move || send(Click::Save));
+    g.on_renumber(move || send(Click::Renumber));
     g.on_reset(move || send(Click::Reset));
     g.on_drop_member(move |name| send(Click::DropMember(name.into())));
     g.on_drop_group(move |name| send(Click::DropGroup(name.into())));
@@ -231,6 +233,11 @@ impl App {
         let Some(w) = &self.main else { return };
         let g = w.global::<People>();
         let bad = work.bad.join(" ");
+        // (somebody that only the TrueNAS itself shows can have the number, too)
+        if matches!(g.get_form(), 3 | 4) && bad.contains("press Give a New Number") {
+            g.set_clash(true);
+            return g.set_message(bad.into());
+        }
         if work.good == 0 && (g.get_form() != 0 || !self.people.open.1.is_empty()) {
             return g.set_message(bad.into());
         }
@@ -277,7 +284,8 @@ impl App {
                 }
             }
             Click::Reset => self.reset_rights(),
-            Click::Save => self.save_account(),
+            Click::Save => self.save_account(false),
+            Click::Renumber => self.save_account(true),
             Click::DropMember(name) => {
                 if let Some(a) = accounts::people(&self.people.all).into_iter().find(|a| a.name == name && !a.admin) {
                     let all = a.on.into_keys().map(|on| (on, Deed::DropPerson(name.clone()))).collect();
@@ -314,7 +322,8 @@ impl App {
         g.set_password(SharedString::new());
         g.set_signs_in(one.map_or(true, |a| a.smb));
         g.set_message(SharedString::new());
-        g.set_note(one.map(note).unwrap_or_default().into());
+        g.set_note(one.map(|a| note(all, a, form == 3)).unwrap_or_default().into());
+        g.set_clash(one.is_some_and(|a| accounts::clash(all, a, form == 3).is_some()));
         g.set_lacking(one.is_some_and(|a| !a.admin && !a.missing.is_empty()));
         g.set_places(one.map(|a| a.on.keys().cloned().collect::<Vec<_>>().join(" and ")).unwrap_or_default().into());
         let row = |name: &str, details: &str, on| PickRow { name: name.into(), details: details.into(), on };
@@ -347,7 +356,7 @@ impl App {
         let lost: Vec<String> = picked.iter().filter(|(_, r, p)| r.unknown_servers(p)).map(|(a, _, p)| accounts::dataset_name(all, a, p)).collect();
         if !lost.is_empty() {
             // (a new list can only name whom the TrueNAS knows)
-            return w.global::<People>().set_message(format!("Servers would lose {} by NFS, as the TrueNAS does not know their users. Open it on the Shares page first, and press Take Over or pick Servers (Automatic) for Files Belong To.", lost.join(" and ")).into());
+            return w.global::<People>().set_message(format!("Servers would lose {} by NFS, as the TrueNAS does not know their users. Open it on the Shares page first, and press Take Over or pick Automatic (servers) for Files Belong To.", lost.join(" and ")).into());
         }
         let mut each: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (a, _, p) in picked {
@@ -357,7 +366,8 @@ impl App {
         self.do_deeds(deeds, said);
     }
 
-    fn save_account(&mut self) {
+    /// `renumber`: with a number that is free on all servers.
+    fn save_account(&mut self, renumber: bool) {
         let Some(w) = &self.main else { return };
         let g = w.global::<People>();
         let all = &self.people.all;
@@ -368,6 +378,7 @@ impl App {
         let (people, groups) = (accounts::people(all), accounts::groups(all));
         let problem = if new { accounts::name_problem(all, &name) } else { None };
         let problem = problem.or((form == 1 && g.get_signs_in() && password.is_empty()).then_some("Type a password for signing in from Windows."));
+        let problem = problem.or((renumber && form == 3 && g.get_signs_in() && password.is_empty()).then_some("Type a password first. A new number needs one, and it can be the same as before."));
         g.set_message(problem.unwrap_or_default().into());
         if problem.is_some() {
             return;
@@ -395,21 +406,23 @@ impl App {
                 }
                 let full_name = if new { g.get_full_name().trim().to_string() } else { now.map(|a| a.full_name.clone()).unwrap_or_default() };
                 let join = picks(true).into_iter().map(|n| Join { gid: number_on(groups.iter().find(|x| x.name == n), on), name: n }).collect();
-                Deed::Person { name: name.clone(), full_name, uid: number_on(now, on), smb, password: password.clone(), join, leave: picks(false) }
+                Deed::Person { name: name.clone(), full_name, uid: if renumber { number } else { number_on(now, on) }, smb, password: password.clone(), join, leave: picks(false) }
             } else {
-                Deed::Team { group: Join { name: name.clone(), gid: number_on(now, on) }, join: picks(true), leave: picks(false) }
+                Deed::Team { group: Join { name: name.clone(), gid: if renumber { number } else { number_on(now, on) } }, join: picks(true), leave: picks(false) }
             };
+            let d = if renumber { Deed::Renumber(Box::new(d), self.paths(on)) } else { d };
             deeds.push((on.clone(), d));
         }
         let mut said = match form {
             1 => format!("{name} is added."),
             2 => format!("The group {name} is added."),
+            _ if renumber => format!("{name} has the number {number} on all TrueNAS servers now."),
             _ => format!("{name} is changed."),
         };
         if !left_out.is_empty() {
             said += &format!(" It is still missing on {}. Save it with the password to make it there too.", left_out.join(" and "));
         }
-        if new {
+        if new || renumber {
             // (never given again, even when this one is deleted: files keep the number)
             self.settings.last_number = number;
             self.save();
@@ -419,15 +432,17 @@ impl App {
 }
 
 /// What the page of a person or a group says about the servers.
-fn note(a: &Account) -> String {
+fn note(all: &All, a: &Account, person: bool) -> String {
+    if let Some(why) = accounts::clash(all, a, person) {
+        return format!("{why}. Press Give a New Number below to make it the same everywhere.");
+    }
     let Some(what) = a.differs() else { return String::new() };
-    let how = match (a.number().is_some(), a.missing.is_empty(), a.smb) {
-        (false, ..) => "",
-        (_, false, true) => " Type the password and press Save to make this person there too. It becomes the password on all of them.",
-        (_, false, false) => " Press Save to make it there too.",
-        _ => " Press Save to make it the same as shown here.",
+    let how = match (a.missing.is_empty(), a.smb) {
+        (false, true) => "Type the password and press Save to make this person there too. It becomes the password on all of them.",
+        (false, false) => "Press Save to make it there too.",
+        _ => "Press Save to make it the same as shown here.",
     };
-    format!("{what}.{how}")
+    format!("{what}. {how}")
 }
 
 /// What it does to the made-up servers of the demo.
@@ -459,6 +474,14 @@ fn made_up(r: &mut Rights, d: &Deed) {
                 m.groups.retain(|g| !leave.contains(g) && !join.contains(g));
                 m.groups.extend(&join);
             }
+        }
+        Deed::Renumber(d, _) => {
+            match &**d {
+                Deed::Person { name, uid, .. } => r.members.iter_mut().filter(|m| m.name == *name).for_each(|m| m.uid = *uid),
+                Deed::Team { group, .. } => r.groups.iter_mut().filter(|g| g.name == group.name).for_each(|g| g.gid = group.gid),
+                _ => {}
+            }
+            made_up(r, d);
         }
         Deed::DropPerson(name) => r.members.retain(|m| m.name != *name),
         Deed::Team { group: g, join, leave } => {

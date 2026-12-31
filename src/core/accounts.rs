@@ -45,13 +45,32 @@ impl Account {
         }
         if self.number().is_none() {
             let all: Vec<String> = self.on.iter().map(|(a, n)| format!("{n} on {a}")).collect();
-            return Some(format!("Its number differs: {}. Crawlspace leaves that as it is, because files belong to the number", all.join(", ")));
+            return Some(format!("Its number differs: {}. Files belong to the number", all.join(", ")));
         }
         if !self.missing.is_empty() {
             return Some(format!("Missing on {}", self.missing.join(" and ")));
         }
         (!self.less.is_empty()).then(|| format!("Not the same on {}", self.less.join(" and ")))
     }
+}
+
+/// Why its number can't be the same on all servers. Users and groups have numbers of their own, so
+/// only another user is in the way of a person, and only another group in the way of a group.
+pub fn clash(all: &All, a: &Account, person: bool) -> Option<String> {
+    if a.admin {
+        return None;
+    }
+    let Some(number) = a.number() else { return a.differs() };
+    a.missing.iter().find_map(|on| {
+        let r = all.get(on)?;
+        let whose = if person {
+            r.members.iter().find(|m| m.uid == number).map(|m| format!("the user {}", m.name))
+        } else {
+            let own = r.members.iter().find(|m| m.gid == number).map(|m| format!("the own group of {}", m.name));
+            r.groups.iter().find(|g| g.gid == number).map(|g| format!("the group {}", g.name)).or(own)
+        };
+        Some(format!("Missing on {on}, where its number {number} belongs to {}", whose?))
+    })
 }
 
 fn collect(all: &All, of: impl Fn(&Rights) -> Vec<(Account, i64, Vec<String>)>) -> Vec<Account> {
@@ -172,7 +191,28 @@ mod tests {
         all.get_mut("truenas-2.home.arpa").unwrap().members.iter_mut().find(|m| m.name == "alex").unwrap().uid = 3000;
         let alex = people(&all).into_iter().find(|p| p.name == "alex").unwrap();
         assert_eq!(alex.number(), None);
+        assert_eq!(clash(&all, &alex, true), alex.differs());
         assert!(alex.differs().unwrap().starts_with("Its number differs: 3000 on truenas-2.home.arpa, 3101 on truenas.home.arpa."));
+    }
+
+    #[test]
+    fn a_number_that_is_taken_there() {
+        let mut all = demo();
+        let sam = people(&all).into_iter().find(|p| p.name == "sam").unwrap();
+        assert_eq!(clash(&all, &sam, true), None);
+        let two = all.get_mut("truenas-2.home.arpa").unwrap();
+        two.members.iter_mut().find(|m| m.name == "alex").unwrap().uid = sam.number().unwrap();
+        assert!(clash(&all, &sam, true).unwrap().ends_with("belongs to the user alex"));
+        // the group with that number is another matter
+        two_is_free(all);
+    }
+
+    fn two_is_free(mut all: All) {
+        let sam = people(&all).into_iter().find(|p| p.name == "sam").unwrap();
+        let two = all.get_mut("truenas-2.home.arpa").unwrap();
+        two.members.iter_mut().find(|m| m.name == "alex").unwrap().uid = 3101;
+        two.groups[0].gid = sam.number().unwrap();
+        assert_eq!(clash(&all, &sam, true), None);
     }
 
     #[test]
