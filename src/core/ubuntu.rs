@@ -247,7 +247,21 @@ impl Report {
             [] => String::new(),
             all => format!(". Ubuntu turns off the sources that are not its own: {}. Crawlspace turns each one on again afterwards, if it has something for the new release", all.join(", ")),
         };
-        format!("{first} It takes up to an hour and ends with a restart. Settings files that somebody changed stay{others}")
+        // (Ubuntu itself knows exactly, but says so only after the updates and the restart)
+        let little: Vec<String> = [("/", 5u64 << 30, "5 GB"), ("/boot", 400 << 20, "400 MB")]
+            .iter()
+            .filter_map(|(at, need, text)| {
+                let d = self.drives.iter().find(|d| d.name == *at)?;
+                let free = d.total.saturating_sub(d.used);
+                (free < *need).then(|| format!("Only {} are free at {at}, and an upgrade often needs {text}. ", crate::core::machines::size(free)))
+            })
+            .collect();
+        let room = match little.is_empty() {
+            true => String::new(),
+            false if self.unused >= 1 << 30 && little[0].contains("at /,") => format!("{}Apply Unused Disk Space below first. ", little.concat()),
+            false => format!("{}Make room first. ", little.concat()),
+        };
+        format!("{room}{first} It takes up to an hour and ends with a restart. Settings files that somebody changed stay{others}")
     }
 
     /// The line under the server's name.
@@ -835,6 +849,15 @@ mod tests {
             [Difference::GuestAgent, Difference::SecurityUpdates, Difference::TimeZone("Etc/UTC".into()), Difference::Packages(vec!["htop".into()]), Difference::DiskSpace(30 << 30)]
         );
         assert_eq!(read_report(text.strip_suffix("end=1\n").unwrap()), None);
+    }
+
+    #[test]
+    fn says_before_an_upgrade_that_there_is_little_room() {
+        let drive = |name: &str, free: u64| Space { name: name.into(), used: 10 << 30, total: (10 << 30) + free };
+        let r = |drives, unused| Report { drives, unused, ..Default::default() }.about_next(Some(true));
+        assert!(r(vec![drive("/", 9 << 30), drive("/boot", 900 << 20)], 0).starts_with("First a snapshot"));
+        assert_eq!(r(vec![drive("/", 2 << 30)], 30 << 30).split(" First a").next().unwrap(), "Only 2 GB are free at /, and an upgrade often needs 5 GB. Apply Unused Disk Space below first.");
+        assert_eq!(r(vec![drive("/", 9 << 30), drive("/boot", 100 << 20)], 30 << 30).split(" First a").next().unwrap(), "Only 100 MB are free at /boot, and an upgrade often needs 400 MB. Make room first.");
     }
 
     #[test]
