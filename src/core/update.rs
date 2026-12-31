@@ -196,6 +196,11 @@ mod tests {
         assert!(done_with(&now, &kept(&["1.6.0"]), &[]).is_empty());
     }
 
+    #[test]
+    fn the_app_has_its_release_key() {
+        minisign_verify::PublicKey::from_base64(RELEASE_PUBLIC_KEY.trim()).unwrap();
+    }
+
     // Test vectors: made with tools/relsign against a throwaway key (tests/data).
     #[test]
     fn signature_checks() {
