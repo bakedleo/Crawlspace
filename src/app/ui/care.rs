@@ -1,10 +1,11 @@
 //! The page of the Ubuntu servers: which there are, what is known of each, and the jobs on them.
 
 use super::*;
-use crate::{DifferenceRow, ServerRow, Servers, ShareChoice, ShareRow};
+use crate::{DifferenceRow, ServerRow, Servers, ShareChoice, ShareRow, SourceRow};
 use crawlspace::core::settings::{NasShare, Server};
 use crawlspace::core::ubuntu::{MountState, Report, Share};
-use crawlspace::net::ubuntu::{self, Around, Job, Machine};
+use crawlspace::core::work::{Progress, Work};
+use crawlspace::net::ubuntu::{self, Around, Job, Machine, Told};
 
 /// The id of the servers that the user added, in place of a Proxmox connection's.
 pub const OWN: &str = "own";
@@ -16,6 +17,8 @@ pub struct Care {
     /// When it was checked, such as "14:05".
     at: String,
     busy: Option<String>,
+    /// How far the updates or the upgrade are that run now.
+    doing: Option<Progress>,
     problem: String,
 }
 
@@ -30,7 +33,7 @@ impl Care {
 }
 
 pub enum News {
-    Busy(String),
+    Busy(Told),
     Done(Job, Result<(), String>, Option<Box<Report>>),
     /// What a comparison of the open share with this one found.
     Compared(String, Result<(String, bool), String>),
@@ -68,6 +71,7 @@ impl App {
         let rows: Vec<ServerRow> = servers.iter().map(|s| self.server_row(s)).collect();
         let keep = |was: &ServerRow, new: ServerRow| ServerRow {
             shares: view::renew(&was.shares, new.shares.iter().collect(), |a, b| a.target == b.target, |_, r| r).unwrap_or(was.shares.clone()),
+            sources: view::renew(&was.sources, new.sources.iter().collect(), |a, b| a.site == b.site && a.id == b.id, |_, r| r).unwrap_or(was.sources.clone()),
             differences: view::renew(&was.differences, new.differences.iter().collect(), |a, b| a.title == b.title, |_, r| r).unwrap_or(was.differences.clone()),
             ..new
         };
@@ -95,6 +99,7 @@ impl App {
             _ => (0, "Up to date"),
         };
         let mut details = match report {
+            _ if c.doing.is_some() => c.doing.as_ref().map(|p| p.step.clone()).unwrap_or_default(),
             Some(r) if !r.note.is_empty() => r.note.trim_end_matches('.').to_string(),
             Some(r) => format!("{}. {}. Checked {}", r.system, r.about(), c.at),
             None => s.target.clone(),
@@ -121,7 +126,25 @@ impl App {
             }
         };
         let list = |r: &Report| r.differences(&self.settings.setup).iter().map(|d| DifferenceRow { title: d.title().into(), change: d.change(&self.settings.setup).into() }).collect::<Vec<_>>();
+        let source = |f: &crawlspace::core::work::Source| {
+            let dead = report.is_some_and(|r| r.dead.iter().any(|d| *d == f.site));
+            let (state, text, about) = match (f.on, f.by_upgrade) {
+                (true, _) if dead => (2, "No answer", "It gave nothing at the last check. If you no longer need it, take it out of /etc/apt"),
+                (true, _) => (0, "On", "Its updates come with the others"),
+                (false, true) => (1, "Off", "The upgrade turned it off, and it could not be turned on for this release yet. Each check tries again"),
+                (false, false) => (3, "Off", "Somebody turned it off, not the upgrade"),
+            };
+            SourceRow { id: f.id.as_str().into(), site: f.site.as_str().into(), about: format!("{}. {about}", f.suites).into(), state, state_text: text.into(), on: f.on }
+        };
+        let last = report.and_then(|r| r.last.as_ref()).filter(|w| w.end > 0);
         ServerRow {
+            doing: c.doing.as_ref().map(|p| p.step.as_str()).unwrap_or_default().into(),
+            log: c.doing.as_ref().map(|p| p.lines.as_str()).unwrap_or_default().into(),
+            last: last.map(Work::title).unwrap_or_default().into(),
+            last_about: last.map(|w| w.about(&when(w.end))).unwrap_or_default().into(),
+            last_kept: last.map(|w| w.kept.join("\n")).unwrap_or_default().into(),
+            last_packages: last.map(Work::packages).unwrap_or_default().into(),
+            sources: ModelRc::new(VecModel::from(report.map(|r| r.from.iter().map(source).collect::<Vec<_>>()).unwrap_or_default())),
             whole: self.whole(&s.id).into(),
             host: s.id.as_str().into(),
             vmid: s.vmid as i32,
@@ -163,7 +186,8 @@ impl App {
         care.problem.clear();
         if self.demo {
             let mut r = care.report.clone().unwrap_or_else(|| ubuntu::demo(&target, &self.settings.setup));
-            slint::Timer::single_shot(Duration::from_millis(1200), {
+            care.doing = ubuntu::made_up_progress(&job);
+            slint::Timer::single_shot(Duration::from_millis(if care.doing.is_some() { 6000 } else { 1200 }), {
                 let setup = self.settings.setup.clone();
                 move || {
                     ubuntu::made_up(&mut r, &job, &setup);
@@ -174,7 +198,7 @@ impl App {
         }
         let around = self.around(id, vmid, &target, &job);
         self.rt.spawn(async move {
-            let say = |s: String| push(Cmd::Care(target.clone(), News::Busy(s)));
+            let say = |s: Told| push(Cmd::Care(target.clone(), News::Busy(s)));
             let (done, report) = ubuntu::run(job.clone(), &around, say).await;
             push(Cmd::Care(target, News::Done(job, done, report.map(Box::new))));
         });
@@ -262,9 +286,11 @@ impl App {
         let c = self.care.entry(target.clone()).or_default();
         match news {
             News::Compared(..) => {}
-            News::Busy(s) => c.busy = Some(s),
+            News::Busy(Told::Step(s)) => (c.busy, c.doing) = (Some(s), None),
+            News::Busy(Told::Progress(p)) => c.doing = Some(p),
             News::Done(job, done, report) => {
-                c.busy = None;
+                (c.busy, c.doing) = (None, None);
+                let running = report.as_ref().is_some_and(|r| r.upgrading);
                 let seen = report.clone();
                 if let Some(r) = report {
                     c.report = Some(*r);
@@ -298,6 +324,17 @@ impl App {
                     self.warn(&target);
                 }
                 self.server_done(&target, &done);
+                match &job {
+                    Job::Update if self.updating.is_empty() || done.is_err() => self.tell(&target, &job, &done),
+                    Job::Upgrade(_) => self.tell(&target, &job, &done),
+                    // (Crawlspace was closed while it ran)
+                    Job::Check if running && !self.demo => {
+                        if let Some(s) = self.servers().into_iter().find(|s| s.target == target) {
+                            self.start_job(&s.id, s.vmid, Job::Upgrade(String::new()));
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         self.show_servers();
@@ -314,6 +351,24 @@ impl App {
             }
         }
         self.show_servers();
+    }
+
+    /// A message of Windows when something ends that takes long.
+    fn tell(&self, target: &str, job: &Job, done: &Result<(), String>) {
+        let Some(name) = self.servers().into_iter().find(|s| s.target == target).map(|s| s.name).filter(|_| !self.demo) else { return };
+        let what = if *job == Job::Update { "Update" } else { "Upgrade" };
+        match (done, self.care.get(target).and_then(|c| c.report.as_ref())) {
+            (Err(why), _) => tray::notify(&format!("The {what} of {name} Needs a Look"), why),
+            (Ok(()), Some(r)) => {
+                let mut text = r.last.as_ref().map(|w| w.about(&r.system)).unwrap_or(r.system.clone());
+                let off: Vec<&str> = r.from.iter().filter(|s| s.by_upgrade).map(|s| s.site.as_str()).collect();
+                if *job != Job::Update && !off.is_empty() {
+                    text += &format!(". Still off: {}", off.join(", "));
+                }
+                tray::notify(&format!("The {what} of {name} Is Done"), &format!("{text}."));
+            }
+            _ => {}
+        }
     }
 
     /// Updates all servers, one after another.
@@ -377,6 +432,12 @@ impl App {
                 let d = self.target(&id, vmid).and_then(|t| self.care.get(&t)?.report.as_ref()?.differences(&self.settings.setup).into_iter().nth(i as usize));
                 if let Some(d) = d.filter(|_| self.settings.setup.problem().is_none()) {
                     self.start_job(&id, vmid, Job::Apply(d));
+                }
+            }
+            ServerClick::TurnOn(id, vmid, source) => {
+                let site = self.target(&id, vmid).and_then(|t| self.care.get(&t)?.report.as_ref()?.from.iter().find(|f| f.id == source).map(|f| f.site.clone()));
+                if let Some(site) = site {
+                    self.start_job(&id, vmid, Job::TurnOn(source, site));
                 }
             }
             ServerClick::Mount(id, vmid) => {
@@ -453,6 +514,12 @@ impl App {
     }
 }
 
+/// A time of a server in words, on this PC's clock.
+fn when(at: i64) -> String {
+    let Some(t) = chrono::DateTime::from_timestamp(at, 0).map(|t| t.with_timezone(&chrono::Local)) else { return String::new() };
+    if t.date_naive() == chrono::Local::now().date_naive() { t.format("Today %H:%M").to_string() } else { t.format("%-d %B %H:%M").to_string() }
+}
+
 /// The shares that the user picked for a new machine.
 pub fn picked(w: &New) -> Vec<Share> {
     use slint::Model;
@@ -504,6 +571,7 @@ pub enum ServerClick {
     Change(String, u32),
     Share(String, u32, String, String),
     Apply(String, u32, i32),
+    TurnOn(String, u32, String),
     Mount(String, u32),
     Forget(i32),
     Snapshots(bool),
@@ -524,6 +592,7 @@ pub fn wire(w: &MainWindow) {
     g.on_change(move |id, vmid| send(ServerClick::Change(id.into(), vmid as u32)));
     g.on_share(move |id, vmid, t, a| send(ServerClick::Share(id.into(), vmid as u32, t.into(), a.into())));
     g.on_apply(move |id, vmid, i| send(ServerClick::Apply(id.into(), vmid as u32, i)));
+    g.on_turn_on(move |id, vmid, s| send(ServerClick::TurnOn(id.into(), vmid as u32, s.into())));
     g.on_mount(move |id, vmid| send(ServerClick::Mount(id.into(), vmid as u32)));
     g.on_forget(move |i| send(ServerClick::Forget(i)));
     let weak = w.as_weak();

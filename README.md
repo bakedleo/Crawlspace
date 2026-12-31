@@ -14,7 +14,8 @@ A Windows tray app that looks after the virtual machines on your Proxmox servers
 **Ubuntu servers**
 
 - See what each server lacks of your standard setup, its updates and its mounts, and put that right
-- Upgrade to the next LTS release, after a snapshot
+- Follow updates while they run, and see afterwards what they changed
+- Upgrade to the next LTS release, after a snapshot. Package sources such as Docker's, which Ubuntu turns off for it, are turned on again for the new release
 - Mount, change and remove NFS shares
 - Create or import an SSH key and put it on a server, where your user can then also use sudo without a password
 

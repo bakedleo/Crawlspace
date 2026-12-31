@@ -5,6 +5,8 @@ import { Look, Ic, Page, Gap, Mid, Hint, SectionTitle, SettingCard, RowCard, Ask
 // question: asked before it is removed
 export struct ShareRow { source: string, target: string, state: int, state-text: string, question: string, can-mount: bool }
 export struct DifferenceRow { title: string, change: string }
+// Where packages come from besides Ubuntu.
+export struct SourceRow { id: string, site: string, about: string, state: int, state-text: string, on: bool }
 export struct ServerRow {
     // whole: what stays the same whichever host of a cluster answers
     whole: string, host: string, vmid: int, name: string, details: string, state: int, state-text: string, problem: string,
@@ -15,6 +17,11 @@ export struct ServerRow {
     // the newer release that Ubuntu offers, or ""
     next: string, about-next: string,
     shares: [ShareRow], differences: [DifferenceRow], fstab: string,
+    sources: [SourceRow],
+    // how far updates or an upgrade are, with the last lines of the log, or ""
+    doing: string, log: string,
+    // "Last Update", "Last Upgrade" or "", and what it did
+    last: string, last-about: string, last-kept: string, last-packages: string,
 }
 
 export global Servers {
@@ -28,7 +35,7 @@ export global Servers {
     in-out property <bool> snapshot;
     in property <string> add-message;
     // the opened server, and what is open in it: 0 nothing, 1 the form for a share, 2 fstab,
-    // 3 another share for a folder.
+    // 3 another share for a folder, 4 what the updates do or did.
     // opened is also "add" for a new server, and "setup" for the standard setup
     in-out property <string> opened;
     in-out property <int> inside;
@@ -50,6 +57,7 @@ export global Servers {
     callback upgrade(string, int);
     callback share(string, int, string, string);
     callback apply(string, int, int);
+    callback turn-on(string, int, string);
     callback mount(string, int);
     callback add(string, string) -> bool;
     callback forget(int);
@@ -71,6 +79,8 @@ component ServerPage inherits Page {
         Mid { Button { text: "Check Now"; accessible-label: "Check " + root.r.name; enabled: !root.r.busy; clicked => { Servers.check(root.r.host, root.r.vmid); } } }
         if root.r.action != "": Mid { Button { text: root.r.action; accessible-label: root.r.action + " " + root.r.name; primary: true; enabled: !root.r.busy; clicked => { Servers.act(root.r.host, root.r.vmid); } } }
     }
+    if root.r.doing != "": RowCard { icon: Ic.info; title: "What It Does Now"; sub: "The last lines that the server wrote"; opens: true; open => { Servers.inside = 4; } }
+    if root.r.doing == "" && root.r.last != "": RowCard { icon: Ic.check; title: root.r.last; sub: root.r.last-about; opens: true; open => { Servers.inside = 4; } }
     if root.r.next != "": AskRow {
         icon: Ic.server;
         name: "Ubuntu " + root.r.next;
@@ -117,6 +127,22 @@ component ServerPage inherits Page {
         }
     }
     if root.r.checked: RowCard { icon: Ic.info; title: "fstab"; sub: "The file with all that it mounts, as it is on the server"; opens: true; open => { Servers.inside = 2; } }
+    if root.r.checked && root.r.sources.length > 0: Gap { }
+    if root.r.checked && root.r.sources.length > 0: Heading { text: "Package Sources"; hint: "Besides Ubuntu's own. An upgrade turns them off, and Crawlspace turns them on again"; }
+    if root.r.checked: VerticalLayout {
+        spacing: 6px;
+        for s in root.r.sources: AskRow {
+            icon: Ic.globe;
+            name: s.site;
+            about: s.about;
+            state: s.state;
+            state-text: s.state-text;
+            buttons: 80px;
+            action: s.on ? "" : "Turn On";
+            ready: !root.r.busy;
+            act => { Servers.turn-on(root.r.host, root.r.vmid, s.id); }
+        }
+    }
     if root.r.own: Gap { }
     if root.r.own: EndCard {
         name: "Remove This Server";
@@ -126,6 +152,28 @@ component ServerPage inherits Page {
         question: "Take " + root.r.name + " off this list?";
         act => { Servers.opened = ""; Servers.forget(root.r.vmid); }
     }
+}
+
+component Lines inherits Text {
+    font-family: "Consolas";
+    font-size: 12px;
+    color: Look.text-dim;
+    wrap: word-wrap;
+}
+
+component WorkPage inherits Page {
+    in property <ServerRow> r;
+    of: root.r.name;
+    property <bool> live: root.r.busy || root.r.last == "";
+    title: root.live ? "What It Does Now" : root.r.last;
+    back => { Servers.inside = 0; }
+    if root.live: Hint { text: root.r.doing != "" ? root.r.doing + ". It goes on when you close Crawlspace." : root.r.busy ? root.r.state-text : "It has ended."; }
+    if root.live: Lines { text: root.r.log; }
+    if !root.live: Hint { text: root.r.last-about + "."; }
+    if !root.live && root.r.last-kept != "": Heading { text: "Settings Files That Stayed"; hint: "Somebody changed them, so the new ones are next to them, with .dpkg-dist or .ucf-dist at the end"; }
+    if !root.live && root.r.last-kept != "": Lines { text: root.r.last-kept; }
+    if !root.live && root.r.last-packages != "": Heading { text: "Packages"; }
+    if !root.live && root.r.last-packages != "": Lines { text: root.r.last-packages; }
 }
 
 component MountPage inherits Page {
@@ -241,8 +289,9 @@ export component UbuntuPage inherits Rectangle {
     }
     for r in Servers.rows: Rectangle {
         property <bool> open: Servers.opened == r.whole + "/" + r.vmid;
-        if self.open && (Servers.inside == 0 || !r.checked): ServerPage { r: r; }
+        if self.open && (Servers.inside == 0 || (!r.checked && Servers.inside != 4)): ServerPage { r: r; }
         if self.open && Servers.inside == 1 && r.checked: MountPage { r: r; }
+        if self.open && Servers.inside == 4: WorkPage { r: r; }
         if self.open && Servers.inside == 3 && r.checked: ChangePage { r: r; }
         if self.open && Servers.inside == 2 && r.checked: Page {
             of: r.name;

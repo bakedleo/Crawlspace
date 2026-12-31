@@ -4,6 +4,7 @@ use crate::core::create::{Setup, WRONG_MACHINE};
 use crate::core::ssh::{self, KeyState};
 use crate::core::ubuntu::*;
 use crate::core::watch::Space;
+use crate::core::work::{progress_script, read_progress, Progress, Source, Work};
 use crate::net::create::{talk, Ssh};
 use crate::net::nas::Nas;
 use crate::net::proxmox::{Client, Error};
@@ -14,6 +15,8 @@ use std::time::Duration;
 /// How long the snapshots from before updates are kept, and those from before a new release.
 const KEPT: i64 = 7 * 24 * 3600;
 const KEPT_UPGRADE: i64 = 30 * 24 * 3600;
+/// How often to look how far updates or an upgrade are.
+const LOOK: Duration = Duration::from_secs(5);
 const OURS: &str = "crawlspace-";
 const UPGRADES: &str = "crawlspace-release-";
 
@@ -25,6 +28,8 @@ pub enum Job {
     /// To this release.
     Upgrade(String),
     Apply(Difference),
+    /// Turns on a source of packages, by its id, and what it is called.
+    TurnOn(String, String),
     Add(Share),
     Mount(String),
     Remove(String),
@@ -40,7 +45,9 @@ impl Job {
             Job::Check => "Checking…".into(),
             Job::Update => "Installing updates…".into(),
             Job::Restart => "Restarting…".into(),
+            Job::Upgrade(to) if to.is_empty() => "Upgrading…".into(),
             Job::Upgrade(to) => format!("Upgrading to {to}…"),
+            Job::TurnOn(_, site) => format!("Turning on {site}…"),
             Job::Apply(d) => format!("{}…", d.title()),
             Job::Add(s) => format!("Mounting {}…", s.target()),
             Job::Mount(t) => format!("Mounting {t}…"),
@@ -49,6 +56,15 @@ impl Job {
             Job::Replace(t, _) => format!("Changing {t}…"),
         }
     }
+}
+
+/// What is told while a job runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Told {
+    /// What it does now, in a few words.
+    Step(String),
+    /// How far that is.
+    Progress(Progress),
 }
 
 /// The virtual machine that a server is, for snapshots.
@@ -109,7 +125,7 @@ pub async fn watch(a: &Around) -> Option<Report> {
 }
 
 /// Does the job and checks the server afterwards. The second is what the check found, if it did.
-pub async fn run(job: Job, a: &Around, say: impl Fn(String) + Send + Sync) -> (Result<(), String>, Option<Report>) {
+pub async fn run(job: Job, a: &Around, say: impl Fn(Told) + Send + Sync) -> (Result<(), String>, Option<Report>) {
     let done = match a.watch_out().await {
         // (a check changes nothing)
         Err(why) if job != Job::Check => return (Err(why), None),
@@ -127,7 +143,7 @@ pub async fn run(job: Job, a: &Around, say: impl Fn(String) + Send + Sync) -> (R
         }
     }
     if job != Job::Check {
-        say(Job::Check.busy());
+        say(Told::Step(Job::Check.busy()));
     }
     match check(a).await {
         Ok(mut r) => {
@@ -143,26 +159,28 @@ pub async fn run(job: Job, a: &Around, say: impl Fn(String) + Send + Sync) -> (R
 }
 
 /// Gives back what is good to know about it, or "".
-async fn act(job: &Job, a: &Around, say: &(impl Fn(String) + Send + Sync)) -> Result<String, String> {
+async fn act(job: &Job, a: &Around, say: &(impl Fn(Told) + Send + Sync)) -> Result<String, String> {
     let none = |()| String::new();
     let edit = |new: Option<String>, change, target: &str| new.map(|n| fstab_script(&a.fstab, &n, change, target)).ok_or(why(Some(30)).to_string());
     let script = match job {
         Job::Check => return Ok(String::new()),
         Job::Update => {
             if let (Some(m), true) = (&a.machine, a.snapshot) {
-                say("Taking a snapshot…".into());
+                say(Told::Step("Taking a snapshot…".into()));
                 m.snapshot(false).await?;
             }
-            update_script(false)
+            say(Told::Step(job.busy()));
+            return follow(a, update_script(false, false), say).await.map(none);
         }
         Job::Restart => return restart(a, say, 5).await.map(none),
         Job::Upgrade(to) => return upgrade(a, to, say).await.map(none),
         Job::Apply(d) => d.script(&a.setup),
+        Job::TurnOn(id, _) => source_script(id),
         Job::Add(s) => {
             let script = edit(Some(add(&a.fstab, s)?), Change::Add, &s.target())?;
             // (the share may be made in another way, so the mount shows whether it works)
             if let Some(Err(why)) = allow(a, s, say).await {
-                say(job.busy());
+                say(Told::Step(job.busy()));
                 return root(a, script).await.map(|_| String::new()).map_err(|e| format!("{e} {why}"));
             }
             script
@@ -182,7 +200,7 @@ async fn act(job: &Job, a: &Around, say: &(impl Fn(String) + Send + Sync)) -> Re
             script
         }
     };
-    say(job.busy());
+    say(Told::Step(job.busy()));
     let said = root(a, script).await?;
     Ok(match job {
         Job::Remove(t) => left_over(&said, t).unwrap_or_default(),
@@ -190,10 +208,33 @@ async fn act(job: &Job, a: &Around, say: &(impl Fn(String) + Send + Sync)) -> Re
     })
 }
 
+/// Runs updates, and tells meanwhile how far they are.
+async fn follow(a: &Around, script: String, say: &(impl Fn(Told) + Send + Sync)) -> Result<(), String> {
+    let work = root(a, script);
+    tokio::pin!(work);
+    let look = async {
+        loop {
+            tokio::time::sleep(LOOK).await;
+            if let Some(p) = progress(a, false).await {
+                say(Told::Progress(p));
+            }
+        }
+    };
+    tokio::select! {
+        done = &mut work => done.map(|_| ()),
+        () = look => unreachable!(),
+    }
+}
+
+/// None if there is nothing to tell, which is no problem of the work itself.
+async fn progress(a: &Around, upgrade: bool) -> Option<Progress> {
+    read_progress(&root(a, progress_script(upgrade)).await.ok()?, upgrade)
+}
+
 /// Lets the server use a share of a TrueNAS that is connected here. None: it is of another one.
-async fn allow(a: &Around, s: &crate::core::ubuntu::Share, say: &(impl Fn(String) + Send + Sync)) -> Option<Result<(), String>> {
+async fn allow(a: &Around, s: &crate::core::ubuntu::Share, say: &(impl Fn(Told) + Send + Sync)) -> Option<Result<(), String>> {
     let nas = a.nas.as_ref()?;
-    say("Asking the TrueNAS to let it in…".into());
+    say(Told::Step("Asking the TrueNAS to let it in…".into()));
     Some(nas.allow(&s.path, a.target.split('@').nth(1).unwrap_or_default(), !s.read_only).await)
 }
 
@@ -214,8 +255,13 @@ async fn root(a: &Around, script: String) -> Result<String, String> {
 }
 
 async fn check(a: &Around) -> Result<Report, String> {
-    let text = root(a, check_script(&a.setup.packages)).await?;
-    let r = read_report(&text).ok_or("The server gave an answer that Crawlspace does not understand.")?;
+    let look = || async { read_report(&root(a, check_script(&a.setup.packages)).await?).ok_or("The server gave an answer that Crawlspace does not understand.".to_string()) };
+    let mut r = look().await?;
+    // (an upgrade turned them off, also one before this version of Crawlspace. One that had nothing
+    // for the new release may have it by now)
+    if !r.upgrading && r.from.iter().any(|s| s.by_upgrade) && !turn_back(a).await.is_empty() {
+        r = look().await?;
+    }
     if let Some(m) = &a.machine {
         // (one that can't be removed now goes next time)
         if let Err(e) = m.tidy(chrono::Utc::now().timestamp()).await {
@@ -225,8 +271,19 @@ async fn check(a: &Around) -> Result<Report, String> {
     Ok(r)
 }
 
-async fn restart(a: &Around, say: &(impl Fn(String) + Send + Sync), minutes: u64) -> Result<(), String> {
-    say(Job::Restart.busy());
+/// Turns the sources that an upgrade turned off on again, and gives back which ones that worked for.
+async fn turn_back(a: &Around) -> Vec<String> {
+    match root(a, back_script()).await {
+        Ok(said) => said.lines().filter_map(|l| l.strip_prefix("back=")).map(str::to_string).inspect(|s| log::info!("{}: {s} is on again", a.target)).collect(),
+        Err(why) => {
+            log::warn!("{}: sources: {why}", a.target);
+            vec![]
+        }
+    }
+}
+
+async fn restart(a: &Around, say: &(impl Fn(Told) + Send + Sync), minutes: u64) -> Result<(), String> {
+    say(Told::Step(Job::Restart.busy()));
     let started = || talk(&a.ssh, ssh::run_args(&a.target, "cat /proc/sys/kernel/random/boot_id"), String::new());
     let before = started().await?;
     if before.code != Some(0) {
@@ -244,32 +301,45 @@ async fn restart(a: &Around, say: &(impl Fn(String) + Send + Sync), minutes: u64
 }
 
 /// To the next release: a snapshot, all updates, Ubuntu's own upgrade, and a restart.
-async fn upgrade(a: &Around, to: &str, say: &(impl Fn(String) + Send + Sync)) -> Result<(), String> {
+async fn upgrade(a: &Around, to: &str, say: &(impl Fn(Told) + Send + Sync)) -> Result<(), String> {
     let state = || async { read_upgrade(&root(a, UPGRADE_STATE.into()).await?).ok_or("The server gave an answer that Crawlspace does not understand.".to_string()) };
     let mut before = state().await?;
     // (one that runs already is only followed)
-    if !before.running {
+    if to.is_empty() && !before.running {
+        // (it was only to be followed, and just ended)
+        return Ok(());
+    }
+    if before.running {
+        if !before.was.is_empty() {
+            before.release = before.was.clone();
+        }
+    } else {
         if let (Some(m), true) = (&a.machine, a.snapshot) {
-            say("Taking a snapshot…".into());
+            say(Told::Step("Taking a snapshot…".into()));
             m.snapshot(true).await?;
         }
-        say(Job::Update.busy());
-        root(a, update_script(true)).await?;
+        say(Told::Step(Job::Update.busy()));
+        follow(a, update_script(true, false), say).await?;
         before = state().await?;
         if before.restart {
             restart(a, say, 10).await?;
         }
-        root(a, UPGRADE.into()).await?;
+        root(a, upgrade_script()).await?;
     }
-    say(Job::Upgrade(to.into()).busy());
+    say(Told::Step(Job::Upgrade(to.into()).busy()));
     let start = tokio::time::Instant::now();
     let mut heard = start;
     let end = loop {
-        tokio::time::sleep(Duration::from_secs(20)).await;
+        tokio::time::sleep(LOOK).await;
         // (SSH and sudo are replaced on the way, so both may fail for a while)
         match state().await {
             Ok(u) if !u.running => break u,
-            Ok(_) => heard = tokio::time::Instant::now(),
+            Ok(_) => {
+                heard = tokio::time::Instant::now();
+                if let Some(p) = progress(a, true).await {
+                    say(Told::Progress(p));
+                }
+            }
             Err(why) if heard.elapsed() > Duration::from_secs(20 * 60) => return Err(format!("The server has not answered for 20 minutes during the upgrade. {why} Open Console shows what it does.")),
             Err(_) => {}
         }
@@ -278,6 +348,14 @@ async fn upgrade(a: &Around, to: &str, say: &(impl Fn(String) + Send + Sync)) ->
         }
     };
     if end.code == Some(0) && end.release != before.release {
+        say(Told::Step("Turning sources on again…".into()));
+        if !turn_back(a).await.is_empty() {
+            // (so that their programs are the ones for the new release)
+            say(Told::Step(Job::Update.busy()));
+            if let Err(why) = follow(a, update_script(false, true), say).await {
+                log::warn!("{}: updates after the upgrade: {why}", a.target);
+            }
+        }
         return restart(a, say, 10).await;
     }
     log::warn!("{}: upgrade ended with {:?} at {}", a.target, end.code, end.release);
@@ -346,6 +424,11 @@ pub fn demo(target: &str, setup: &Setup) -> Report {
         }
         (r.auto, r.unused) = (false, 30 << 30);
         (r.system, r.next) = ("Ubuntu 24.04.3 LTS".into(), "26.04.1 LTS".into());
+        r.from = vec![
+            Source { id: "a1".into(), site: "download.docker.com/linux/ubuntu".into(), suites: "noble".into(), on: true, by_upgrade: false },
+            Source { id: "a2".into(), site: "packages.example.com/apt".into(), suites: "noble".into(), on: false, by_upgrade: false },
+        ];
+        r.sources = vec!["download.docker.com/linux/ubuntu".into()];
         r.drives = vec![Space { name: "/".into(), used: 24 << 30, total: 60 << 30 }];
     } else {
         (r.updates, r.security, r.restart) = (Some(0), 0, target.contains("web"));
@@ -354,15 +437,45 @@ pub fn demo(target: &str, setup: &Setup) -> Report {
     r
 }
 
+/// The demo: how far a job is after a while.
+pub fn made_up_progress(job: &Job) -> Option<Progress> {
+    matches!(job, Job::Update | Job::Upgrade(_)).then(|| Progress {
+        step: "Installing 23 packages, 45% done. Now openssh-server".into(),
+        lines: "Unpacking openssh-server (1:9.6p1-3ubuntu13.14) over (1:9.6p1-3ubuntu13.13) ...\nSetting up curl (8.5.0-2ubuntu10.7) ...\nSetting up openssh-server (1:9.6p1-3ubuntu13.14) ...".into(),
+    })
+}
+
+fn made_up_work(upgrade: bool) -> Work {
+    let end = chrono::Utc::now().timestamp();
+    let two = |a: &str, b: &str| (a.to_string(), b.to_string());
+    Work {
+        upgrade,
+        was: if upgrade { "24.04".into() } else { String::new() },
+        start: end - if upgrade { 1860 } else { 130 },
+        end,
+        changed: [("curl", "8.5.0-2ubuntu10.6", "8.5.0-2ubuntu10.7"), ("openssh-server", "1:9.6p1-3ubuntu13.13", "1:9.6p1-3ubuntu13.14")].iter().map(|(n, a, b)| (n.to_string(), a.to_string(), b.to_string())).collect(),
+        new: vec![two("linux-image-6.8.0-91-generic", "6.8.0-91.92")],
+        gone: if upgrade { vec![two("python3.12", "3.12.3-1ubuntu0.8")] } else { vec![] },
+        kept: if upgrade { vec!["/etc/ssh/sshd_config".into()] } else { vec![] },
+        ..Default::default()
+    }
+}
+
 /// The demo: what the job would leave behind.
 pub fn made_up(r: &mut Report, job: &Job, setup: &Setup) {
     match job {
         Job::Check => {}
-        Job::Update => (r.updates, r.security, r.restart) = (Some(0), 0, true),
+        Job::Update => {
+            (r.updates, r.security, r.restart) = (Some(0), 0, true);
+            r.last = Some(made_up_work(false));
+        }
+        Job::TurnOn(id, _) => r.from.iter_mut().filter(|s| s.id == *id).for_each(|s| s.on = true),
         Job::Restart => r.restart = false,
         Job::Upgrade(to) => {
             (r.system, r.updates, r.security, r.restart) = (format!("Ubuntu {to}"), Some(0), 0, false);
             r.next.clear();
+            r.last = Some(made_up_work(true));
+            r.from.iter_mut().filter(|s| s.on).for_each(|s| s.suites = "resolute".into());
         }
         Job::Apply(Difference::GuestAgent) => r.agent = true,
         Job::Apply(Difference::NfsSupport) => r.nfs = true,
@@ -478,6 +591,8 @@ mod tests {
     /// A server on its way to the next release, by the scripts that it gets.
     struct Upgrading {
         end: &'static str,
+        /// There is one that the upgrade turned off.
+        sources: Mutex<bool>,
         asked: Mutex<u32>,
         boots: Mutex<u32>,
         ran: Mutex<Vec<&'static str>>,
@@ -505,12 +620,19 @@ mod tests {
                     _ => said(0, self.end.into()),
                 };
             }
+            if input == back_script() {
+                step("sources");
+                return said(0, if std::mem::take(&mut *self.sources.lock().unwrap()) { "back=x.example/deb\n".into() } else { String::new() });
+            }
+            if input == update_script(false, true) {
+                step("their updates");
+            }
             if input.contains("systemctl reboot") {
                 step("restart");
                 *self.boots.lock().unwrap() += 1;
-            } else if input == UPGRADE {
+            } else if input == upgrade_script() {
                 step("upgrade");
-            } else if input.contains("dist-upgrade'") {
+            } else if input.contains("dist-upgrade; }") {
                 step("updates");
             }
             said(0, String::new())
@@ -522,7 +644,11 @@ mod tests {
     }
 
     async fn upgraded(end: &'static str) -> (String, Vec<&'static str>) {
-        let shell = Arc::new(Upgrading { end, asked: Mutex::new(0), boots: Mutex::new(0), ran: Mutex::default() });
+        upgraded_from(end, false).await
+    }
+
+    async fn upgraded_from(end: &'static str, sources: bool) -> (String, Vec<&'static str>) {
+        let shell = Arc::new(Upgrading { end, sources: Mutex::new(sources), asked: Mutex::new(0), boots: Mutex::new(0), ran: Mutex::default() });
         let a = Around { target: "alex@x".into(), setup: Setup::default(), fstab: String::new(), machine: None, snapshot: true, mounted: vec!["/mnt/b".into()], nas: None, ssh: shell.clone(), guard: Default::default() };
         let (done, _) = run(Job::Upgrade("26.04.1 LTS".into()), &a, |_| {}).await;
         let ran = shell.ran.lock().unwrap().clone();
@@ -532,8 +658,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn upgrades_to_the_next_release() {
         let (why, ran) = upgraded("release=26.04\nstate=0\nerror=\nend=1\n").await;
-        assert_eq!(ran, ["updates", "restart", "upgrade", "restart"]);
+        assert_eq!(ran, ["updates", "restart", "upgrade", "sources", "restart"]);
         assert_eq!(why, "The upgrade is done, but /mnt/b did not come back. Press Mount below.");
+        let (_, ran) = upgraded_from("release=26.04\nstate=0\nerror=\nend=1\n", true).await;
+        assert_eq!(ran, ["updates", "restart", "upgrade", "sources", "their updates", "restart"]);
         let (why, ran) = upgraded("release=24.04\nstate=1\nerror=2026-12-31 10:00:00,1 ERROR Not enough free disk space\nend=1\n").await;
         assert_eq!((why.as_str(), ran.len()), ("The upgrade stopped, and the server is still on 24.04. Ubuntu says: Not enough free disk space.", 3));
         let (why, _) = upgraded("release=26.04\nstate=1\nerror=\nend=1\n").await;

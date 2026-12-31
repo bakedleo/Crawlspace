@@ -132,9 +132,13 @@ fn servers(g: &Servers) {
         share("truenas.home.arpa:/mnt/tank/videos, by NFS", "/mnt/videos", 0, "Mounted", false),
         share("old-nas.home.arpa:/volume1/video, by NFS. Not added by Crawlspace", "/mnt/old-nas", 2, "Not mounted", true),
     ];
+    let sources = vec![
+        SourceRow { id: "1".into(), site: "download.docker.com/linux/ubuntu".into(), about: "noble. Its updates come with the others".into(), state: 0, state_text: "On".into(), on: true },
+        SourceRow { id: "2".into(), site: "packages.example.com/apt".into(), about: "noble. The upgrade turned it off, and it could not be turned on for this release yet. Each check tries again".into(), state: 1, state_text: "Off".into(), on: false },
+    ];
     let differences = vec![DifferenceRow { title: "Time zone".into(), change: "Etc/UTC becomes Europe/Amsterdam".into() }];
     g.set_rows(ModelRc::new(VecModel::from(vec![
-        ServerRow { shares: ModelRc::new(VecModel::from(shares)), differences: ModelRc::new(VecModel::from(differences)), next: "26.04.1 LTS".into(), about_next: "First a snapshot, then all updates. It takes up to an hour and ends with a restart. Settings files that somebody changed stay, and programs that are not from Ubuntu may need attention afterwards".into(), ..row(101, "media-server", "Ubuntu 24.04.3 LTS. 12 updates, 3 of them for security. Checked 21:05", 1, "Updates", "Update Now") },
+        ServerRow { shares: ModelRc::new(VecModel::from(shares)), differences: ModelRc::new(VecModel::from(differences)), next: "26.04.1 LTS".into(), about_next: "First a snapshot, then all updates. It takes up to an hour and ends with a restart. Settings files that somebody changed stay. Ubuntu turns off the sources that are not its own: download.docker.com/linux/ubuntu. Crawlspace turns each one on again afterwards, if it has something for the new release".into(), sources: ModelRc::new(VecModel::from(sources)), last: "Last Update".into(), last_about: "Today 15:20, took 4 minutes. 23 packages updated, 1 new. 1 changed settings file kept".into(), last_kept: "/etc/ssh/sshd_config".into(), last_packages: "New\nlinux-image-6.8.0-91-generic  6.8.0-91.92\n\nUpdated\ncurl  8.5.0-2ubuntu10.6 to 8.5.0-2ubuntu10.7\nopenssh-server  1:9.6p1-3ubuntu13.13 to 1:9.6p1-3ubuntu13.14".into(), ..row(101, "media-server", "Ubuntu 24.04.3 LTS. 12 updates, 3 of them for security. Checked 21:05", 1, "Updates", "Update Now") },
         row(102, "web", "Ubuntu 24.04.3 LTS. No updates. Checked 21:05", 0, "Up to date", ""),
         ServerRow { own: true, checked: false, ..row(0, "garage-pi", "alex@garage-pi.home.arpa. Not on Proxmox", 3, "Not checked", "") },
     ])));
@@ -367,6 +371,8 @@ fn main() {
             ("about", 5, &hosts, "", 0, 1040, 760),
             ("ubuntu-servers", 6, &hosts, "", 0, 1040, 760),
             ("ubuntu-server", 6, &hosts, "", 0, 1040, 760),
+            ("ubuntu-work", 6, &hosts, "", 0, 1040, 600),
+            ("ubuntu-now", 6, &hosts, "", 0, 1040, 600),
             ("ubuntu-change", 6, &hosts, "", 0, 1040, 600),
             ("ubuntu-mount", 6, &hosts, "", 0, 1040, 600),
             ("ubuntu-add", 6, &hosts, "", 0, 1040, 480),
@@ -425,8 +431,13 @@ fn main() {
             w.set_pattern_hint(view::pattern_hint(&pattern).into());
             view::unifi(&w, ["connections", "connections-problem", "connections-small", "edit-unifi", "machine-unifi", "machine-name-held"].contains(&name).then_some("unifi.home.arpa"), Some(&Ok(())));
             servers(&w.global::<Servers>());
-            w.global::<Servers>().set_opened(match name { "ubuntu-server" | "ubuntu-mount" | "ubuntu-change" => "attic/101", "ubuntu-add" => "add", "ubuntu-setup" => "setup", _ => "" }.into());
-            w.global::<Servers>().set_inside(match name { "ubuntu-mount" => 1, "ubuntu-change" => 3, _ => 0 });
+            w.global::<Servers>().set_opened(match name { "ubuntu-server" | "ubuntu-mount" | "ubuntu-change" | "ubuntu-work" | "ubuntu-now" => "attic/101", "ubuntu-add" => "add", "ubuntu-setup" => "setup", _ => "" }.into());
+            w.global::<Servers>().set_inside(match name { "ubuntu-mount" => 1, "ubuntu-work" | "ubuntu-now" => 4, "ubuntu-change" => 3, _ => 0 });
+            if name == "ubuntu-now" {
+                let rows = w.global::<Servers>().get_rows();
+                let r = ServerRow { busy: true, state: 1, state_text: "Installing updates…".into(), doing: "Installing 23 packages, 45% done. Now openssh-server".into(), log: "Unpacking openssh-server (1:9.6p1-3ubuntu13.14) over (1:9.6p1-3ubuntu13.13) ...\nSetting up curl (8.5.0-2ubuntu10.7) ...\nSetting up openssh-server (1:9.6p1-3ubuntu13.14) ...".into(), ..rows.row_data(0).unwrap() };
+                rows.set_row_data(0, r);
+            }
             if name == "ubuntu-change" {
                 let g = w.global::<Servers>();
                 g.set_changing("/mnt/old-nas".into());

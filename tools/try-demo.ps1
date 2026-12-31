@@ -156,8 +156,13 @@ try {
   Start-Sleep 2
   Shot "6-ubuntu-servers"
   Press "Update Now media-server"
-  [void](Find "Restart media-server" 80)
   Press "Open media-server"
+  Press "Open What It Does Now"
+  Shot "6-ubuntu-server-now"
+  [void](Find "Packages" 80)    # the same page then says what was done
+  Shot "6-ubuntu-server-done"
+  Press "Back"
+  [void](Find "Restart media-server")
   Shot "6-ubuntu-server"
   Press "Mount a Share"
   Fill "NAS" "truenas.home.arpa"
@@ -178,6 +183,11 @@ try {
   Press "Upgrade media-server"
   Press "Upgrade"               # asked once more
   Gone "Upgrade media-server"
+  [void](Find "Open Last Upgrade")
+  Scroll "Crawlspace" -40 264
+  Press "Turn On packages.example.com/apt"
+  Gone "Turn On packages.example.com/apt"
+  Shot "6-ubuntu-server-sources"
   Press "Shares"
   Shot "6-shares"
   Press "Open archive"

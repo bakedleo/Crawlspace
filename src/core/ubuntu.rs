@@ -4,6 +4,7 @@
 use crate::core::create::Setup;
 use crate::core::ssh::valid_host;
 use crate::core::watch::Space;
+use crate::core::work::{self, Source, Work};
 use base64::Engine;
 
 const MARK: &str = "# Crawlspace:";
@@ -54,6 +55,10 @@ pub struct Report {
     /// Where packages come from that are not Ubuntu's own, and which of them don't answer.
     pub sources: Vec<String>,
     pub dead: Vec<String>,
+    /// The same ones and those that are off, one by one.
+    pub from: Vec<Source>,
+    /// What the last updates or upgrade by Crawlspace did.
+    pub last: Option<Work>,
     /// It is on its way there now.
     pub upgrading: bool,
     pub security: u32,
@@ -122,9 +127,14 @@ root=$(findmnt -no SOURCE /)
 if command -v lvs >/dev/null && group=$(lvs --noheadings -o vg_name "$root" 2>/dev/null); then
   echo "unused=$(vgs --noheadings --nosuffix --units b -o vg_free $group 2>/dev/null | tr -d ' ')"
 fi
+[ -e /var/lib/crawlspace/last ] && sed 's/^/last./' /var/lib/crawlspace/last
+[ "$ID" = ubuntu ] && {
+@SOURCES@
+}
 @WATCH@echo end=1
 } </dev/null
 "#
+    .replace("@SOURCES@", &sources("list"))
     .replace("@PACKAGES@", &packages.join(" "))
     .replace("@WATCH@", &format!("{MOUNTED}\n{WATCH}"))
 }
@@ -162,6 +172,8 @@ pub fn read_report(text: &str) -> Option<Report> {
             "next" => r.next = v.chars().filter(|c| c.is_ascii_alphanumeric() || " .".contains(*c)).take(30).collect(),
             "source" => r.sources.push(v.into()),
             "dead" => r.dead.push(v.into()),
+            "from" => r.from.extend(Source::read(v)),
+            k if k.starts_with("last.") => r.last.get_or_insert_with(Work::default).read(&k[5..], v),
             "upgrading" => r.upgrading = true,
             "stale" => r.stale = true,
             "restart" => r.restart = true,
@@ -233,7 +245,7 @@ impl Report {
         };
         let others = match &self.sources[..] {
             [] => String::new(),
-            all => format!(". Ubuntu turns off the sources that are not its own: {}. Their programs stay as they are, without updates until you turn the sources on again for the new release", all.join(", ")),
+            all => format!(". Ubuntu turns off the sources that are not its own: {}. Crawlspace turns each one on again afterwards, if it has something for the new release", all.join(", ")),
         };
         format!("{first} It takes up to an hour and ends with a restart. Settings files that somebody changed stay{others}")
     }
@@ -314,40 +326,79 @@ impl Difference {
 
 pub const UPDATE_RUNS: i32 = 40;
 
+/// Runs sources.py on the server. Its arguments are fixed words, an id and a shell variable.
+fn sources(what: &str) -> String {
+    format!("python3 -I - {what} <<'CRAWLSPACE'\n{}CRAWLSPACE", include_str!("sources.py"))
+}
+
+/// Turns the sources that an upgrade turned off on again, where they have something for this release.
+pub fn back_script() -> String {
+    format!("{{\n. /etc/os-release\n[ \"$ID\" = ubuntu ] || exit 0\n{}\n}}\n", sources("back \"$VERSION_CODENAME\""))
+}
+
+/// Turns one source on again. The codes for `why` come from sources.py.
+pub fn source_script(id: &str) -> String {
+    let id: String = id.chars().filter(char::is_ascii_hexdigit).collect();
+    format!("{{\n. /etc/os-release\nexec >&2\n{}\n}}\n", sources(&format!("on '{id}' \"$VERSION_CODENAME\"")))
+}
+
 /// Installs all updates. systemd runs them, so that they also end well when the connection or
 /// the PC goes away in between.
 /// `full`: also those that remove another package, which the next release asks for.
-pub fn update_script(full: bool) -> String {
+/// `after`: they belong to the upgrade that was just done, and to what is told about it.
+pub fn update_script(full: bool, after: bool) -> String {
     r#"{
 systemctl is-active -q crawlspace-update && exit 40
-systemd-run -q --unit=crawlspace-update --collect --wait --setenv=DEBIAN_FRONTEND=noninteractive /bin/sh -c '
+systemctl is-active -q crawlspace-upgrade && exit 40
+job=/var/lib/crawlspace/job.sh; mkdir -p /var/lib/crawlspace
+(umask 077; cat >$job) <<'JOB'
+  @BEGIN@
   apt="apt-get -q -y -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=4 -o DPkg::Lock::Timeout=900 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
-  $apt update; $apt @HOW@'
+  { $apt update; $apt @HOW@; } >/var/log/crawlspace-update.log 2>&1
+  code=$?
+  @END@
+  exit $code
+JOB
+systemd-run -q --unit=crawlspace-update --collect --wait --setenv=DEBIAN_FRONTEND=noninteractive --setenv=LC_ALL=C.UTF-8 /bin/bash $job
 r=$?
-[ $r = 0 ] || journalctl -q -u crawlspace-update -n 25 -o cat --no-pager >&2
+[ $r = 0 ] || tail -n 25 /var/log/crawlspace-update.log >&2
 exit $r
 } </dev/null
 "#
+    .replace("@BEGIN@", if after { work::GO_ON } else { work::BEGIN })
+    .replace("@END@", work::END)
     .replace("@HOW@", if full { "dist-upgrade" } else { "--with-new-pkgs upgrade" })
 }
 
 /// Starts Ubuntu's own upgrade to the next release and comes back at once. How it ended is in a
 /// file, as the connection can drop meanwhile. (needrestart would restart it halfway.)
-pub const UPGRADE: &str = r#"{
+pub fn upgrade_script() -> String {
+    r#"{
 systemctl is-active -q crawlspace-upgrade && exit 0
 systemctl is-active -q crawlspace-update && exit 40
 command -v do-release-upgrade >/dev/null || exit 41
 rm -f /var/lib/crawlspace-upgrade
-systemd-run -q --unit=crawlspace-upgrade --collect --setenv=HOME=/root --setenv=LC_ALL=C.UTF-8 --setenv=DEBIAN_FRONTEND=noninteractive --setenv=NEEDRESTART_SUSPEND=1 /bin/sh -c '
+job=/var/lib/crawlspace/job.sh; mkdir -p /var/lib/crawlspace
+(umask 077; cat >$job) <<'JOB'
+  @BEGIN@
+  echo kind=upgrade >>$d/doing
+  (. /etc/os-release; echo "was=$VERSION_ID" >>$d/doing; echo $VERSION_ID >$d/was)
   do-release-upgrade -f DistUpgradeViewNonInteractive -m server >/var/log/crawlspace-upgrade.log 2>&1
-  echo $? >/var/lib/crawlspace-upgrade' || exit 1
+  code=$?
+  @END@
+  echo $code >/var/lib/crawlspace-upgrade
+JOB
+systemd-run -q --unit=crawlspace-upgrade --collect --setenv=HOME=/root --setenv=LC_ALL=C.UTF-8 --setenv=PYTHONUNBUFFERED=1 --setenv=DEBIAN_FRONTEND=noninteractive --setenv=NEEDRESTART_SUSPEND=1 /bin/bash $job || exit 1
 } </dev/null
-"#;
+"#
+    .replace("@BEGIN@", work::GO_ON)
+    .replace("@END@", work::END)
+}
 
 /// How far it is, and which release this is.
 pub const UPGRADE_STATE: &str = r#"{
 . /etc/os-release; echo "release=$VERSION_ID"
-if systemctl is-active -q crawlspace-upgrade; then echo state=on
+if systemctl is-active -q crawlspace-upgrade; then echo state=on; echo "was=$(cat /var/lib/crawlspace/was 2>/dev/null)"
 elif [ -e /var/lib/crawlspace-upgrade ]; then echo "state=$(cat /var/lib/crawlspace-upgrade)"
 else echo state=gone; fi
 [ -e /var/run/reboot-required ] && echo restart=1
@@ -359,6 +410,8 @@ echo end=1
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Upgrade {
     pub release: String,
+    /// The release that a running upgrade started from, if it is known.
+    pub was: String,
     pub running: bool,
     /// How it ended. None: it did not say.
     pub code: Option<i32>,
@@ -372,6 +425,7 @@ pub fn read_upgrade(text: &str) -> Option<Upgrade> {
     for (k, v) in text.lines().filter_map(|l| l.split_once('=')) {
         match k {
             "release" => u.release = v.trim().into(),
+            "was" => u.was = v.trim().into(),
             "state" => (u.running, u.code) = (v == "on", v.trim().parse().ok()),
             "restart" => u.restart = true,
             // ("2026-12-31 10:00:00,123 ERROR what is wrong")
@@ -688,6 +742,9 @@ pub fn why(code: Option<i32>) -> &'static str {
         Some(36) => "The NAS did not give the new share, so the old one is back. Check that the NAS allows this server.",
         Some(37) => "The NAS did not give the new share. The old line is back in fstab, but that share could not be mounted again either.",
         Some(39) => "Its line is back in fstab, but the share could not be mounted. Press Mount on the page of the server.",
+        Some(42) => "It has nothing for this release of Ubuntu yet, so it stays off.",
+        Some(43) => "The list of sources changed in the meantime. Press Check Now and try again.",
+        Some(44) => "Its key does not fit any more, so it stays off. The website of the program says how to add the source again.",
         Some(38) => "This server may not look into the new share.",
         _ => "It did not work. Logs on the About page say why.",
     }

@@ -17,6 +17,7 @@ pub mod core {
     pub mod ubuntu;
     pub mod update;
     pub mod watch;
+    pub mod work;
 }
 
 pub mod net {
