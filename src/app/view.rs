@@ -110,6 +110,11 @@ pub fn own_row(i: usize, name: &str, address: &str, k: Known) -> MachineRow {
     know(MachineRow { state: Dot::Good as i32, ..r }, k)
 }
 
+/// For the check box of a heading: there is something below it, and all of it is picked.
+pub fn all_picked(mut each: impl Iterator<Item = bool>) -> bool {
+    each.next().is_some_and(|first| first && each.all(|p| p))
+}
+
 fn host_row(h: &Host, p: Part, known: &impl Fn(&Host, &Machine) -> Known) -> HostRow {
     let machines = p.machines.iter().map(|m| {
         let (dot, text) = h.state(m);
@@ -136,11 +141,14 @@ fn host_row(h: &Host, p: Part, known: &impl Fn(&Host, &Machine) -> Known) -> Hos
         };
         know(row, known(h, m))
     });
+    let machines: Vec<MachineRow> = machines.collect();
     HostRow {
+        picked: all_picked(machines.iter().filter(|m| m.usable).map(|m| m.picked)),
+        can_pick: machines.iter().any(|m| m.usable),
         id: h.id.as_str().into(),
         whole: h.whole().into(),
         note: p.note.into(),
-        machines: ModelRc::new(VecModel::from(machines.collect::<Vec<_>>())),
+        machines: ModelRc::new(VecModel::from(machines)),
         name: p.title.into(),
         ssh: p.ssh.into(),
         summary: p.summary.into(),
@@ -349,7 +357,10 @@ pub fn nas_row(address: &str, r: Option<&Reading>, problem: &str, busy: bool, ab
         DatasetRow { id: d.id.as_str().into(), name: d.name().into(), details: parts.join(". ").into(), state: dot as i32, state_text: text.into(), locked, working: a.working, picked: a.picked }
     };
     let datasets: Vec<DatasetRow> = r.map(|r| r.datasets.iter().map(|d| row(r, d)).collect()).unwrap_or_default();
+    let can = |d: &&DatasetRow| !busy && !d.locked && !d.working;
     NasRow {
+        picked: all_picked(datasets.iter().filter(can).map(|d| d.picked)),
+        can_pick: datasets.iter().any(|d| can(&d)),
         address: address.into(),
         details: r.map_or("TrueNAS".into(), |r| format!("TrueNAS {}{}", r.version, if r.datasets.is_empty() && r.copies.is_empty() { ". It has no dataset yet" } else { "" })).into(),
         state: dot as i32,

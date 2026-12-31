@@ -514,9 +514,16 @@ export component Heading inherits HorizontalLayout {
     // for screen readers, such as "Add a Group"
     in property <string> label: root.add;
     in property <bool> ready: true;
+    // while the list is one to pick from: a check box for all of it
+    in property <bool> selecting;
+    in property <bool> picked;
+    in property <bool> can-pick: true;
+    callback pick(bool);
     callback act();
     min-height: 40px;
     spacing: 8px;
+    // (above the check boxes of the cards, and as far from the text as there)
+    if root.selecting: HorizontalLayout { padding-left: 18px; padding-right: 8px; Tick { label: "All of " + root.text; on: root.picked; enabled: root.can-pick; switched(on) => { root.pick(on); } } }
     VerticalLayout {
         horizontal-stretch: 1;
         alignment: center;
@@ -533,13 +540,15 @@ export component Heading inherits HorizontalLayout {
 export component WhoList inherits VerticalLayout {
     in property <[WhoRow]> rows;
     in property <bool> many;
+    // with several: the first choice, that leaves each as it is
+    in property <string> keep: "Don\u{2019}t Change";
     // for screen readers, such as " in photos"
     in property <string> of;
     in property <bool> enabled: true;
     callback level(string, int);
     spacing: 6px;
     for r in root.rows: VerticalLayout {
-        if r.by == "": SettingCard { icon: Ic.kind(r.kind); title: r.name; description: r.details; control-width: 200px; fill: true; ComboBox { accessible-label: r.name + root.of; enabled: root.enabled; model: root.many ? ["Don\u{2019}t Change", "No Access", "Read Only", "Read and Change"] : ["No Access", "Read Only", "Read and Change"]; current-index: r.level; selected => { root.level(r.key, self.current-index); } } }
+        if r.by == "": SettingCard { icon: Ic.kind(r.kind); title: r.name; description: r.details; control-width: 200px; fill: true; ComboBox { accessible-label: r.name + root.of; enabled: root.enabled; model: root.many ? [root.keep, "No Access", "Read Only", "Read and Change"] : ["No Access", "Read Only", "Read and Change"]; current-index: r.level; selected => { root.level(r.key, self.current-index); } } }
         if r.by != "": RowCard { icon: Ic.kind(r.kind); title: r.name; sub: r.details; state: 3; state-text: r.by; state-width: 184px; }
     }
 }

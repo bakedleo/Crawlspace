@@ -285,7 +285,25 @@ try {
   [void](Find "SMB for 2 Datasets")
   Shot "6-shares-several"
   Press "Back"
+  Press "Select"                # all of one TrueNAS, and people for all of them
+  Press "All of truenas.home.arpa"
+  Press "All of truenas.home.arpa"       # and none again
+  [void](Find "Pick the datasets that you want to change together.")
+  Press "archive"
+  Press "audio"
+  Press "Reset Permissions Selected"
+  [void](Find "Nobody can open archive from Windows then. Press Add to let somebody in.")
+  Press "Add People"
+  Press "alex"
+  Press "Add People"
+  [void](Find "alex in 2 Datasets")
+  Gone "Nobody can open archive from Windows then. Press Add to let somebody in."
+  Shot "6-shares-reset-several"
+  Press "Reset the Permissions of 2 Datasets"
+  [void](Find "The permissions of archive and audio are reset. TrueNAS has a snapshot from before, with crawlspace-before in its name." 40)
+  Press "OK"
   Press "Open archive"
+  [void](Find "alex in archive")
   Reach "Open Reset Permissions"
   Press "Open Reset Permissions"
   Shot "6-shares-reset"

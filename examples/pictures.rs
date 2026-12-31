@@ -298,7 +298,7 @@ fn truenas(g: &Shares, name: &str) {
         g.set_servers_hint("Where it is mounted, at /mnt/audio".into());
         g.set_options_text("Only the servers above can connect. What they write belongs to media".into());
         g.set_reset_title("audio".into());
-        g.set_reset_who("family and media-server can change it, guests can read it. Everybody else loses access".into());
+        g.set_reset_servers("They keep what they can do now. media-server can change it".into());
         let levels: Vec<(Who, String, Level)> = all["truenas.home.arpa"].people("/mnt/tank/audio").into_iter().map(|(w, n, l)| { let l = if n == "guests" { Level::Read } else { l }; (w, n, l) }).collect();
         let (rows, adds) = view::who(&all, "truenas.home.arpa", "/mnt/tank/audio", &levels, |_, l| l != Level::None);
         g.set_people(list(rows));
@@ -313,6 +313,17 @@ fn truenas(g: &Shares, name: &str) {
         }
         "shares-options" => open(3),
         "shares-reset" => open(4),
+        "shares-reset-many" => {
+            open(4);
+            g.set_many(true);
+            g.set_straight(true);
+            g.set_opened("many".into());
+            g.set_title("19 Datasets".into());
+            g.set_reset_title("archive, audio, books and 16 more".into());
+            g.set_reset_nobody(crawlspace::core::accounts::nobody(&["archive", "books", "music"], 19).into());
+            g.set_reset_servers("They keep what they can do now".into());
+            g.set_people(list(vec![row_of(crawlspace::core::accounts::EVERYBODY, "Could open it until now. Left out, unless you pick something else", 1, 1), row_of("family", "Read and change in audio, photos, videos and 5 more", 1, 0), row_of("sam", "Added now. Gets it in all of them when you press Reset", 0, 2)]));
+        }
         "shares-select" => {
             g.set_selecting(true);
             g.set_selected("3 selected".into());
@@ -496,7 +507,8 @@ fn main() {
             ("shares-open-small", 7, &hosts, "", 0, 780, 480),
             ("shares-add-people", 7, &hosts, "", 0, 1040, 760),
             ("shares-options", 7, &hosts, "", 0, 1040, 600),
-            ("shares-reset", 7, &hosts, "", 0, 1040, 600),
+            ("shares-reset", 7, &hosts, "", 0, 1040, 700),
+            ("shares-reset-many", 7, &hosts, "", 0, 1040, 700),
             ("shares-select", 7, &hosts, "", 0, 1040, 760),
             ("shares-many", 7, &hosts, "", 0, 1040, 1100),
             ("shares-found", 7, &hosts, "", 0, 1040, 1000),

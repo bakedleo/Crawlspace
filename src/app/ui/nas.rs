@@ -41,6 +41,9 @@ pub struct All {
     edits: Vec<Edit>,
     /// What was picked for all of those.
     many: Option<Many>,
+    /// The names for everybody that a reset leaves out unless the user picks them, though they
+    /// have access now: old permissions are full of them, and nobody asked for that.
+    shut: Vec<&'static str>,
     /// Those that wait until the one before them is changed, and how it went with the others.
     queue: VecDeque<Edit>,
     done: Vec<Outcome>,
@@ -64,6 +67,7 @@ impl All {
     pub fn close(&mut self) {
         self.edits.clear();
         self.many = None;
+        self.shut.clear();
     }
 
     pub fn readings(&self) -> impl Iterator<Item = (&String, &Read)> {
@@ -122,7 +126,7 @@ struct Edit {
 
 impl Edit {
     fn is_touched(&self) -> bool {
-        self.wish != self.start || !self.servers.is_empty() || !self.people.is_empty() || self.mend
+        self.wish != self.start || !self.servers.is_empty() || self.mend
     }
 }
 
@@ -221,7 +225,9 @@ pub enum Click {
     StartAdd(i32),
     PickAdd(i32, bool),
     Add,
+    StartReset(bool),
     Reset,
+    PickAll(String, bool),
     Select(bool),
     SelectAll,
     Pick(String, String, bool),
@@ -258,7 +264,9 @@ pub fn wire(w: &MainWindow) {
     g.on_start_add(move |what| send(Click::StartAdd(what)));
     g.on_pick_add(move |i, on| send(Click::PickAdd(i, on)));
     g.on_add(move || send(Click::Add));
+    g.on_start_reset(move |on| send(Click::StartReset(on)));
     g.on_reset(move || send(Click::Reset));
+    g.on_pick_all(move |n, on| send(Click::PickAll(n.into(), on)));
     g.on_select(move |on| send(Click::Select(on)));
     g.on_select_all(move || send(Click::SelectAll));
     g.on_pick(move |n, d, on| send(Click::Pick(n.into(), d.into(), on)));
@@ -549,6 +557,54 @@ impl App {
         Some(Edit { nas, id, read: base.clone(), base, start: wish.clone(), wish, servers: BTreeMap::new(), people: BTreeMap::new(), mend: false, plan: Plan::default() })
     }
 
+    /// Every dataset that can be picked.
+    fn pickable(&self) -> BTreeSet<(String, String)> {
+        self.nas.list.iter().filter(|(_, o)| !o.busy).flat_map(|(a, o)| o.reading.iter().flat_map(|r| &r.datasets).filter(|d| !d.locked && !d.path.is_empty() && !self.people.is_resetting(a, &d.path)).map(move |d| (a.clone(), d.id.clone()))).collect()
+    }
+
+    /// Opens the page of the reset from that of the dataset, or goes back there.
+    fn start_reset(&mut self, on: bool) {
+        if on {
+            self.shut_out();
+        } else if let Some(e) = self.nas.edits.first_mut() {
+            for name in std::mem::take(&mut self.nas.shut) {
+                if e.people.get(name) == Some(&Level::None) {
+                    e.people.remove(name);
+                }
+            }
+        }
+        if let Some(w) = &self.main {
+            let g = w.global::<Shares>();
+            g.set_reset_message(SharedString::new());
+            g.set_inside(if on { 4 } else { 0 });
+        }
+        self.plan_edit();
+        self.show_edit();
+    }
+
+    /// A reset begins without everybody, whatever the old permissions say.
+    fn shut_out(&mut self) {
+        let has = |name: &str| self.nas.edits.iter().any(|e| self.dataset(&e.nas, &e.id).is_some_and(|(_, d)| self.levels(e, &d.path).iter().any(|l| l.1 == name && l.2 != Level::None)));
+        let shut: Vec<&'static str> = [accounts::EVERY_SMB, accounts::EVERYBODY].into_iter().filter(|n| has(n)).collect();
+        let picked = match &mut self.nas.many {
+            Some(m) => &mut m.people,
+            None => match self.nas.edits.first_mut() {
+                Some(e) => &mut e.people,
+                None => return,
+            },
+        };
+        // (what the user picked for it on the page of the dataset counts)
+        self.nas.shut = shut.into_iter().filter(|n| !picked.contains_key(*n)).collect();
+        for name in &self.nas.shut {
+            picked.insert(name.to_string(), Level::None);
+        }
+    }
+
+    /// The user picked something for people, besides what a reset leaves out by itself.
+    fn picked_people(&self, people: &BTreeMap<String, Level>) -> bool {
+        people.iter().any(|(n, l)| *l != Level::None || !self.nas.shut.contains(&n.as_str()))
+    }
+
     /// Opens the page of one, or the one that changes several. `reset`: that of the reset.
     fn open_datasets(&mut self, all: Vec<(String, String)>, reset: bool) {
         if all.len() == 1 && self.nas.many.is_none() && self.nas.edits.first().is_some_and(|e| (&e.nas, &e.id) == (&all[0].0, &all[0].1)) {
@@ -560,6 +616,10 @@ impl App {
         }
         self.nas.many = (edits.len() > 1).then(Many::default);
         self.nas.edits = edits;
+        self.nas.shut.clear();
+        if reset {
+            self.shut_out();
+        }
         self.look_up_places();
         if let Some(w) = &self.main {
             let g = w.global::<Shares>();
@@ -567,6 +627,7 @@ impl App {
             g.set_nfs_pick(0);
             g.set_inside(if reset { 4 } else { 0 });
             g.set_straight(reset);
+            g.set_adds_to(0);
             g.set_reset_message(SharedString::new());
             // (the lists of the one before)
             g.set_people(ModelRc::default());
@@ -876,6 +937,11 @@ impl App {
         c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
     }
 
+    fn added(&self) -> &'static str {
+        let reset = self.main.as_ref().is_some_and(|w| w.global::<Shares>().get_straight());
+        if reset { "Added now. Gets it in all of them when you press Reset" } else { "Added now. Gets it when you press Save" }
+    }
+
     /// The people of the page and those that can be added to it.
     fn people_rows(&self) -> (Vec<WhoRow>, Vec<PickRow>) {
         let all = &self.people.all;
@@ -900,7 +966,7 @@ impl App {
             if has.is_empty() && !m.people.contains_key(&name) {
                 adds.push(PickRow { key: name.as_str().into(), head: Default::default(), details: members(&name).into(), name: name.into(), kind, on: false });
             } else {
-                let details = if has.is_empty() { "Added now. Gets it when you press Save".into() } else { Self::spread(&has, self.nas.edits.len()) };
+                let details = if has.is_empty() { self.added().into() } else { Self::spread(&has, self.nas.edits.len()) };
                 rows.push(WhoRow { key: name.as_str().into(), details: details.into(), kind, level: m.people.get(&name).map_or(0, |l| *l as i32 + 1), name: name.into(), by: Default::default() });
             }
         }
@@ -977,7 +1043,7 @@ impl App {
         g.set_many(many.is_some());
         g.set_locked(d.locked || d.path.is_empty());
         g.set_working(self.nas.edits.iter().any(|e| self.nas.list.get(&e.nas).is_some_and(|o| o.busy)));
-        g.set_touched(if let Some(m) = many { m.smb.is_some() || m.nfs.is_some() || !m.servers.is_empty() || !m.people.is_empty() } else { e.is_touched() });
+        g.set_touched(if let Some(m) = many { m.smb.is_some() || m.nfs.is_some() || !m.servers.is_empty() || self.picked_people(&m.people) } else { e.is_touched() || self.picked_people(&e.people) });
         let is_on = |all: Vec<bool>| match all.iter().filter(|o| **o).count() {
             0 => format!("Off for all {total}"),
             n if n == total => format!("On for all {total}"),
@@ -997,7 +1063,10 @@ impl App {
             g.set_backup_text(text.into());
         }
         // people
-        let (rows, _) = self.people_rows();
+        let (mut rows, _) = self.people_rows();
+        for r in rows.iter_mut().filter(|r| r.level == many.is_some() as i32 && self.nas.shut.contains(&r.key.as_str())) {
+            r.details = "Could open it until now. Left out, unless you pick something else".into();
+        }
         if let Some(all) = view::renew(&g.get_people(), rows, |a, b| a.key == b.key, |_, r| r) {
             g.set_people(all);
         }
@@ -1068,17 +1137,19 @@ impl App {
         g.set_message(self.nas.edits.iter().map(|e| e.plan.problem.as_str()).find(|p| !p.is_empty()).unwrap_or_default().into());
         // the reset
         g.set_reset_title(if many.is_some() { listed(&names) } else { d.name().into() }.into());
-        g.set_reset_who(if many.is_some() {
-            "The people and servers there keep what they have now. Everybody else loses access".into()
+        let closed: Vec<&str> = self.nas.edits.iter().zip(&names).filter(|(e, _)| self.dataset(&e.nas, &e.id).is_some_and(|(_, d)| self.levels(e, &d.path).iter().all(|l| l.2 == Level::None))).map(|(_, n)| n.as_str()).collect();
+        g.set_reset_nobody(accounts::nobody(&closed, total).into());
+        g.set_reset_servers(if !self.nas.edits.iter().any(|e| e.wish.nfs) {
+            String::new()
+        } else if many.is_some() {
+            "They keep what they can do now".into()
         } else {
-            let mut who: Vec<(String, Level)> = self.levels(e, &d.path).into_iter().map(|(_, n, l)| (n, l)).collect();
-            if e.wish.nfs {
-                who.extend(self.server_rows(e, d).into_iter().filter(|r| r.1).map(|(r, _)| (r.name.into(), Level::from_index(r.level))));
+            let who: Vec<(String, Level)> = self.server_rows(e, d).into_iter().filter(|r| r.1).map(|(r, _)| (r.name.into(), Level::from_index(r.level))).collect();
+            let mut text = accounts::who_can(&who);
+            if text.is_empty() {
+                text = "None has access now".into();
             }
-            match accounts::who_can(&who) {
-                t if t.is_empty() => "Nobody has access then. Add people on its page first, if somebody should".into(),
-                t => format!("{t}. Everybody else loses access"),
-            }
+            format!("They keep what they can do now. {text}")
         }.into());
         // about shares that others made
         let offer = if e.wish.over.is_some() || many.is_some() { None } else { self.offer(e) };
@@ -1115,6 +1186,9 @@ impl App {
 
     /// `how` is a place in the list of levels: for several, the first is that nothing changes.
     fn person_how(&mut self, name: String, how: i32) {
+        if let Some(w) = &self.main {
+            w.global::<Shares>().set_reset_message(SharedString::new());
+        }
         if let Some(m) = &mut self.nas.many {
             match how {
                 1.. => m.people.insert(name, Level::from_index(how - 1)),
@@ -1165,6 +1239,7 @@ impl App {
         g.set_adds(ModelRc::new(VecModel::from(rows)));
         g.set_adds_count(0);
         g.set_add_level(0);
+        g.set_adds_to(g.get_inside());
         g.set_inside(what);
     }
 
@@ -1175,7 +1250,8 @@ impl App {
         let (people, how) = (g.get_inside() == 1, g.get_add_level() + 1);
         let keys: Vec<String> = g.get_adds().iter().filter(|a| a.on).map(|a| a.key.into()).collect();
         g.set_adds_count(0);
-        g.set_inside(0);
+        g.set_inside(g.get_adds_to());
+        g.set_reset_message(SharedString::new());
         for key in keys {
             match &mut self.nas.many {
                 Some(m) if people => _ = m.people.insert(key, Level::from_index(how)),
@@ -1216,7 +1292,12 @@ impl App {
                 // (a new list can only name whom the TrueNAS knows)
                 lost.push(self.called(&e.nas, &e.id));
             }
-            let levels = self.levels(e, path).into_iter().map(|(w, _, l)| (w, l)).collect();
+            let levels = self.levels(e, path);
+            // (they would get nothing there, and nobody would be told)
+            if let Some((name, _)) = e.people.iter().find(|(n, l)| **l != Level::None && !levels.iter().any(|k| k.1 == **n)) {
+                return say(format!("{} does not have {name} yet. Open {name} on the page Users and Groups and press Save, to have it there too. Nothing was reset.", e.nas));
+            }
+            let levels = levels.into_iter().map(|(w, _, l)| (w, l)).collect();
             each.entry(e.nas.clone()).or_default().push(Deed::Reset(vec![path.clone()], levels));
             paths.push((e.nas.clone(), path.clone()));
         }
@@ -1625,14 +1706,24 @@ impl App {
                 }
             }
             Click::Add => self.add(),
+            Click::StartReset(on) => self.start_reset(on),
             Click::Reset => self.reset(),
             Click::Select(on) => {
                 self.nas.picked = on.then(BTreeSet::new);
                 self.show_nas();
             }
             Click::SelectAll => {
-                let all = self.nas.list.iter().filter(|(_, o)| !o.busy).flat_map(|(a, o)| o.reading.iter().flat_map(|r| &r.datasets).filter(|d| !d.locked && !d.path.is_empty() && !self.people.is_resetting(a, &d.path)).map(move |d| (a.clone(), d.id.clone()))).collect();
-                self.nas.picked = Some(all);
+                self.nas.picked = Some(self.pickable());
+                self.show_nas();
+            }
+            Click::PickAll(nas, on) => {
+                let all = self.pickable();
+                if let Some(p) = &mut self.nas.picked {
+                    p.retain(|one| one.0 != nas);
+                    if on {
+                        p.extend(all.into_iter().filter(|one| one.0 == nas));
+                    }
+                }
                 self.show_nas();
             }
             Click::Pick(nas, id, on) => {

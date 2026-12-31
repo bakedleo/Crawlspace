@@ -217,6 +217,18 @@ pub fn listed(names: &[String]) -> String {
     }
 }
 
+/// A warning about the datasets that nobody can open after a reset, out of so many. Empty for none.
+pub fn nobody(closed: &[&str], total: usize) -> String {
+    let names = match closed {
+        [] => return String::new(),
+        _ if closed.len() == total => (if total == 1 { "it" } else { "them" }).to_string(),
+        // (all of them, as each has to be looked at)
+        [one] => one.to_string(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    };
+    format!("Nobody can open {names} from Windows then. Press Add to let somebody in.")
+}
+
 /// Who may do what, such as "family can change it, guests can read it". Empty for nobody.
 pub fn who_can(who: &[(String, Level)]) -> String {
     let named = |n: &String| match n.as_str() {
@@ -430,6 +442,8 @@ mod tests {
         assert_eq!(who(&[("a", Level::Read), ("b", Level::Change), ("c", Level::Change), (EVERYBODY, Level::Read), ("d", Level::None)]), "b and c can change it, a and everybody can read it");
         assert_eq!(who(&[]), "");
         assert_eq!(listed(&["a", "b", "c", "d", "e"].map(String::from)), "a, b, c and 2 more");
+        assert_eq!((nobody(&[], 3), nobody(&["a"], 1)), (String::new(), "Nobody can open it from Windows then. Press Add to let somebody in.".into()));
+        assert!(nobody(&["a", "b"], 2).starts_with("Nobody can open them from") && nobody(&["a", "b", "c"], 9).starts_with("Nobody can open a, b and c from"));
     }
 
     #[test]
