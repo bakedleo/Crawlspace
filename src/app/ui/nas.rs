@@ -432,7 +432,10 @@ impl App {
         for (t, at) in &e.plan.off {
             rows.push(ChangeRow { title: format!("Take It Off {}", name(t)).into(), details: format!("Out of fstab, and no longer mounted at {at}").into() });
         }
-        rows.extend(e.plan.changes.iter().map(|c| c.text()).map(|(t, d)| ChangeRow { title: t.into(), details: d.into() }));
+        rows.extend(e.plan.changes.iter().map(|c| match c {
+            Change::DropNfs(_) if e.wish.over.is_some() => (c.text().0, "The files stay, and its servers get in by the new ones. They may wait for a moment".into()),
+            c => c.text(),
+        }).map(|(t, d)| ChangeRow { title: t.into(), details: d.into() }));
         for (t, s) in &e.plan.on {
             rows.push(ChangeRow { title: format!("Mount It on {}", name(t)).into(), details: format!("At {}, {}, now and at each start", s.target(), if s.read_only { "read only" } else { "read and change" }).into() });
         }
