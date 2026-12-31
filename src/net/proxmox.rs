@@ -224,7 +224,8 @@ struct Known {
     /// The guest agent answered this for the machine that is up since then.
     guest: Guest,
     uptime: u64,
-    asked: std::time::Instant,
+    /// None: ask again now.
+    asked: Option<std::time::Instant>,
 }
 
 /// A way to the server: "host" or "host:port" as in the settings, and the start of its API.
@@ -524,6 +525,11 @@ impl Client {
         Ok(r)
     }
 
+    /// The next reading asks this machine's guest agent again.
+    pub fn ask_again(&self, vmid: u32) {
+        self.guests.lock().unwrap().iter_mut().filter(|(k, _)| k.1 == vmid).for_each(|(_, k)| k.asked = None);
+    }
+
     /// What the guest agent says. Asked once per start of the machine, and again now and then,
     /// because an agent answers late, and an address can change.
     async fn guest(&self, node: &str, vmid: u32, running: bool, uptime: u64) -> Guest {
@@ -537,7 +543,7 @@ impl Client {
             match known.get(&key) {
                 Some(k) if uptime >= k.uptime => {
                     let again = Duration::from_secs(if k.guest.address.is_some() { 120 } else { 15 });
-                    if k.asked.elapsed() < again {
+                    if k.asked.is_some_and(|t| t.elapsed() < again) {
                         return k.guest.clone();
                     }
                     k.guest.clone()
@@ -550,13 +556,12 @@ impl Client {
         let guest = match self.get::<AgentResult<Vec<Interface>>>(&format!("{agent}/network-get-interfaces")).await {
             Ok(i) => {
                 let mut g = Guest { address: address_of(&i.result), ..before };
-                if g.system.is_none() || g.system.as_deref() == Some(WINDOWS) {
-                    if let Ok(os) = self.get::<AgentResult<OsInfo>>(&format!("{agent}/get-osinfo")).await {
-                        let os = os.result;
-                        g.windows = os.id == "mswindows";
-                        g.linux = !os.id.is_empty() && !g.windows;
-                        g.system = [os.pretty, os.name].into_iter().find(|s| !s.is_empty());
-                    }
+                // (each time, as a machine can go to a new release)
+                if let Ok(os) = self.get::<AgentResult<OsInfo>>(&format!("{agent}/get-osinfo")).await {
+                    let os = os.result;
+                    g.windows = os.id == "mswindows";
+                    g.linux = !os.id.is_empty() && !g.windows;
+                    g.system = [os.pretty, os.name].into_iter().find(|s| !s.is_empty()).or(g.system);
                 }
                 g
             }
@@ -567,7 +572,7 @@ impl Client {
             },
             Err(_) => before,
         };
-        self.guests.lock().unwrap().insert(key, Known { guest: guest.clone(), uptime, asked: std::time::Instant::now() });
+        self.guests.lock().unwrap().insert(key, Known { guest: guest.clone(), uptime, asked: Some(std::time::Instant::now()) });
         guest
     }
 
@@ -889,6 +894,25 @@ pub(crate) mod tests {
         assert_eq!((m.vmid, m.running, m.cpus), (101, true, 4));
         assert_eq!(m.guest, Guest { address: Some("192.168.1.31".into()), system: Some("Ubuntu 26.04 LTS".into()), linux: true, windows: false });
         assert!(!r.machines[3].running);
+    }
+
+    #[tokio::test]
+    async fn a_machine_can_get_a_new_release() {
+        let release = std::sync::Arc::new(Mutex::new("24.04.3"));
+        let now = release.clone();
+        let c = server(move |line, _| {
+            let result = if line.ends_with("get-osinfo") { format!(r#"{{"id":"ubuntu","pretty-name":"Ubuntu {} LTS"}}"#, now.lock().unwrap()) } else { "[]".into() };
+            (200, format!(r#"{{"data":{{"result":{result}}}}}"#))
+        })
+        .await;
+        assert_eq!(c.guest("a", 7, true, 50).await.system.unwrap(), "Ubuntu 24.04.3 LTS");
+        *release.lock().unwrap() = "26.04.1";
+        // not at every reading, but when it is known that something changed, and after a restart
+        assert_eq!(c.guest("a", 7, true, 60).await.system.unwrap(), "Ubuntu 24.04.3 LTS");
+        c.ask_again(7);
+        assert_eq!(c.guest("a", 7, true, 70).await.system.unwrap(), "Ubuntu 26.04.1 LTS");
+        *release.lock().unwrap() = "28.04";
+        assert_eq!(c.guest("a", 7, true, 5).await.system.unwrap(), "Ubuntu 28.04 LTS");
     }
 
     #[tokio::test]

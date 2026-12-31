@@ -321,6 +321,7 @@ impl App {
                 }
                 if let Some(r) = seen {
                     self.seen(&target, &r);
+                    self.same_system(&target, &r.system);
                     self.warn(&target);
                 }
                 self.server_done(&target, &done);
@@ -351,6 +352,16 @@ impl App {
             }
         }
         self.show_servers();
+    }
+
+    /// The list of machines says what Proxmox heard from the guest agent, which may be older.
+    fn same_system(&self, target: &str, system: &str) {
+        let Some(s) = self.servers().into_iter().find(|s| s.target == target) else { return };
+        let known = self.hosts.iter().find(|h| h.id == s.id).and_then(|h| h.machine(s.vmid)?.guest.system.clone());
+        if let Some(run) = self.runs.get(&s.id).filter(|_| known.is_some_and(|k| k != system)) {
+            run.client.ask_again(s.vmid);
+            run.wake.notify_one();
+        }
     }
 
     /// A message of Windows when something ends that takes long.
