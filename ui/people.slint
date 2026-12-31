@@ -28,6 +28,8 @@ export global People {
     // 0 nothing, 1 a new person, 2 a new group, 3 the person `member` is edited
     in-out property <int> form;
     in property <int> member;
+    // an admin: only the groups can be changed here
+    in property <bool> admin;
     in-out property <string> name;
     in-out property <string> full-name;
     in-out property <string> password;
@@ -104,7 +106,7 @@ component Form inherits Card {
     VerticalLayout {
         padding: 18px;
         spacing: 10px;
-        SectionTitle { text: People.form == 1 ? "Add a Person" : People.form == 2 ? "Add a Group" : "Edit " + People.name; }
+        SectionTitle { text: People.form == 1 ? "Add a Person" : People.form == 2 ? "Add a Group" : (People.admin ? "Groups of " : "Edit ") + People.name; }
         if People.form == 1: HorizontalLayout {
             spacing: 8px;
             LineEdit { horizontal-stretch: 1; accessible-label: "User Name"; placeholder-text: "User name"; text <=> People.name; }
@@ -121,8 +123,9 @@ component Form inherits Card {
             }
             Mid { Switch { accessible-label: "Signs In to SMB Shares"; checked <=> People.signs-in; } }
         }
-        if People.form == 3 || (People.form == 1 && People.signs-in): LineEdit { accessible-label: "Password of the Person"; input-type: password; placeholder-text: People.form == 3 ? "New password (empty: it stays)" : "Password, for signing in from Windows"; text <=> People.password; }
+        if (People.form == 3 && !People.admin) || (People.form == 1 && People.signs-in): LineEdit { accessible-label: "Password of the Person"; input-type: password; placeholder-text: People.form == 3 ? "New password (empty: it stays)" : "Password, for signing in from Windows"; text <=> People.password; }
         if People.form != 2 && People.picks.length > 0: Text { text: "In These Groups"; font-size: 12px; color: Look.text-dim; }
+        if People.form == 3 && People.picks.length == 0: Hint { text: "There is no group yet. Add one below."; }
         if People.form != 2: VerticalLayout {
             spacing: 4px;
             for p[i] in People.picks: HorizontalLayout { alignment: start; CheckBox { text: p.name; checked: p.on; toggled => { People.pick(i, self.checked); } } }
@@ -141,6 +144,9 @@ export component PeoplePage inherits Page {
     callback connections();
     property <int> dropping: -1;
     title: "Users and Groups";
+    notice: People.notice;
+    notice-bad: People.notice-bad;
+    close-notice => { People.close-notice(); }
     action: People.ready ? "Add a Person" : "";
     act => { People.start(1, 0); }
     if People.nases.length == 0: Card {
@@ -159,16 +165,6 @@ export component PeoplePage inherits Page {
         }
     }
     if People.nases.length > 1: SettingCard { icon: Ic.storage; title: "TrueNAS"; description: "Each one has its own users and groups"; control-width: 300px; fill: true; ComboBox { accessible-label: "TrueNAS"; model: People.nases; current-index <=> People.nas; selected => { People.pick-nas(); } } }
-    if People.notice != "": Card {
-        HorizontalLayout {
-            padding: 14px;
-            padding-left: 18px;
-            spacing: 14px;
-            Mid { Icon { text: Ic.info; width: 20px; font-size: 18px; } }
-            Text { horizontal-stretch: 1; text: People.notice; font-size: 14px; color: People.notice-bad ? Look.bad : Look.text; vertical-alignment: center; wrap: word-wrap; }
-            Mid { Button { text: "OK"; clicked => { People.close-notice(); } } }
-        }
-    }
     if People.problem != "": Text { text: People.problem; font-size: 12px; color: Look.bad; wrap: word-wrap; }
     if People.nases.length > 0 && !People.ready && People.problem == "": Hint { text: "Asking the TrueNAS…"; }
     if People.ready: Card {
@@ -199,7 +195,7 @@ export component PeoplePage inherits Page {
             icon: Ic.person;
             title: m.name;
             sub: root.dropping == m.id ? "Delete " + m.name + "? Files that belong to this user stay, without an owner." : m.details;
-            if !m.admin && root.dropping != m.id: Mid { Button { text: "Edit"; accessible-label: "Edit " + m.name; enabled: !People.busy; clicked => { People.start(3, m.id); } } }
+            if root.dropping != m.id: Mid { Button { text: m.admin ? "Groups" : "Edit"; accessible-label: (m.admin ? "Groups of " : "Edit ") + m.name; enabled: !People.busy; clicked => { People.start(3, m.id); } } }
             if !m.admin && root.dropping != m.id: Mid { Button { text: "Remove"; accessible-label: "Remove " + m.name; enabled: !People.busy; clicked => { root.dropping = m.id; } } }
             if root.dropping == m.id: Mid { Button { text: "Delete"; primary: true; clicked => { root.dropping = -1; People.drop-member(m.id); } } }
             if root.dropping == m.id: Mid { Button { text: "Keep"; clicked => { root.dropping = -1; } } }

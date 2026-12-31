@@ -21,7 +21,7 @@ export { LeftoverRow } from "connections.slint";
 export { Look, Machines, PanelWindow, NewWindow, StepRow, ShareChoice }
 
 export struct IconTile { name: string, image: image }
-export struct SshRow { host: string, vmid: int, name: string, details: string, state: int, state-text: string, can-put: bool, can-free: bool }
+export struct SshRow { whole: string, host: string, vmid: int, name: string, details: string, state: int, state-text: string, can-put: bool, can-free: bool }
 
 component KeysPage inherits Page {
     in property <bool> has-key;
@@ -270,7 +270,7 @@ export component MainWindow inherits Window {
     in property <[ConnectionRow]> connections;
     // machines that are not on the page of the keys, and why
     in property <string> left-out;
-    in property <int> c-form;
+    in-out property <int> c-form;
     in property <ConnectionRow> c-row;
     in-out property <bool> c-replacing;
     callback add-connection();
@@ -279,6 +279,7 @@ export component MainWindow inherits Window {
     in-out property <string> u-user;
     in-out property <string> u-password;
     in property <string> u-message;
+    callback edit-unifi();
     callback save-unifi();
     callback remove-unifi();
     in property <[LeftoverRow]> leftovers;
@@ -419,12 +420,13 @@ export component MainWindow inherits Window {
             }
             if root.page == 2: ConnectionsPage {
                 rows: root.connections;
-                form: root.c-form;
+                form <=> root.c-form;
                 unifi: root.unifi;
                 u-address <=> root.u-address;
                 u-user <=> root.u-user;
                 u-password <=> root.u-password;
                 u-message: root.u-message;
+                edit-unifi => { root.edit-unifi(); }
                 save-unifi => { root.save-unifi(); }
                 remove-unifi => { root.remove-unifi(); }
                 leftovers: root.leftovers;

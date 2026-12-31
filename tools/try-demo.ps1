@@ -97,7 +97,7 @@ try {
   Start-Sleep 6
   if ([System.Windows.Forms.Clipboard]::ContainsText()) { throw "the private key is still in the clipboard" }
   Press "Connections"
-  Press "Connect Another TrueNAS"
+  Press "Add a TrueNAS"
   [void](Find "Use nas-2.home.arpa")
   Shot "6-connect-truenas"
   Press "Cancel"

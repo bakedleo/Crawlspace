@@ -6,7 +6,8 @@ import { Look, Icon, Ic, IconButton, Page, Gap, Mid, State, Card, Hint, SectionT
 export struct ShareRow { source: string, target: string, state: int, state-text: string, action: string }
 export struct DifferenceRow { title: string, change: string }
 export struct ServerRow {
-    host: string, vmid: int, name: string, details: string, state: int, state-text: string, problem: string,
+    // whole: what stays the same whichever host of a cluster answers
+    whole: string, host: string, vmid: int, name: string, details: string, state: int, state-text: string, problem: string,
     // a job is running or waiting; checked: there is something to show below
     busy: bool, checked: bool, own: bool,
     // "Update Now", "Restart" or ""
@@ -84,7 +85,7 @@ component Line inherits HorizontalLayout {
 
 component ServerCard inherits Card {
     in property <ServerRow> r;
-    property <string> me: root.r.host + "/" + root.r.vmid;
+    property <string> me: root.r.whole + "/" + root.r.vmid;
     property <bool> open: Servers.opened == root.me;
     VerticalLayout {
         HorizontalLayout {

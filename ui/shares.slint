@@ -1,7 +1,7 @@
 // The page of the shares: the datasets of each TrueNAS with SMB and NFS, and the servers that
-// mount them. And the part of the Connections page where a TrueNAS is connected.
+// mount them. A TrueNAS is connected on the Connections page, in connections.slint.
 import { Button, ComboBox, LineEdit, Switch } from "std-widgets.slint";
-import { Look, Icon, Ic, IconButton, Page, Gap, Mid, State, Card, Hint, SectionTitle, SettingCard, RowCard } from "shared.slint";
+import { Look, Icon, Ic, IconButton, Page, Gap, Mid, State, Card, Hint, SectionTitle, SettingCard } from "shared.slint";
 
 export struct DatasetRow { id: string, name: string, details: string, smb: bool, nfs: bool, locked: bool }
 export struct NasRow {
@@ -55,14 +55,15 @@ export global Shares {
     // connecting one
     in property <[FoundRow]> found;
     in property <string> found-text;
-    in-out property <bool> adding;
+    // the one that is edited, or "" for a new one
+    in-out property <string> editing;
     in-out property <string> address;
     in-out property <string> user;
     in-out property <string> password;
     in property <string> connect-message;
     in property <bool> connecting;
-    callback look();
     callback connect();
+    callback edit(string);
     callback remove(string);
 }
 
@@ -191,6 +192,9 @@ component NewDataset inherits Card {
 export component SharesPage inherits Page {
     callback connections();
     title: "Shares";
+    notice: Shares.notice;
+    notice-bad: Shares.notice-bad;
+    close-notice => { Shares.close-notice(); }
     if Shares.rows.length == 0: Card {
         HorizontalLayout {
             padding: 18px;
@@ -204,16 +208,6 @@ export component SharesPage inherits Page {
                 Hint { text: "Connect one, and its datasets appear here to share by SMB and NFS."; }
             }
             Mid { Button { text: "Connect TrueNAS"; primary: true; clicked => { root.connections(); } } }
-        }
-    }
-    if Shares.notice != "": Card {
-        HorizontalLayout {
-            padding: 14px;
-            padding-left: 18px;
-            spacing: 14px;
-            Mid { Icon { text: Ic.info; width: 20px; font-size: 18px; } }
-            Text { horizontal-stretch: 1; text: Shares.notice; font-size: 14px; color: Shares.notice-bad ? Look.bad : Look.text; vertical-alignment: center; wrap: word-wrap; }
-            Mid { Button { text: "OK"; clicked => { Shares.close-notice(); } } }
         }
     }
     for n[i] in Shares.rows: VerticalLayout {
@@ -236,58 +230,5 @@ export component SharesPage inherits Page {
         }
         if Shares.new-on == n.address: NewDataset { }
         for d in n.datasets: DatasetCard { nas: n.address; d: d; busy: n.busy; }
-    }
-}
-
-// On the Connections page.
-export component NasConnections inherits VerticalLayout {
-    property <string> removing;
-    spacing: 6px;
-    SectionTitle { text: "TrueNAS (Optional)"; }
-    Hint { text: "For SMB and NFS shares. It needs TrueNAS 25.04 or later."; }
-    for n in Shares.rows: VerticalLayout {
-        spacing: 6px;
-        RowCard {
-            icon: Ic.storage;
-            title: n.address;
-            sub: n.details;
-            state: n.state;
-            state-text: root.removing == n.address ? "" : n.state-text;
-            state-width: 116px;
-            if root.removing != n.address: Mid { Button { text: "Remove"; accessible-label: "Remove " + n.address; clicked => { root.removing = n.address; } } }
-            if root.removing == n.address: Text { text: "Take it off this list?"; color: Look.text; vertical-alignment: center; }
-            if root.removing == n.address: Mid { Button { text: "Yes, Remove"; clicked => { root.removing = ""; Shares.remove(n.address); } } }
-            if root.removing == n.address: Mid { Button { text: "Keep"; clicked => { root.removing = ""; } } }
-        }
-        if n.problem != "": Text { text: n.problem; font-size: 12px; color: Look.bad; wrap: word-wrap; }
-    }
-    if !Shares.adding: HorizontalLayout {
-        padding-top: 4px;
-        alignment: start;
-        Button { text: Shares.rows.length > 0 ? "Connect Another TrueNAS" : "Connect TrueNAS"; clicked => { Shares.adding = true; Shares.look(); } }
-    }
-    if Shares.adding && Shares.found-text != "": Hint { text: Shares.found-text; }
-    if Shares.adding: VerticalLayout {
-        spacing: 6px;
-        for f in Shares.found: RowCard {
-            icon: Ic.storage;
-            title: f.address != "" ? f.address : "No DNS Name";
-            sub: f.details;
-            state: f.good ? 0 : 3;
-            state-text: f.address == "" ? "" : f.good ? "TrueNAS" : "No answer";
-            state-width: 100px;
-            if f.address != "": Mid { Button { text: Shares.address == f.address ? "Picked" : "Use"; accessible-label: "Use " + f.address; primary: Shares.address == f.address; clicked => { Shares.address = f.address; } } }
-        }
-        SettingCard { icon: Ic.globe; title: "DNS Name"; description: "Pick one above, or type it"; control-width: 300px; fill: true; LineEdit { accessible-label: "DNS Name of the TrueNAS"; placeholder-text: "truenas.lan"; text <=> Shares.address; } }
-        SettingCard { icon: Ic.person; title: "User"; description: "The one you sign in with on its web page"; control-width: 300px; fill: true; LineEdit { accessible-label: "TrueNAS User"; placeholder-text: "truenas_admin"; text <=> Shares.user; } }
-        SettingCard { icon: Ic.key; title: "Password"; description: "Used once, to make an API key on the TrueNAS. The key is kept encrypted on this PC, the password is not. You can also paste an API key"; control-width: 300px; fill: true; LineEdit { accessible-label: "TrueNAS Password"; input-type: password; text <=> Shares.password; accepted => { Shares.connect(); } } }
-        if Shares.connect-message != "": Text { text: Shares.connect-message; color: Look.bad; wrap: word-wrap; }
-        HorizontalLayout {
-            padding-top: 4px;
-            spacing: 8px;
-            alignment: start;
-            Button { text: Shares.connecting ? "Connecting…" : "Save and Connect"; accessible-label: "Connect This TrueNAS"; primary: true; enabled: !Shares.connecting; clicked => { Shares.connect(); } }
-            Button { text: "Cancel"; clicked => { Shares.password = ""; Shares.adding = false; } }
-        }
     }
 }

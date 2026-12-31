@@ -508,7 +508,8 @@ impl Client {
                 });
             }
         }
-        r.machines.sort_by_cached_key(|m| m.name.to_lowercase());
+        // (Proxmox gives them in any order, and names can repeat)
+        r.machines.sort_by_cached_key(|m| (m.name.to_lowercase(), m.vmid));
         self.read_peers(&r.nodes).await;
         r.peers = self.peers.lock().unwrap().clone();
         let here = members.iter().find(|m| m.local == Some(1)).map(|m| m.name.clone()).unwrap_or_default();

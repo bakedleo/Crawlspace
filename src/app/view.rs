@@ -8,7 +8,7 @@ use crawlspace::core::create::{Place, Plan, Setup, Step, System};
 use crawlspace::core::nas::{Dataset, Reading};
 use crawlspace::core::pattern::Pattern;
 use crawlspace::core::rights::Rights;
-use crawlspace::core::machines::{overview, same_as, shown, size, Dot, Host, Link, Part, Progress};
+use crawlspace::core::machines::{keys_of, overview, shown, size, Dot, Host, Link, Part, Progress};
 use crawlspace::net::create::Making;
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedPixelBuffer, SharedString, VecModel};
 
@@ -73,6 +73,8 @@ fn host_row(h: &Host, p: Part) -> HostRow {
     });
     HostRow {
         id: h.id.as_str().into(),
+        whole: h.whole().into(),
+        note: p.note.into(),
         machines: ModelRc::new(VecModel::from(machines.collect::<Vec<_>>())),
         name: p.title.into(),
         ssh: p.ssh.into(),
@@ -86,62 +88,85 @@ pub fn machines(m: &Machines, hosts: &[Host]) {
     let (dot, text) = overview(hosts);
     m.set_state(dot as i32);
     m.set_state_text(text.into());
-    // the same rows stay in place, so that a click or the keyboard focus is not lost
     let rows: Vec<HostRow> = shown(hosts).flat_map(|h| h.parts().into_iter().map(move |p| host_row(h, p))).collect();
-    let old = m.get_hosts();
-    let same = old.row_count() == rows.len() && old.iter().zip(&rows).all(|(a, b)| a.id == b.id && a.name == b.name && a.machines.iter().map(|m| m.vmid).eq(b.machines.iter().map(|m| m.vmid)));
-    if !same {
-        m.set_hosts(ModelRc::new(VecModel::from(rows)));
-        return;
-    }
-    for (i, new) in rows.into_iter().enumerate() {
-        let was = old.row_data(i).unwrap();
-        for (k, r) in new.machines.iter().enumerate() {
-            if was.machines.row_data(k).as_ref() != Some(&r) {
-                was.machines.set_row_data(k, r);
-            }
-        }
-        let new = HostRow { machines: was.machines.clone(), ..new };
-        if new != was {
-            old.set_row_data(i, new);
-        }
+    let keep = |was: &HostRow, new: HostRow| HostRow { machines: renew(&was.machines, new.machines.iter().collect(), |a, b| a.vmid == b.vmid, |_, r| r).unwrap_or(was.machines.clone()), ..new };
+    if let Some(all) = renew(&m.get_hosts(), rows, |a, b| a.whole == b.whole && a.name == b.name, keep) {
+        m.set_hosts(all);
     }
 }
 
-/// `more` says of a connection the token's name, whether the server refused it, and whether it
-/// lacks the key for processor affinity.
-pub fn connections(hosts: &[Host], new_certificate: impl Fn(&str) -> bool, more: impl Fn(&str) -> (String, bool, bool)) -> ModelRc<ConnectionRow> {
-    let rows = hosts.iter().map(|h| {
-        let (dot, text, problem) = match &h.link {
-            Link::Connecting => (Dot::Busy, "Connecting…", ""),
-            Link::Connected => (Dot::Good, "Connected", ""),
-            Link::Failed(why) => (Dot::Problem, "Not connected", why.as_str()),
+/// Brings a list up to date in place. The rows that were there stay the same ones on the screen,
+/// wherever others come and go, so that no click, typed text or keyboard focus is lost. `same`
+/// says whether two rows are about one thing, and `keep` puts what must stay of the old row into
+/// the new one. Gives a list to set in place of `old` if that one can't be changed.
+pub fn renew<T: Clone + PartialEq + 'static>(old: &ModelRc<T>, rows: Vec<T>, same: impl Fn(&T, &T) -> bool, keep: impl Fn(&T, T) -> T) -> Option<ModelRc<T>> {
+    let Some(list) = old.as_any().downcast_ref::<VecModel<T>>() else {
+        return (old.row_count() > 0 || !rows.is_empty()).then(|| ModelRc::new(VecModel::from(rows)));
+    };
+    for i in (0..list.row_count()).rev() {
+        if !list.row_data(i).is_some_and(|o| rows.iter().any(|r| same(&o, r))) {
+            list.remove(i);
+        }
+    }
+    for (i, r) in rows.into_iter().enumerate() {
+        match (i..list.row_count()).find(|k| list.row_data(*k).is_some_and(|o| same(&o, &r))) {
+            Some(k) => {
+                let was = list.row_data(k).unwrap();
+                let new = keep(&was, r);
+                if k != i {
+                    list.remove(k);
+                    list.insert(i, new);
+                } else if new != was {
+                    list.set_row_data(i, new);
+                }
+            }
+            None => list.insert(i, r),
+        }
+    }
+    None
+}
+
+/// One row for each server or cluster, under the name of its first connection. `more` says of a
+/// connection the token's name, whether the server refused it, and whether it lacks the key for
+/// processor affinity.
+pub fn connections(old: &ModelRc<ConnectionRow>, hosts: &[Host], new_certificate: impl Fn(&str) -> bool, more: impl Fn(&str) -> (String, bool, bool)) -> Option<ModelRc<ConnectionRow>> {
+    let row = |now: &Host| {
+        let all: Vec<&Host> = hosts.iter().filter(|h| h.whole() == now.whole()).collect();
+        // (the one in the settings, and `now` is the one that answers)
+        let h = all[0];
+        let (dot, text) = match now.link {
+            Link::Connecting => (Dot::Busy, "Connecting…"),
+            Link::Connected => (Dot::Good, "Connected"),
+            Link::Failed(_) => (Dot::Problem, "Not connected"),
         };
-        let r = &h.reading;
+        let problem = if let Link::Failed(why) = &h.link { why.as_str() } else { "" };
+        let r = &now.reading;
         let mut details = match (r.version.as_str(), r.nodes.len()) {
             ("", _) => format!("Proxmox at {}", h.address),
             (v, 0 | 1) => format!("Proxmox {v} at {}", h.address),
-            (v, n) => format!("Proxmox {v} at {}, with the {n} hosts of cluster {}", h.address, r.cluster),
+            (v, _) => format!("Proxmox {v}. Cluster {} with {}", r.cluster, listed(r.nodes.iter().map(|n| n.name.as_str()))),
         };
-        if let Some(same) = same_as(hosts, h) {
-            details += &format!(". It is the same cluster as {}, so you can remove one of them", same.name);
-        } else if h.link == Link::Connected && !r.instead.is_empty() {
-            details += &format!(". It does not answer, so Crawlspace uses {}", r.instead);
+        if now.id != h.id && now.link == Link::Connected {
+            details += &format!(". {} does not answer, so Crawlspace uses {}", h.address, now.address);
+        } else if now.link == Link::Connected && !r.instead.is_empty() {
+            details += &format!(". {} does not answer, so Crawlspace uses {}", h.address, r.instead);
         }
-        let (token_id, bad_token, no_affinity) = more(&h.id);
+        let (token_id, bad_token, _) = more(&h.id);
         let mut todo = String::new();
-        if h.link == Link::Connected && same_as(hosts, h).is_none() {
+        if now.link == Link::Connected {
             if !r.lacking.is_empty() {
                 todo = format!("Crawlspace may not yet {}.", r.lacking.join(", "));
             }
-            if no_affinity {
+            if more(&now.id).2 {
                 todo += if todo.is_empty() { "" } else { " " };
                 todo += "Processor affinity is not set up yet.";
             }
             if todo.is_empty() && crawlspace::core::settings::is_ip(&h.address) {
-                todo = "It is saved with an IP address. Press Edit and type its DNS name.".into();
+                todo = "It is saved with an IP address. Press Set Up and type its DNS name.".into();
             }
         }
+        // (not while the other one is what still works)
+        let spare = all.get(1).filter(|_| h.link == Link::Connected);
         ConnectionRow {
             id: h.id.as_str().into(),
             name: h.name.as_str().into(),
@@ -149,16 +174,27 @@ pub fn connections(hosts: &[Host], new_certificate: impl Fn(&str) -> bool, more:
             state: dot as i32,
             state_text: text.into(),
             problem: problem.into(),
-            new_certificate: new_certificate(&h.id),
+            fix: if problem.is_empty() { "" } else if bad_token { "Replace Token" } else if new_certificate(&h.id) { "Trust New Certificate" } else { "" }.into(),
             todo: todo.into(),
             token_id: token_id.into(),
             bad_token,
+            spare: spare.map(|s| s.name.as_str()).unwrap_or_default().into(),
+            spare_id: spare.map(|s| s.id.as_str()).unwrap_or_default().into(),
         }
-    });
-    ModelRc::new(VecModel::from(rows.collect::<Vec<_>>()))
+    };
+    renew(old, shown(hosts).map(row).collect(), |a, b| a.id == b.id, |_, r| r)
 }
 
-/// The row of UniFi on the Connections page. Without a connection the form is there instead.
+/// "a, b and c"
+fn listed<'a>(names: impl Iterator<Item = &'a str>) -> String {
+    let mut all: Vec<&str> = names.collect();
+    match all.pop() {
+        Some(last) if !all.is_empty() => format!("{} and {last}", all.join(", ")),
+        last => last.unwrap_or_default().into(),
+    }
+}
+
+/// The row of UniFi on the Connections page. `details` is empty without a connection.
 pub fn unifi(w: &MainWindow, address: Option<&str>, state: Option<&Result<(), String>>) {
     let (dot, text, problem) = match state {
         None => (Dot::Busy, "Connecting…", ""),
@@ -211,22 +247,9 @@ pub fn nas_row(address: &str, r: Option<&Reading>, problem: &str, busy: bool, mo
 
 /// The same rows stay in place, so that a switch or a text box is not lost.
 pub fn nas(g: &Shares, rows: Vec<NasRow>) {
-    let old = g.get_rows();
-    let same = old.row_count() == rows.len() && old.iter().zip(&rows).all(|(a, b)| a.address == b.address && a.datasets.iter().map(|d| d.id).eq(b.datasets.iter().map(|d| d.id)));
-    if !same {
-        return g.set_rows(ModelRc::new(VecModel::from(rows)));
-    }
-    for (i, new) in rows.into_iter().enumerate() {
-        let was = old.row_data(i).unwrap();
-        for (k, d) in new.datasets.iter().enumerate() {
-            if was.datasets.row_data(k).as_ref() != Some(&d) {
-                was.datasets.set_row_data(k, d);
-            }
-        }
-        let new = NasRow { datasets: was.datasets.clone(), ..new };
-        if new != was {
-            old.set_row_data(i, new);
-        }
+    let keep = |was: &NasRow, new: NasRow| NasRow { datasets: renew(&was.datasets, new.datasets.iter().collect(), |a, b| a.id == b.id, |_, d| d).unwrap_or(was.datasets.clone()), ..new };
+    if let Some(all) = renew(&g.get_rows(), rows, |a, b| a.address == b.address, keep) {
+        g.set_rows(all);
     }
 }
 
@@ -242,7 +265,7 @@ pub fn people(g: &People, r: &Rights) {
             let mut details = if groups.is_empty() { "In no group".to_string() } else { format!("In {groups}") };
             details += if m.smb { ". Signs in to SMB shares" } else { ". Does not sign in to SMB shares" };
             if m.admin {
-                details += ". An admin, so this user is changed in TrueNAS";
+                details += ". An admin, so everything but the groups is changed in TrueNAS";
             }
             MemberRow { id: m.id as i32, name: m.name.as_str().into(), details: details.into(), admin: m.admin }
         })
@@ -255,14 +278,14 @@ pub fn people(g: &People, r: &Rights) {
             GroupRow { id: x.id as i32, name: x.name.as_str().into(), details: if all.is_empty() { "Nobody is in it".into() } else { all.join(", ").into() } }
         })
         .collect();
-    if !g.get_datasets().iter().eq(datasets.iter().cloned()) {
-        g.set_datasets(ModelRc::new(VecModel::from(datasets)));
+    if let Some(all) = renew(&g.get_datasets(), datasets, |a, b| a.path == b.path, |_, r| r) {
+        g.set_datasets(all);
     }
-    if !g.get_members().iter().eq(members.iter().cloned()) {
-        g.set_members(ModelRc::new(VecModel::from(members)));
+    if let Some(all) = renew(&g.get_members(), members, |a, b| a.id == b.id, |_, r| r) {
+        g.set_members(all);
     }
-    if !g.get_groups().iter().eq(groups.iter().cloned()) {
-        g.set_groups(ModelRc::new(VecModel::from(groups)));
+    if let Some(all) = renew(&g.get_groups(), groups, |a, b| a.id == b.id, |_, r| r) {
+        g.set_groups(all);
     }
 }
 
@@ -282,7 +305,7 @@ pub fn first_ips(w: &MainWindow, hosts: &[Host], first: &std::collections::BTree
     let rows: Vec<FirstIp> = shown(hosts)
         .flat_map(|h| h.reading.nodes.iter().map(move |n| (h, n)))
         .map(|(h, n)| {
-            let key = format!("{}/{}", h.id, n.name);
+            let key = keys_of(hosts, &format!("{}/{}", h.id, n.name)).remove(0);
             FirstIp { title: if h.reading.nodes.len() > 1 { n.name.as_str() } else { h.name.as_str() }.into(), start: first.get(&key).map(|i| i.to_string()).unwrap_or_default().into(), key: key.into() }
         })
         .collect();

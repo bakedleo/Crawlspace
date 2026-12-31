@@ -1,13 +1,105 @@
-// The Connections page: the list, and a view of its own for adding a server and for editing one.
+// The Connections page: the list of what Crawlspace is connected to, and a view of its own for
+// adding and for editing each of them.
 import { Button, LineEdit } from "std-widgets.slint";
-import { Look, Icon, Ic, Page, Gap, Mid, Card, Hint, SectionTitle, SettingCard, RowCard } from "shared.slint";
-import { NasConnections } from "shares.slint";
+import { Look, Icon, Ic, Page, Gap, Mid, State, Card, Hint, SectionTitle, SettingCard, RowCard } from "shared.slint";
+import { Shares } from "shares.slint";
 
-// todo: what the token or the server still lacks, or ""
-export struct ConnectionRow { id: string, name: string, details: string, state: int, state-text: string, problem: string, new-certificate: bool, todo: string, token-id: string, bad-token: bool }
+// One server or cluster. fix: the button beside the problem, "Trust New Certificate", "Replace
+// Token" or "". todo: what the token or the server still lacks, or "". spare: another connection to
+// the same cluster, which is not needed, or ""
+export struct ConnectionRow { id: string, name: string, details: string, state: int, state-text: string, problem: string, fix: string, todo: string, token-id: string, bad-token: bool, spare: string, spare-id: string }
 
 // an entry in UniFi whose machine is gone
 export struct LeftoverRow { mac: string, name: string, details: string }
+
+// The title of a section with its one button.
+component Heading inherits HorizontalLayout {
+    in property <string> text;
+    in property <string> action;
+    in property <string> label;
+    callback act();
+    min-height: 32px;
+    padding-right: 18px;
+    SectionTitle { text: root.text; horizontal-stretch: 1; vertical-alignment: center; }
+    if root.action != "": Mid { Button { text: root.action; accessible-label: root.label; clicked => { root.act(); } } }
+}
+
+// A line in the card that it is about, with at most one button.
+component Line inherits VerticalLayout {
+    in property <string> text;
+    in property <bool> bad;
+    in property <string> action;
+    in property <string> label: root.action;
+    callback act();
+    Rectangle { height: 1px; background: Look.line; }
+    HorizontalLayout {
+        padding-left: 52px;
+        padding-right: 18px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 14px;
+        min-height: 48px;
+        Text { text: root.text; horizontal-stretch: 1; vertical-alignment: center; font-size: 12px; color: root.bad ? Look.bad : Look.text-dim; wrap: word-wrap; }
+        if root.action != "": Mid { Button { text: root.action; accessible-label: root.label; clicked => { root.act(); } } }
+    }
+}
+
+// One connection. Everything about it is in its card.
+component Entry inherits Card {
+    in property <string> icon;
+    in property <string> title;
+    in property <string> sub;
+    in property <int> state;
+    in property <string> state-text;
+    callback edit();
+    VerticalLayout {
+        HorizontalLayout {
+            min-height: 68px;
+            padding-left: 18px;
+            padding-right: 18px;
+            padding-top: 12px;
+            padding-bottom: 12px;
+            spacing: 14px;
+            Mid { Icon { text: root.icon; width: 20px; font-size: 18px; } }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 2px;
+                Text { text: root.title; font-size: 14px; color: Look.text; overflow: elide; }
+                Text { text: root.sub; font-size: 12px; color: Look.text-dim; wrap: word-wrap; }
+            }
+            State { state: root.state; text: root.state-text; width: 110px; }
+            Mid { Button { text: "Edit"; accessible-label: "Edit " + root.title; clicked => { root.edit(); } } }
+        }
+        @children
+    }
+}
+
+// The last line of a view: save, go back, or take it off the list, which asks first.
+component Ending inherits HorizontalLayout {
+    in property <string> save;
+    in property <string> label: root.save;
+    in property <bool> ready: true;
+    in property <bool> removable;
+    in property <string> question: "Take it off this list?";
+    property <bool> asking;
+    callback saved();
+    callback back();
+    callback remove();
+    padding-top: 8px;
+    spacing: 8px;
+    Button { text: root.save; accessible-label: root.label; primary: true; enabled: root.ready; clicked => { root.saved(); } }
+    Button { text: "Cancel"; clicked => { root.back(); } }
+    Rectangle { horizontal-stretch: 1; }
+    if root.asking: Text { text: root.question; color: Look.text; vertical-alignment: center; }
+    if root.removable: Button { text: root.asking ? "Yes, Remove" : "Remove"; clicked => { if (root.asking) { root.remove(); } else { root.asking = true; } } }
+    if root.asking: Button { text: "Keep"; clicked => { root.asking = false; } }
+}
+
+component Field inherits SettingCard {
+    control-width: 300px;
+    fill: true;
+}
 
 component Copy inherits SettingCard {
     in property <bool> copied;
@@ -30,8 +122,9 @@ component TokenField inherits SettingCard {
 
 export component ConnectionsPage inherits Page {
     in property <[ConnectionRow]> rows;
-    // 0 the list, 1 adding a server, 2 editing one
-    in property <int> form;
+    // 0 the list, 1 adding a server, 2 editing one, 3 adding a TrueNAS, 4 editing one, 5 connecting
+    // UniFi, 6 editing that
+    in-out property <int> form;
     // the one that is edited
     in property <ConnectionRow> current;
     in-out property <string> name;
@@ -41,16 +134,16 @@ export component ConnectionsPage inherits Page {
     in property <bool> copied;
     // a new token replaces the saved one
     in-out property <bool> replacing;
-    // asked before a server is taken off the list
-    property <bool> removing;
     property <bool> new-token: root.replacing || root.current.bad-token;
+    // the connection that is not needed and that the user is asked about
+    property <string> dropping;
     // details is "" without a connection to UniFi
     in property <ConnectionRow> unifi;
     in-out property <string> u-address;
     in-out property <string> u-user;
     in-out property <string> u-password;
     in property <string> u-message;
-    property <bool> removing-unifi;
+    callback edit-unifi();
     callback save-unifi();
     callback remove-unifi();
     in property <[LeftoverRow]> leftovers;
@@ -68,41 +161,48 @@ export component ConnectionsPage inherits Page {
     // true: with a new token
     callback copy-command(bool);
     callback save();
-    changed form => { root.removing = false; }
-    title: root.form == 1 ? "Add a Proxmox Server" : root.form == 2 ? "Edit " + root.current.name : "Connections";
-    action: root.form == 0 ? "Add a Proxmox Server" : "";
-    act => { root.add(); }
+    title: ["Connections", "Add a Proxmox Server", "Edit " + root.current.name, "Add a TrueNAS", "Edit " + Shares.editing, "Connect UniFi", "Edit UniFi"][root.form];
 
     // ---- the list
-    if root.form == 0: SectionTitle { text: "Proxmox"; }
-    if root.form == 0 && root.rows.length == 0: Hint { text: "No server yet. Press Add a Proxmox Server."; }
-    for r in root.form == 0 ? root.rows : []: VerticalLayout {
+    if root.form == 0: VerticalLayout {
         spacing: 6px;
-        RowCard {
+        Heading { text: "Proxmox"; action: "Add"; label: "Add a Proxmox Server"; act => { root.add(); } }
+        if root.rows.length == 0: RowCard { icon: Ic.server; title: "No Server Yet"; sub: "Add one, and its virtual machines appear in Crawlspace"; }
+        for r in root.rows: Entry {
             icon: Ic.server;
             title: r.name;
             sub: r.details;
             state: r.state;
             state-text: r.state-text;
-            state-width: 116px;
-            Mid { Button { text: "Edit"; accessible-label: "Edit " + r.name; clicked => { root.edit(r.id); } } }
+            edit => { root.edit(r.id); }
+            if r.problem != "": Line { text: r.problem; bad: true; action: r.fix; act => { if (r.bad-token) { root.edit(r.id); } else { root.trust(r.id); } } }
+            if r.todo != "": Line { text: r.todo; action: "Set Up"; label: "Set Up " + r.name; act => { root.edit(r.id); } }
+            if r.spare != "" && root.dropping != r.spare-id: Line { text: r.spare + " leads to the same cluster, so you don’t need it."; action: "Remove"; label: "Remove " + r.spare; act => { root.dropping = r.spare-id; } }
+            if r.spare != "" && root.dropping == r.spare-id: Line { text: "Take " + r.spare + " off this list? " + r.name + " still shows all machines of the cluster."; action: "Yes, Remove"; act => { root.dropping = ""; root.remove(r.spare-id); } }
         }
-        if r.problem != "": HorizontalLayout {
-            padding-left: 18px;
-            padding-right: 18px;
-            padding-bottom: 6px;
-            spacing: 14px;
-            Text { text: r.problem; horizontal-stretch: 1; vertical-alignment: center; font-size: 12px; color: Look.bad; wrap: word-wrap; }
-            if r.new-certificate: Mid { Button { text: "Trust New Certificate"; clicked => { root.trust(r.id); } } }
-            if r.bad-token: Mid { Button { text: "Replace Token"; clicked => { root.edit(r.id); } } }
+        Gap { }
+        Heading { text: "TrueNAS"; action: "Add"; label: "Add a TrueNAS"; act => { Shares.edit(""); } }
+        if Shares.rows.length == 0: RowCard { icon: Ic.storage; title: "Not Connected"; sub: "Optional. For shares, users and groups, with TrueNAS 25.04 or later"; }
+        for n in Shares.rows: Entry {
+            icon: Ic.storage;
+            title: n.address;
+            sub: n.details;
+            state: n.state;
+            state-text: n.state-text;
+            edit => { Shares.edit(n.address); }
+            if n.problem != "": Line { text: n.problem; bad: true; }
         }
-        if r.todo != "": HorizontalLayout {
-            padding-left: 18px;
-            padding-right: 18px;
-            padding-bottom: 6px;
-            spacing: 14px;
-            Text { text: r.todo; horizontal-stretch: 1; vertical-alignment: center; font-size: 12px; color: Look.text-dim; wrap: word-wrap; }
-            Mid { Button { text: "Set Up"; accessible-label: "Set Up " + r.name; clicked => { root.edit(r.id); } } }
+        Gap { }
+        Heading { text: "UniFi"; action: root.unifi.details == "" ? "Add" : ""; label: "Connect UniFi"; act => { root.edit-unifi(); } }
+        if root.unifi.details == "": RowCard { icon: Ic.globe; title: "Not Connected"; sub: "Optional. Gives each new machine its IP address and DNS name"; }
+        if root.unifi.details != "": Entry {
+            icon: Ic.globe;
+            title: "UniFi";
+            sub: root.unifi.details;
+            state: root.unifi.state;
+            state-text: root.unifi.state-text;
+            edit => { root.edit-unifi(); }
+            if root.unifi.problem != "": Line { text: root.unifi.problem; bad: true; }
         }
     }
 
@@ -123,8 +223,8 @@ export component ConnectionsPage inherits Page {
     if root.form == 1: SectionTitle { text: "3. Name the Server"; }
 
     // ---- both
-    if root.form != 0: SettingCard { icon: Ic.globe; title: "DNS Name"; description: "The name that DNS knows this server by"; control-width: 300px; fill: true; LineEdit { accessible-label: "DNS Name"; placeholder-text: "pve1.lan"; text <=> root.address; } }
-    if root.form != 0: SettingCard { icon: Ic.tag; title: "Name"; description: "As you want to see it in Crawlspace"; control-width: 300px; fill: true; LineEdit { accessible-label: "Name"; placeholder-text: "Attic"; text <=> root.name; } }
+    if root.form == 1 || root.form == 2: SettingCard { icon: Ic.globe; title: "DNS Name"; description: "The name that DNS knows this server by"; control-width: 300px; fill: true; LineEdit { accessible-label: "DNS Name"; placeholder-text: "pve1.lan"; text <=> root.address; } }
+    if root.form == 1 || root.form == 2: SettingCard { icon: Ic.tag; title: "Name"; description: "As you want to see it in Crawlspace"; control-width: 300px; fill: true; LineEdit { accessible-label: "Name"; placeholder-text: "Attic"; text <=> root.name; } }
 
     // ---- editing
     if root.form == 2: Gap { }
@@ -145,49 +245,78 @@ export component ConnectionsPage inherits Page {
         copied: root.copied;
         copy => { root.copy-command(false); }
     }
-    if root.message != "": Text { text: root.message; color: Look.bad; wrap: word-wrap; }
-    if root.form != 0: HorizontalLayout {
-        padding-top: 4px;
-        spacing: 8px;
-        Button { text: root.form == 1 ? "Save and Connect" : "Save"; primary: true; clicked => { root.save(); } }
-        Button { text: "Cancel"; clicked => { root.back(); } }
-        Rectangle { horizontal-stretch: 1; }
-        if root.form == 2 && root.removing: Text { text: "Take it off this list?"; color: Look.text; vertical-alignment: center; }
-        if root.form == 2: Button { text: root.removing ? "Yes, Remove" : "Remove"; clicked => { if (root.removing) { root.remove(root.current.id); } else { root.removing = true; } } }
-        if root.form == 2 && root.removing: Button { text: "Keep"; clicked => { root.removing = false; } }
+    if root.message != "" && root.form <= 2: Text { text: root.message; color: Look.bad; wrap: word-wrap; }
+    if root.form == 1 || root.form == 2: Ending {
+        save: root.form == 1 ? "Save and Connect" : "Save";
+        removable: root.form == 2;
+        saved => { root.save(); }
+        back => { root.back(); }
+        remove => { root.remove(root.current.id); }
     }
 
     // ---- TrueNAS
-    if root.form == 0: Gap { }
-    if root.form == 0: NasConnections { }
+    if (root.form == 3 && Shares.found-text != ""): Hint { text: Shares.found-text; }
+    if root.form == 3: VerticalLayout {
+        spacing: 6px;
+        for f in Shares.found: RowCard {
+            icon: Ic.storage;
+            title: f.address != "" ? f.address : "No DNS Name";
+            sub: f.details;
+            state: f.good ? 0 : 3;
+            state-text: f.address == "" ? "" : f.good ? "TrueNAS" : "No answer";
+            state-width: 100px;
+            if f.address != "": Mid { Button { text: Shares.address == f.address ? "Picked" : "Use"; accessible-label: "Use " + f.address; primary: Shares.address == f.address; clicked => { Shares.address = f.address; } } }
+        }
+        Gap { }
+    }
+    if root.form == 3 || root.form == 4: VerticalLayout {
+        spacing: 6px;
+        Field { icon: Ic.globe; title: "DNS Name"; description: root.form == 3 ? "Pick one above, or type it" : "The name that DNS knows it by"; LineEdit { accessible-label: "DNS Name of the TrueNAS"; placeholder-text: "truenas.lan"; text <=> Shares.address; } }
+        Field { icon: Ic.person; title: "User"; description: "The one you sign in with on its web page"; LineEdit { accessible-label: "TrueNAS User"; placeholder-text: "truenas_admin"; text <=> Shares.user; } }
+        Field { icon: Ic.key; title: "Password"; description: "Used once, to make an API key, and not saved. You can also paste an API key"; LineEdit { accessible-label: "TrueNAS Password"; input-type: password; text <=> Shares.password; accepted => { Shares.connect(); } } }
+        if Shares.connect-message != "": Text { text: Shares.connect-message; color: Look.bad; wrap: word-wrap; }
+        Ending {
+            save: Shares.connecting ? "Connecting…" : "Save and Connect";
+            label: "Connect This TrueNAS";
+            ready: !Shares.connecting;
+            removable: root.form == 4;
+            saved => { Shares.connect(); }
+            back => { root.back(); }
+            remove => { Shares.remove(Shares.editing); root.back(); }
+        }
+    }
 
     // ---- UniFi
-    if root.form == 0: Gap { }
-    if root.form == 0: SectionTitle { text: "UniFi (Optional)"; }
-    if root.form == 0: Hint { text: "For each new machine Crawlspace reserves the IP address and adds the DNS name in UniFi. When you remove a machine here, its entry goes too. Other entries are never changed. Ubiquiti does not support this way in, so an update of UniFi can end it. Then you do those two steps yourself."; }
-    if root.form == 0 && root.unifi.details != "": RowCard {
-        icon: Ic.globe;
-        title: "UniFi";
-        sub: root.unifi.details;
-        state: root.unifi.state;
-        state-text: root.unifi.state-text;
-        state-width: 116px;
-        if !root.removing-unifi: Mid { Button { text: "Remove"; accessible-label: "Remove UniFi"; clicked => { root.removing-unifi = true; } } }
-        if root.removing-unifi: Text { text: "Forget the sign-in?"; color: Look.text; vertical-alignment: center; }
-        if root.removing-unifi: Mid { Button { text: "Yes, Remove"; clicked => { root.removing-unifi = false; root.remove-unifi(); } } }
-        if root.removing-unifi: Mid { Button { text: "Keep"; clicked => { root.removing-unifi = false; } } }
-    }
-    if root.form == 0 && root.unifi.problem != "": Text { text: root.unifi.problem; font-size: 12px; color: Look.bad; wrap: word-wrap; }
-    if root.form == 0 && root.unifi.details != "": SettingCard {
-        icon: Ic.info;
-        title: "Entries Left Over";
-        description: "Of machines that were removed in Proxmox itself. You pick which ones go.";
-        control-width: 180px;
-        Button { text: "Look for Them"; enabled: !root.left-busy; clicked => { root.removing-left = ""; root.find-left(); } }
-    }
-    if root.form == 0 && root.unifi.details != "" && root.left-text != "": Hint { text: root.left-text; }
-    if root.form == 0 && root.unifi.details != "": VerticalLayout {
+    if root.form == 5: Hint { text: "Crawlspace reserves the address of each new machine and adds its DNS name. Removing a machine takes its entry away too. It never touches other entries by itself. Ubiquiti does not support this way in, so an update of UniFi can end it."; }
+    if root.form == 5: Gap { }
+    if root.form == 5 || root.form == 6: VerticalLayout {
         spacing: 6px;
+        Field { icon: Ic.globe; title: "Gateway"; description: "Its DNS name"; LineEdit { accessible-label: "UniFi Gateway"; placeholder-text: "unifi.lan"; text <=> root.u-address; } }
+        Field { icon: Ic.person; title: "User"; description: "A local admin made for Crawlspace, with Site Admin for Network and nothing else"; LineEdit { accessible-label: "UniFi User"; placeholder-text: "crawlspace"; text <=> root.u-user; } }
+        Field { icon: Ic.key; title: "Password"; description: root.form == 6 ? "Leave it empty to keep the saved one" : "Kept encrypted on this PC"; LineEdit { accessible-label: "UniFi Password"; input-type: password; text <=> root.u-password; accepted => { root.save-unifi(); } } }
+        if root.u-message != "": Text { text: root.u-message; color: Look.bad; wrap: word-wrap; }
+        Ending {
+            save: "Save and Connect";
+            label: "Connect This UniFi";
+            removable: root.form == 6;
+            question: "Forget the sign-in?";
+            saved => { root.save-unifi(); }
+            back => { root.back(); }
+            remove => { root.remove-unifi(); }
+        }
+    }
+    if root.form == 6: VerticalLayout {
+        spacing: 6px;
+        Gap { }
+        SectionTitle { text: "Clean Up"; }
+        SettingCard {
+            icon: Ic.info;
+            title: "Entries Left Over";
+            description: "Of machines that were removed in Proxmox itself. You pick which ones go";
+            control-width: 180px;
+            Button { text: "Look for Them"; enabled: !root.left-busy; clicked => { root.removing-left = ""; root.find-left(); } }
+        }
+        if root.left-text != "": Hint { text: root.left-text; }
         for e in root.leftovers: RowCard {
             icon: Ic.desktop;
             title: e.name;
@@ -197,14 +326,5 @@ export component ConnectionsPage inherits Page {
             if root.removing-left == e.mac: Mid { Button { text: "Delete"; primary: true; enabled: !root.left-busy; clicked => { root.removing-left = ""; root.remove-left(e.mac); } } }
             if root.removing-left == e.mac: Mid { Button { text: "Keep"; clicked => { root.removing-left = ""; } } }
         }
-    }
-    if root.form == 0 && root.unifi.details == "": SettingCard { icon: Ic.globe; title: "Gateway"; description: "Its DNS name"; control-width: 300px; fill: true; LineEdit { accessible-label: "UniFi Gateway"; placeholder-text: "unifi.lan"; text <=> root.u-address; } }
-    if root.form == 0 && root.unifi.details == "": SettingCard { icon: Ic.tag; title: "User"; description: "A local admin made for Crawlspace, with Site Admin for Network and nothing else"; control-width: 300px; fill: true; LineEdit { accessible-label: "UniFi User"; placeholder-text: "crawlspace"; text <=> root.u-user; } }
-    if root.form == 0 && root.unifi.details == "": SettingCard { icon: Ic.key; title: "Password"; description: "Kept encrypted on this PC"; control-width: 300px; fill: true; LineEdit { accessible-label: "UniFi Password"; input-type: password; text <=> root.u-password; } }
-    if root.form == 0 && root.u-message != "": Text { text: root.u-message; color: Look.bad; wrap: word-wrap; }
-    if root.form == 0 && root.unifi.details == "": HorizontalLayout {
-        padding-top: 4px;
-        alignment: start;
-        Button { text: "Connect UniFi"; clicked => { root.save-unifi(); } }
     }
 }

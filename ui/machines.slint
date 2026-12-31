@@ -5,7 +5,8 @@ import { Look, Icon, Ic, IconButton, Page, Gap, Mid, State, Card, Hint, SectionT
 export struct MachineRow { vmid: int, name: string, details: string, state: int, state-text: string, running: bool, usable: bool, ssh: bool, desktop: bool, problem: string, typed: string, about-address: string }
 // a new machine that was not finished
 export struct UnfinishedRow { mac: string, name: string, details: string, busy: bool }
-export struct HostRow { id: string, name: string, summary: string, memory: string, failed: bool, ssh: string, machines: [MachineRow] }
+// id: the connection that answers. whole: the same for all connections to a cluster
+export struct HostRow { id: string, whole: string, name: string, summary: string, note: string, memory: string, failed: bool, ssh: string, machines: [MachineRow] }
 
 // What both windows show, and what a click asks for.
 export global Machines {
@@ -163,13 +164,14 @@ component MachineMore inherits VerticalLayout {
 
 component MachineCard inherits Rectangle {
     in property <string> host;
+    in property <string> whole;
     in property <MachineRow> m;
     // the tray panel: no card around it and less room
     in property <bool> small;
-    // one machine is open at a time: "host/number"
+    // one machine is open at a time: "whole/number"
     in-out property <string> opened;
     in-out property <int> ask;
-    property <string> me: root.host + "/" + root.m.vmid;
+    property <string> me: root.whole + "/" + root.m.vmid;
     property <bool> open: root.opened == root.me;
     border-radius: root.small ? 0px : 6px;
     background: root.small ? transparent : Look.card;
@@ -205,7 +207,7 @@ component MachineCard inherits Rectangle {
             }
             if !root.small: State { state: root.m.state; text: root.m.state-text; width: 104px; }
             HorizontalLayout {
-                min-width: root.small ? 0px : 140px;
+                min-width: root.small ? 0px : 164px;
                 alignment: end;
                 spacing: 8px;
                 if root.m.ssh: Mid { Button { text: "Open SSH"; clicked => { Machines.ssh(root.host, root.m.vmid); } } }
@@ -240,6 +242,9 @@ export component MachinesPage inherits Page {
     // the unfinished one that the user is asked about
     property <string> cleaning;
     title: "Virtual Machines";
+    notice: Machines.notice;
+    notice-bad: Machines.notice-bad;
+    close-notice => { Machines.close-notice(); }
     action: Machines.hosts.length > 0 ? "New Virtual Machine" : "";
     act => { Machines.create(); }
     if Machines.hosts.length == 0: Card {
@@ -255,16 +260,6 @@ export component MachinesPage inherits Page {
                 Hint { text: "Add a Proxmox server, and its machines appear here."; }
             }
             Mid { Button { text: "Set Up Crawlspace"; primary: true; clicked => { root.connections(); } } }
-        }
-    }
-    if Machines.notice != "": Card {
-        HorizontalLayout {
-            padding: 14px;
-            padding-left: 18px;
-            spacing: 14px;
-            Mid { Icon { text: Ic.info; width: 20px; font-size: 18px; } }
-            Text { horizontal-stretch: 1; text: Machines.notice; font-size: 14px; color: Machines.notice-bad ? Look.bad : Look.text; vertical-alignment: center; wrap: word-wrap; }
-            Mid { Button { text: "OK"; clicked => { Machines.close-notice(); } } }
         }
     }
     for u in Machines.unfinished: RowCard {
@@ -286,8 +281,10 @@ export component MachinesPage inherits Page {
             if i == 0: Button { text: "Refresh"; clicked => { Machines.refresh(); } }
             if h.ssh != "": Button { text: "Open SSH"; accessible-label: "Open SSH to " + h.name; clicked => { Machines.host-ssh(h.ssh); } }
         }
-        Hint { text: h.summary; color: h.failed ? Look.bad : Look.text-dim; }
-        for m in h.machines: MachineCard { host: h.id; m: m; opened <=> root.opened; ask <=> root.ask; }
+        // (one line, so that new numbers in it move nothing)
+        Hint { text: h.summary; color: h.failed ? Look.bad : Look.text-dim; wrap: h.failed ? word-wrap : no-wrap; overflow: h.failed ? clip : elide; }
+        if h.note != "": Hint { text: h.note; }
+        for m in h.machines: MachineCard { host: h.id; whole: h.whole; m: m; opened <=> root.opened; ask <=> root.ask; }
     }
 }
 
@@ -356,7 +353,7 @@ export component PanelWindow inherits Window {
                             Text { text: h.name; font-size: 12px; font-weight: 600; color: Look.text-dim; horizontal-stretch: 1; overflow: elide; }
                             Text { text: h.memory; font-size: 12px; color: h.failed ? Look.bad : Look.text-dim; }
                         }
-                        for m in h.machines: MachineCard { small: true; host: h.id; m: m; opened <=> root.opened; ask <=> root.ask; }
+                        for m in h.machines: MachineCard { small: true; host: h.id; whole: h.whole; m: m; opened <=> root.opened; ask <=> root.ask; }
                     }
                 }
             }

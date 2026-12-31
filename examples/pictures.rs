@@ -80,7 +80,7 @@ fn write_png(path: &Path, w: u32, h: u32, px: &[Rgb8Pixel]) {
 /// Made-up Ubuntu servers; the first is open.
 fn servers(g: &Servers) {
     let share = |source: &str, target: &str, state, text: &str, action: &str| ShareRow { source: source.into(), target: target.into(), state, state_text: text.into(), action: action.into() };
-    let row = |vmid, name: &str, details: &str, state, text: &str, action: &str| ServerRow { host: "attic".into(), vmid, name: name.into(), details: details.into(), state, state_text: text.into(), checked: true, action: action.into(), ..Default::default() };
+    let row = |vmid, name: &str, details: &str, state, text: &str, action: &str| ServerRow { whole: "attic".into(), host: "attic".into(), vmid, name: name.into(), details: details.into(), state, state_text: text.into(), checked: true, action: action.into(), ..Default::default() };
     let shares = vec![
         share("truenas.home.arpa:/mnt/tank/videos, by NFS", "/mnt/videos", 0, "Mounted", "Remove"),
         share("old-nas.home.arpa:/volume1/video, by NFS. Not added by Crawlspace", "/mnt/old-nas", 2, "Not mounted", "Take Over"),
@@ -142,8 +142,12 @@ fn truenas(g: &Shares, name: &str) {
         g.set_parents(view::strings(["tank"].into_iter()));
         g.set_notice("The shares of /mnt/tank/videos are changed.".into());
     }
+    if name == "edit-truenas" {
+        g.set_editing("truenas.home.arpa".into());
+        g.set_address("truenas.home.arpa".into());
+        g.set_user("truenas_admin".into());
+    }
     if name == "connect-truenas" {
-        g.set_adding(true);
         g.set_user("truenas_admin".into());
         g.set_address("nas-2.home.arpa".into());
         g.set_found_text("These look like a TrueNAS by their names. Nothing is sent to one before you press Save and Connect.".into());
@@ -167,9 +171,19 @@ fn main() {
     let mut nameless = demo();
     nameless[0].reading.machines[0].dns = None;
     nameless[0].reading.machines[0].unnamed = Some(("media-1.home.arpa".into(), crawlspace::core::machines::Unnamed::Unknown));
+    let nobody = vec![];
     let mut broken = demo();
     broken[0].set_note(101, Some(Progress::Failed(Action::ShutDown)));
     broken[1].link = Link::Failed("The server's certificate has changed. If you installed it again, press Trust New Certificate.".into());
+
+    // a cluster that is connected through both of its hosts, and lacks something
+    let mut cluster = demo();
+    cluster[0].reading.cluster = "home".into();
+    cluster[0].reading.nodes[0].name = "attic".into();
+    let more = crawlspace::core::machines::Node { name: "basement".into(), ..cluster[1].reading.nodes[0].clone() };
+    cluster[0].reading.nodes.push(more);
+    cluster[0].reading.id = "c1".into();
+    cluster[1].reading = cluster[0].reading.clone();
 
     for dark in [false, true] {
         for (name, page, hosts, opened, ask, width, height) in [
@@ -179,7 +193,12 @@ fn main() {
             ("remove", 0, &hosts, "attic/103", 5, 1040, 900),
             ("shut-down", 0, &broken, "attic/101", 1, 1040, 760),
             ("ssh-keys", 1, &hosts, "", 0, 1040, 1000),
-            ("connections", 2, &broken, "", 0, 1040, 1000),
+            ("connections", 2, &cluster, "", 0, 1040, 760),
+            ("connections-problem", 2, &broken, "", 0, 1040, 760),
+            ("connections-empty", 2, &nobody, "", 0, 1040, 760),
+            ("connect-unifi", 2, &hosts, "", 0, 1040, 760),
+            ("edit-unifi", 2, &hosts, "", 0, 780, 900),
+            ("edit-truenas", 2, &hosts, "", 0, 1040, 600),
             ("connections-add", 2, &hosts, "", 0, 1040, 800),
             ("connections-small", 2, &hosts, "", 0, 780, 1000),
             ("connections-edit", 2, &hosts, "", 0, 1040, 760),
@@ -195,7 +214,7 @@ fn main() {
             ("people", 8, &hosts, "", 0, 1040, 1300),
             ("people-small", 8, &hosts, "", 0, 780, 1300),
             ("updates", 9, &hosts, "", 0, 1040, 760),
-            ("connect-truenas", 2, &hosts, "", 0, 1040, 1400),
+            ("connect-truenas", 2, &hosts, "", 0, 1040, 760),
             ("small", 0, &hosts, "attic/101", 0, 780, 480),
         ] {
             let w = MainWindow::new().unwrap();
@@ -204,8 +223,13 @@ fn main() {
             w.invoke_set_scheme(dark);
             view::machines(&w.global::<Machines>(), hosts);
             let token = "crawlspace@pve!app-1a2b".to_string();
-            w.set_connections(view::connections(hosts, |id| id == "basement" && matches!(hosts[1].link, Link::Failed(_)), |id| (token.clone(), false, id == "attic")));
-            if name.starts_with("connections-") && name != "connections-small" {
+            w.set_connections(view::connections(&Default::default(), hosts, |id| id == "basement" && matches!(hosts[1].link, Link::Failed(_)), |id| (token.clone(), false, id == "attic")).unwrap_or_default());
+            w.set_c_form(match name { "connect-truenas" => 3, "edit-truenas" => 4, "connect-unifi" => 5, "edit-unifi" => 6, _ => 0 });
+            if name == "edit-unifi" {
+                w.set_u_address("unifi.home.arpa".into());
+                w.set_u_user("crawlspace".into());
+            }
+            if ["connections-add", "connections-edit", "connections-replace"].contains(&name) {
                 w.set_c_form(if name == "connections-add" { 1 } else { 2 });
                 if name != "connections-add" {
                     w.set_c_row(w.get_connections().row_data(0).unwrap());
@@ -218,9 +242,9 @@ fn main() {
             w.set_proxmox_pattern(pattern.proxmox.as_str().into());
             w.set_dns_pattern(pattern.dns.as_str().into());
             w.set_pattern_hint(view::pattern_hint(&pattern).into());
-            view::unifi(&w, (name == "connections").then_some("unifi.home.arpa"), Some(&Ok(())));
+            view::unifi(&w, ["connections", "connections-problem", "connections-small", "edit-unifi"].contains(&name).then_some("unifi.home.arpa"), Some(&Ok(())));
             servers(&w.global::<Servers>());
-            if name != "shares-none" {
+            if name != "shares-none" && name != "connections-empty" {
                 truenas(&w.global::<Shares>(), name);
                 people(&w.global::<People>(), name);
                 if name == "updates" {
@@ -243,9 +267,9 @@ fn main() {
             w.set_packages("curl htop".into());
             w.set_security_updates(true);
             w.set_ssh_rows(ModelRc::new(VecModel::from(vec![
-                SshRow { host: "attic".into(), vmid: 101, name: "media-server".into(), details: "alex@media-server.home.arpa".into(), state: 0, state_text: "Key works".into(), can_put: false, can_free: false },
-                SshRow { host: "basement".into(), vmid: 101, name: "files".into(), details: "alex@files.home.arpa. The key works, but sudo asks for a password".into(), state: 1, state_text: "Sudo asks".into(), can_put: false, can_free: true },
-                SshRow { host: "basement".into(), vmid: 102, name: "web".into(), details: "alex@web.home.arpa".into(), state: 3, state_text: "No key yet".into(), can_put: true, can_free: false },
+                SshRow { whole: "".into(), host: "attic".into(), vmid: 101, name: "media-server".into(), details: "alex@media-server.home.arpa".into(), state: 0, state_text: "Key works".into(), can_put: false, can_free: false },
+                SshRow { whole: "".into(), host: "basement".into(), vmid: 101, name: "files".into(), details: "alex@files.home.arpa. The key works, but sudo asks for a password".into(), state: 1, state_text: "Sudo asks".into(), can_put: false, can_free: true },
+                SshRow { whole: "".into(), host: "basement".into(), vmid: 102, name: "web".into(), details: "alex@web.home.arpa".into(), state: 3, state_text: "No key yet".into(), can_put: true, can_free: false },
             ])));
             w.set_page(page);
             view::first_ips(&w, hosts, &[("attic/pve".to_string(), [192, 168, 1, 11].into()), ("basement/pve".to_string(), [192, 168, 1, 100].into())].into(), |_| false);
@@ -264,7 +288,7 @@ fn main() {
                 g.set_notice("web, its disks and its entry in UniFi are deleted. Its IP address and DNS name are free again.".into());
                 g.set_unfinished(ModelRc::new(VecModel::from(vec![UnfinishedRow { mac: "BC:24:11:00:00:09".into(), name: "vm-photos-1".into(), details: "BC:24:11:00:00:09, 192.168.1.29, photos-1.home.arpa".into(), busy: false }])));
             }
-            if name == "connections" {
+            if name == "edit-unifi" {
                 w.set_left_text("UniFi keeps these for machines that none of your Proxmox servers has. If you have a Proxmox server that is not on this page, its machines can be among them.".into());
                 w.set_leftovers(ModelRc::new(VecModel::from(vec![LeftoverRow { mac: "bc:24:11:00:00:08".into(), name: "vm-wiki-1".into(), details: "192.168.1.28, wiki-1.home.arpa".into() }])));
             }
@@ -336,5 +360,105 @@ fn main() {
             w.global::<Look>().set_window_width(width as f32 + 210.0);
             shot.take(w.window(), width, height, dark, name);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slint::platform::PointerEventButton;
+    use slint::LogicalPosition;
+
+    fn draw() -> Vec<Rgb8Pixel> {
+        let win = LAST.with(|l| l.borrow().clone().unwrap());
+        win.set_size(PhysicalSize::new(1040, 900));
+        let mut px = vec![Rgb8Pixel::default(); 1040 * 900];
+        for _ in 0..5 {
+            slint::platform::update_timers_and_animations();
+            win.request_redraw();
+            win.draw_if_needed(|r| {
+                r.render(&mut px, 1040);
+            });
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        px
+    }
+
+    /// What differs on the screen, as the first and the last line of it.
+    fn differs(a: &[Rgb8Pixel], b: &[Rgb8Pixel]) -> Option<(usize, usize)> {
+        let lines: Vec<usize> = (0..a.len()).filter(|i| a[*i] != b[*i]).map(|i| i / 1040).collect();
+        Some((*lines.first()?, *lines.last()?))
+    }
+
+    /// A machine is open and a name half typed while the servers are read again.
+    #[test]
+    fn a_refresh_moves_nothing() {
+        slint::platform::set_platform(Box::new(Paper(Instant::now()))).unwrap();
+        // a cluster, connected through both hosts, with two machines of one name
+        let mut hosts = demo();
+        hosts[0].reading.id = "c1".into();
+        let other = crawlspace::core::machines::Node { name: "pve2".into(), ..hosts[1].reading.nodes[0].clone() };
+        hosts[0].reading.nodes.push(other);
+        hosts[0].reading.machines[1].name = "media-server".into();
+        hosts[1].reading = hosts[0].reading.clone();
+        let w = MainWindow::new().unwrap();
+        let m = w.global::<Machines>();
+        view::machines(&m, &hosts);
+        w.set_opened("c1/101".into());
+        w.show().unwrap();
+        let empty = draw();
+        // the text box of the opened machine is found by clicking down the page
+        let mut typed = empty.clone();
+        let win = LAST.with(|l| l.borrow().clone().unwrap());
+        for y in (150..500).step_by(10) {
+            let position = LogicalPosition::new(420.0, y as f32);
+            win.dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+            win.dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+            for c in "wwwwww".chars() {
+                win.dispatch_event(WindowEvent::KeyPressed { text: c.into() });
+                win.dispatch_event(WindowEvent::KeyReleased { text: c.into() });
+            }
+            typed = draw();
+            if differs(&empty, &typed).is_some_and(|(a, b)| b - a > 5) && w.get_ask() == 0 {
+                break;
+            }
+            w.set_ask(0);
+        }
+        let changed = differs(&empty, &typed).expect("nothing was typed");
+        assert!(changed.1 - changed.0 < 40, "not only a text box changed: {changed:?}");
+        // the cursor blinks, so its line is left out of the comparison of single dots below
+        let same = |now: &[Rgb8Pixel], what: &str| {
+            let far = |i: &usize| now[*i] != typed[*i];
+            let n = (0..now.len()).filter(far).count();
+            assert!(n < 40, "{what}: {n} dots changed, in lines {:?}", differs(now, &typed));
+        };
+        view::machines(&m, &hosts);
+        same(&draw(), "the same again");
+        // the first way to the cluster is lost for a moment, and the second one takes over
+        hosts[0].link = Link::Failed("No answer.".into());
+        view::machines(&m, &hosts);
+        assert_eq!(m.get_hosts().row_data(0).unwrap().id, "basement");
+        same(&draw(), "the other host answers");
+        // a new machine below the opened one leaves what is above it where it was
+        hosts[1].reading.machines.push(crawlspace::core::machines::Machine { vmid: 900, name: "zebra".into(), node: "pve".into(), ..Default::default() });
+        view::machines(&m, &hosts);
+        let now = draw();
+        // (without the menu on the left, which counts the machines)
+        let above = (0..changed.1 * 1040).filter(|i| i % 1040 > 260 && now[*i] != typed[*i]).count();
+        assert!(above < 40 && differs(&now, &typed).unwrap().1 > changed.1, "the new machine moved the opened one: {above}");
+    }
+
+    #[test]
+    fn lists_change_in_place() {
+        let all = view::renew(&ModelRc::default(), vec![(1, 'a'), (2, 'b'), (3, 'c')], |a, b| a.0 == b.0, |_, r| r).unwrap();
+        let now = |rows: Vec<(i32, char)>| {
+            assert!(view::renew(&all, rows.clone(), |a, b| a.0 == b.0, |_, r| r).is_none());
+            assert_eq!(all.iter().collect::<Vec<_>>(), rows);
+        };
+        now(vec![(1, 'a'), (3, 'x')]);
+        now(vec![(5, 'n'), (3, 'x'), (1, 'a'), (6, 'm')]);
+        now(vec![(1, 'a'), (6, 'm'), (5, 'n')]);
+        now(vec![]);
+        now(vec![(7, 'q')]);
     }
 }

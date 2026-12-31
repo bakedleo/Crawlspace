@@ -64,8 +64,9 @@ pub enum Deed {
     AddMember { name: String, full_name: String, password: String, groups: Vec<i64> },
     /// One that only owns files and never signs in.
     AddOwner { name: String, groups: Vec<i64> },
-    /// All its groups, and a new password if it is not empty.
-    EditMember { id: i64, groups: Vec<i64>, password: String },
+    /// The groups to join and to leave, and a new password if it is not empty. All other groups
+    /// stay, those that Crawlspace does not show too.
+    EditMember { id: i64, join: Vec<i64>, leave: Vec<i64>, password: String },
     DropMember(i64),
     AddGroup(String),
     DropGroup(i64),
@@ -378,7 +379,7 @@ impl Session {
             .rows::<Row>("group.query", json!([[["local", "=", true], ["builtin", "=", false]]]))
             .await?
             .into_iter()
-            .filter_map(|g| Some(Group { id: g.id.as_i64()?, gid: g.gid, name: if g.name.is_empty() { g.group.as_str()?.into() } else { g.name } }))
+            .filter_map(|g| Some(Group { admin: !g.roles.is_empty(), id: g.id.as_i64()?, gid: g.gid, name: if g.name.is_empty() { g.group.as_str()?.into() } else { g.name } }))
             .filter(|g| !own.iter().any(|(id, name)| *id == g.id && *name == g.name))
             .collect();
         groups.sort_by_key(|g| g.name.to_lowercase());
@@ -410,8 +411,15 @@ impl Session {
                 self.call("user.create", json!([{ "username": name, "full_name": full, "password": password, "smb": true, "group_create": true, "groups": groups, "shell": "/usr/sbin/nologin" }])).await?
             }
             Deed::AddOwner { name, groups } => self.call("user.create", json!([{ "username": name, "full_name": name, "password_disabled": true, "smb": false, "group_create": true, "groups": groups, "shell": "/usr/sbin/nologin" }])).await?,
-            Deed::EditMember { id, groups, password } => {
-                let mut form = json!({ "groups": groups });
+            Deed::EditMember { id, join, leave, password } => {
+                // (it takes the whole list, so that is made from what there is now)
+                let now = self.rows::<Row>("user.query", json!([[["id", "=", id]]])).await?.into_iter().find(|u| u.id.as_i64() == Some(*id)).ok_or("The TrueNAS does not know this user any more.")?;
+                let mut groups: Vec<i64> = now.groups.iter().filter(|g| !leave.contains(g)).copied().collect();
+                groups.extend(join.iter().filter(|g| !now.groups.contains(g)));
+                let mut form = json!({});
+                if groups != now.groups {
+                    form["groups"] = json!(groups);
+                }
                 if !password.is_empty() {
                     form["password"] = json!(password);
                 }
@@ -625,12 +633,12 @@ mod tests {
         let paths = ["/mnt/tank/music".to_string()];
         let r = nas.rights(&paths).await.unwrap();
         assert_eq!(r.members.iter().map(|m| (m.name.as_str(), m.admin, m.smb)).collect::<Vec<_>>(), [("admin", true, false), ("alex", false, true)]);
-        assert_eq!(r.groups, [Group { id: 90, gid: 3002, name: "family".into() }]);
+        assert_eq!(r.groups, [Group { id: 90, gid: 3002, name: "family".into(), admin: false }]);
         assert_eq!(r.acls[&paths[0]].problem(), None);
         for d in [
             Deed::Rights(paths[0].clone(), vec![(Who::Group(3002), Level::Change)], true),
             Deed::AddMember { name: "kim".into(), full_name: String::new(), password: "pw".into(), groups: vec![90] },
-            Deed::EditMember { id: 72, groups: vec![40], password: String::new() },
+            Deed::EditMember { id: 72, join: vec![91], leave: vec![90], password: String::new() },
             Deed::DropMember(72),
         ] {
             assert_eq!(nas.deed(&d, &paths).await.0, Ok(()));
@@ -639,7 +647,7 @@ mod tests {
         assert_eq!(done[0].1[0]["options"], json!({ "recursive": true, "traverse": false }));
         assert_eq!(done[0].1[0]["dacl"][1], json!({ "tag": "GROUP", "type": "ALLOW", "perms": { "BASIC": "MODIFY" }, "flags": { "BASIC": "INHERIT" }, "id": 3002 }));
         assert_eq!((&done[1].1[0]["full_name"], &done[1].1[0]["group_create"]), (&json!("kim"), &json!(true)));
-        assert_eq!(done[2].1, json!([72, { "groups": [40] }]));
+        assert_eq!(done[2].1, json!([72, { "groups": [40, 91] }]));
     }
 
     #[tokio::test]

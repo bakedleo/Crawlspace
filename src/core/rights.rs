@@ -187,6 +187,8 @@ pub struct Group {
     pub id: i64,
     pub gid: i64,
     pub name: String,
+    /// Its people may run the TrueNAS itself.
+    pub admin: bool,
 }
 
 /// Everything about rights, read at once.
@@ -234,13 +236,13 @@ pub fn name_problem(r: &Rights, name: &str, group: bool) -> Option<&'static str>
 
 /// Made-up rights for `--demo` and for pictures.
 pub fn demo() -> Rights {
-    let group = |id, name: &str| Group { id, gid: 3000 + id, name: name.into() };
+    let group = |id, name: &str| Group { id, gid: 3000 + id, name: name.into(), admin: false };
     let member = |id, name: &str, smb, groups: &[i64]| Member { id, name: name.into(), full_name: String::new(), smb, admin: false, groups: groups.to_vec() };
     let base = Acl { acltype: "NFS4".into(), gid: Some(0), acl: Some(vec![json!({ "tag": "owner@", "type": "ALLOW", "perms": { "BASIC": "FULL_CONTROL" }, "flags": { "BASIC": "INHERIT" }, "id": null })]) };
     let with = |new: &[(i64, Level)]| Acl { acl: Some(base.with(&new.iter().map(|(g, l)| (Who::Group(3000 + g), *l)).collect::<Vec<_>>())), ..base.clone() };
     let acls = [("videos", with(&[(1, Level::Change), (2, Level::Read)])), ("audio", with(&[(1, Level::Change)])), ("photos", with(&[(1, Level::Change)])), ("archive", with(&[])), ("apps", with(&[]))];
     Rights {
-        members: vec![member(1, "alex", true, &[1]), member(2, "media", false, &[1]), member(3, "sam", true, &[2])],
+        members: vec![Member { admin: true, ..member(4, "admin", false, &[]) }, member(1, "alex", true, &[1]), member(2, "media", false, &[1]), member(3, "sam", true, &[2])],
         groups: vec![group(1, "family"), group(2, "guests")],
         acls: acls.into_iter().map(|(n, a)| (format!("/mnt/tank/{n}"), a)).collect(),
     }

@@ -220,12 +220,13 @@ impl App {
                 let g = w.global::<People>();
                 let m = r.members.iter().find(|m| m.id == id as i64 && form == 3);
                 g.set_member(id);
+                g.set_admin(m.is_some_and(|m| m.admin));
                 g.set_name(m.map(|m| m.name.as_str()).unwrap_or_default().into());
                 g.set_full_name(SharedString::new());
                 g.set_password(SharedString::new());
                 g.set_signs_in(true);
                 g.set_message(SharedString::new());
-                g.set_picks(ModelRc::new(VecModel::from(r.groups.iter().map(|x| PickRow { id: x.id as i32, name: x.name.as_str().into(), on: m.is_some_and(|m| m.groups.contains(&x.id)) }).collect::<Vec<_>>())));
+                g.set_picks(ModelRc::new(VecModel::from(r.groups.iter().filter(|x| !m.is_some_and(|m| m.admin) || !x.admin).map(|x| PickRow { id: x.id as i32, name: x.name.as_str().into(), on: m.is_some_and(|m| m.groups.contains(&x.id)) }).collect::<Vec<_>>())));
                 g.set_form(form);
             }
             Click::Save => self.save_person(),
@@ -276,11 +277,10 @@ impl App {
             1 => (Deed::AddOwner { name: name.clone(), groups: picked }, format!("{name} is added.")),
             2 => (Deed::AddGroup(name.clone()), format!("The group {name} is added.")),
             _ => {
-                let Some(m) = r.members.iter().find(|m| m.id == g.get_member() as i64 && !m.admin) else { return };
-                // (the groups that are not on this page stay)
-                let mut groups: Vec<i64> = m.groups.iter().filter(|i| !r.groups.iter().any(|x| x.id == **i)).copied().collect();
-                groups.extend(picked);
-                (Deed::EditMember { id: m.id, groups, password }, format!("{name} is changed."))
+                let Some(m) = r.members.iter().find(|m| m.id == g.get_member() as i64) else { return };
+                let leave = g.get_picks().iter().filter(|p| !p.on).map(|p| p.id as i64).collect();
+                // (the password of an admin is changed in TrueNAS)
+                (Deed::EditMember { id: m.id, join: picked, leave, password: if m.admin { String::new() } else { password } }, format!("{name} is changed."))
             }
         };
         self.do_deed(deed, said);
@@ -299,9 +299,12 @@ fn made_up(r: &mut Rights, d: &Deed) {
         }
         Deed::AddMember { name, groups, .. } => r.members.push(member(name, groups, true)),
         Deed::AddOwner { name, groups } => r.members.push(member(name, groups, false)),
-        Deed::EditMember { id, groups, .. } => r.members.iter_mut().filter(|m| m.id == *id).for_each(|m| m.groups = groups.clone()),
+        Deed::EditMember { id, join, leave, .. } => r.members.iter_mut().filter(|m| m.id == *id).for_each(|m| {
+            m.groups.retain(|g| !leave.contains(g) && !join.contains(g));
+            m.groups.extend(join);
+        }),
         Deed::DropMember(id) => r.members.retain(|m| m.id != *id),
-        Deed::AddGroup(name) => r.groups.push(rights::Group { id, gid: 3000 + id, name: name.clone() }),
+        Deed::AddGroup(name) => r.groups.push(rights::Group { id, gid: 3000 + id, name: name.clone(), admin: false }),
         Deed::DropGroup(id) => r.groups.retain(|g| g.id != *id),
     }
 }

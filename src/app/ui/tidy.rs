@@ -322,11 +322,9 @@ impl App {
                 busy: self.tidy.cleaning.as_ref() == Some(&u.mac),
             })
             .collect();
-        use slint::Model;
-        // (the same rows stay, so that a click is not lost)
         let g = w.global::<Machines>();
-        if !g.get_unfinished().iter().eq(rows.iter().cloned()) {
-            g.set_unfinished(ModelRc::new(slint::VecModel::from(rows)));
+        if let Some(all) = view::renew(&g.get_unfinished(), rows, |a, b| a.mac == b.mac, |_, r| r) {
+            g.set_unfinished(all);
         }
     }
 

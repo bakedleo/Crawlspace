@@ -204,14 +204,18 @@ export component Gap inherits Rectangle { height: 10px; }
 
 export component Mid inherits VerticalLayout { alignment: center; }
 
-// A page of the main window: title, one main action, and its cards, which scroll.
-export component Page inherits Rectangle {
+// A page of the main window: title, one main action, and its cards, which scroll. A notice is
+// below them, so that it moves nothing when it comes.
+export component Page inherits VerticalLayout {
     in property <string> title;
     in property <string> action;
+    in property <string> notice;
+    in property <bool> notice-bad;
+    callback close-notice();
     callback act();
     sv := ScrollView {
-        width: 100%;
-        height: 100%;
+        vertical-stretch: 1;
+        min-height: 100px;
         content-width: self.visible-width;
         content-height: body.preferred-height;
         body := VerticalLayout {
@@ -226,6 +230,23 @@ export component Page inherits Rectangle {
             }
             Rectangle { height: 8px; }
             @children
+        }
+    }
+    if root.notice != "": VerticalLayout {
+        padding-left: 28px;
+        padding-right: 28px;
+        padding-top: 8px;
+        padding-bottom: 14px;
+        Card {
+            HorizontalLayout {
+                padding: 14px;
+                padding-left: 18px;
+                padding-right: 18px;
+                spacing: 14px;
+                Mid { Icon { text: Ic.info; width: 20px; font-size: 18px; } }
+                Text { horizontal-stretch: 1; text: root.notice; font-size: 14px; color: root.notice-bad ? Look.bad : Look.text; vertical-alignment: center; wrap: word-wrap; }
+                Mid { Button { text: "OK"; clicked => { root.close-notice(); } } }
+            }
         }
     }
 }

@@ -98,6 +98,7 @@ pub enum Click {
     Address(String, u32, String),
     Server(care::ServerClick),
     SaveUnifi,
+    EditUnifi,
     RemoveUnifi,
     Patterns,
     FirstIp(String, String),
@@ -556,12 +557,14 @@ impl App {
                 let c = self.settings.connections.iter().find(|c| c.id == id);
                 (c.map(|c| c.token_id.clone()).unwrap_or_default(), self.bad_token.iter().any(|x| x == id), self.affinity.get(id) == Some(&false))
             };
-            let rows = view::connections(&self.hosts, |id| self.new_certificate.iter().any(|x| x == id), more);
+            let all = view::connections(&w.get_connections(), &self.hosts, |id| self.new_certificate.iter().any(|x| x == id), more);
+            if let Some(all) = all {
+                w.set_connections(all);
+            }
             use slint::Model;
-            if let Some(r) = rows.iter().find(|r| r.id == self.editing.as_str()) {
+            if let Some(r) = w.get_connections().iter().find(|r| r.id == self.editing.as_str()) {
                 w.set_c_row(r);
             }
-            w.set_connections(rows);
             view::unifi(w, self.settings.unifi.as_ref().map(|u| u.address.as_str()), self.unifi_state.as_ref());
             view::first_ips(w, &self.hosts, &self.first_ips(), |k| self.settings.first_ips.contains_key(k));
         }
@@ -1036,6 +1039,10 @@ impl App {
             w.set_c_address(c.address.into());
             w.set_c_token(SharedString::new());
             w.set_c_message(SharedString::new());
+            // (the views of the others close too)
+            w.set_u_password(SharedString::new());
+            w.set_u_message(SharedString::new());
+            w.global::<crate::Shares>().set_password(SharedString::new());
         }
         self.show_state();
     }
@@ -1054,16 +1061,23 @@ impl App {
         });
     }
 
+    /// What a connection leads to, the same whichever host of a cluster answers. The servers of the
+    /// user's own list keep the name that all of them have.
+    fn whole(&self, id: &str) -> String {
+        self.hosts.iter().find(|h| h.id == id).map_or(id, |h| h.whole()).into()
+    }
+
     /// Where the addresses for new machines start: what the user typed, or right after the host.
     fn first_ip(&self, key: &str) -> Option<std::net::Ipv4Addr> {
-        match self.settings.first_ips.get(key) {
+        let keys = machines::keys_of(&self.hosts, key);
+        match keys.iter().find_map(|k| self.settings.first_ips.get(k)) {
             Some(typed) => *typed,
-            None => self.own.get(key).and_then(|o| names::after(*o)),
+            None => keys.iter().find_map(|k| self.own.get(k)).and_then(|o| names::after(*o)),
         }
     }
 
     fn first_ips(&self) -> std::collections::BTreeMap<String, std::net::Ipv4Addr> {
-        machines::shown(&self.hosts).flat_map(|h| h.reading.nodes.iter().map(move |n| format!("{}/{}", h.id, n.name))).filter_map(|k| Some((k.clone(), self.first_ip(&k)?))).collect()
+        machines::shown(&self.hosts).flat_map(|h| h.reading.nodes.iter().map(move |n| machines::keys_of(&self.hosts, &format!("{}/{}", h.id, n.name)).remove(0))).filter_map(|k| Some((k.clone(), self.first_ip(&k)?))).collect()
     }
 
     /// Finds out whether the server lets the app set processor affinity.
@@ -1118,18 +1132,26 @@ impl App {
         let address = clean_address(&w.get_u_address()).map_err(|_| "Type the DNS name of the gateway, such as unifi.lan.")?;
         // (Proxmox has a port of its own, and here none means the usual one)
         let (user, password) = (w.get_u_user().trim().to_string(), w.get_u_password().to_string());
-        if user.is_empty() || password.is_empty() {
+        // (left empty when it is edited: the saved one stays, but goes to no other device)
+        let saved = self.settings.unifi.as_ref().filter(|u| password.is_empty() && u.address == address).cloned();
+        if user.is_empty() || password.is_empty() && saved.is_none() {
             return Err("Type the user name and the password of the local admin.".into());
         }
         if self.demo {
             return Err("This is the demo. Start Crawlspace without --demo to add your servers.".into());
         }
-        let password_enc = sys::protect(&password).map_err(|e| {
-            log::error!("UniFi password not encrypted: {e}");
-            "Windows could not encrypt the password, so it was not saved.".to_string()
-        })?;
+        let (password_enc, fingerprint) = match saved {
+            Some(u) => (u.password_enc, u.fingerprint),
+            None => (
+                sys::protect(&password).map_err(|e| {
+                    log::error!("UniFi password not encrypted: {e}");
+                    "Windows could not encrypt the password, so it was not saved.".to_string()
+                })?,
+                String::new(),
+            ),
+        };
         w.set_u_password(SharedString::new());
-        self.settings.unifi = Some(crawlspace::core::settings::Unifi { address, user, password_enc, fingerprint: String::new() });
+        self.settings.unifi = Some(crawlspace::core::settings::Unifi { address, user, password_enc, fingerprint });
         self.save();
         self.connect_unifi();
         Ok(())
@@ -1348,6 +1370,7 @@ impl App {
                 details += ". The key works, but sudo asks for a password";
             }
             rows.push(SshRow {
+                whole: self.whole(&id).into(),
                 host: id.into(),
                 vmid: vmid as i32,
                 name: name.into(),
@@ -1360,9 +1383,8 @@ impl App {
         }
         let out: Vec<String> = machines::shown(&self.hosts).filter(|h| h.link == Link::Connected).flat_map(|h| h.reading.machines.iter().filter_map(|m| m.left_out())).collect();
         w.set_left_out(out.join("\n").into());
-        use slint::Model;
-        if !w.get_ssh_rows().iter().eq(rows.iter().cloned()) {
-            w.set_ssh_rows(ModelRc::new(VecModel::from(rows)));
+        if let Some(all) = view::renew(&w.get_ssh_rows(), rows, |a, b| a.whole == b.whole && a.vmid == b.vmid, |_, r| r) {
+            w.set_ssh_rows(all);
         }
     }
 
@@ -1630,9 +1652,21 @@ impl App {
                 }
             }
             Click::Server(c) => self.on_server_click(c),
+            Click::EditUnifi => {
+                let Some(w) = &self.main else { return };
+                let u = self.settings.unifi.as_ref();
+                w.set_u_address(u.map(|u| u.address.as_str()).unwrap_or_default().into());
+                w.set_u_user(u.map(|u| u.user.as_str()).unwrap_or_default().into());
+                w.set_u_password(SharedString::new());
+                w.set_u_message(SharedString::new());
+                w.set_c_form(if u.is_some() { 6 } else { 5 });
+            }
             Click::SaveUnifi => {
                 let r = self.save_unifi();
                 if let Some(w) = &self.main {
+                    if r.is_ok() {
+                        w.set_c_form(0);
+                    }
                     w.set_u_message(r.err().unwrap_or_default().into());
                 }
                 self.show_state();
@@ -1641,7 +1675,7 @@ impl App {
                 self.settings.unifi = None;
                 self.save();
                 self.connect_unifi();
-                self.show_state();
+                self.edit("");
             }
             Click::Patterns => {
                 let Some(w) = &self.main else { return };
@@ -1913,6 +1947,7 @@ fn wire_main(w: &MainWindow) {
     updates::wire(w);
     w.on_open_licenses(|| click(Click::Licenses));
     tidy::wire_main(w);
+    w.on_edit_unifi(|| click(Click::EditUnifi));
     w.on_save_unifi(|| click(Click::SaveUnifi));
     w.on_remove_unifi(|| click(Click::RemoveUnifi));
     w.on_patterns_edited(|| click(Click::Patterns));

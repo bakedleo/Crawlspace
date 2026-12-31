@@ -67,7 +67,8 @@ struct Apply {
 
 pub enum Done {
     Found(Vec<(String, String, bool)>),
-    Connected(String, String, Result<Box<(String, bool, String, Read)>, String>),
+    /// The address, the user, and the one that was edited or "".
+    Connected(String, String, String, Result<Box<(String, bool, String, Read)>, String>),
     Read(String, Result<Box<Read>, String>),
     /// What was asked for is done or not, and what there is now. The last: whether it was the
     /// changes of the open dataset.
@@ -95,8 +96,9 @@ pub enum Click {
     CloseNotice,
     NewDataset(String),
     MakeDataset,
-    Look,
     Connect,
+    /// Opens the view for one that is connected, or for a new one.
+    Edit(String),
     Remove(String),
 }
 
@@ -115,8 +117,8 @@ pub fn wire(w: &MainWindow) {
     g.on_close_notice(move || send(Click::CloseNotice));
     g.on_new_dataset(move |n| send(Click::NewDataset(n.into())));
     g.on_make_dataset(move || send(Click::MakeDataset));
-    g.on_look(move || send(Click::Look));
     g.on_connect(move || send(Click::Connect));
+    g.on_edit(move |n| send(Click::Edit(n.into())));
     g.on_remove(move |n| send(Click::Remove(n.into())));
 }
 
@@ -349,12 +351,11 @@ impl App {
         for (t, s) in &e.plan.on {
             rows.push(ChangeRow { title: format!("Mount It on {}", name(t)).into(), details: format!("At {}, {}, now and at each start", s.target(), if s.read_only { "read only" } else { "read and change" }).into() });
         }
-        use slint::Model;
-        if !g.get_servers().iter().eq(servers.iter().cloned()) {
-            g.set_servers(ModelRc::new(VecModel::from(servers)));
+        if let Some(all) = view::renew(&g.get_servers(), servers, |a, b| a.name == b.name, |_, r| r) {
+            g.set_servers(all);
         }
-        if !g.get_changes().iter().eq(rows.iter().cloned()) {
-            g.set_changes(ModelRc::new(VecModel::from(rows)));
+        if let Some(all) = view::renew(&g.get_changes(), rows, |a, b| a.title == b.title, |_, r| r) {
+            g.set_changes(all);
         }
         g.set_message(e.plan.problem.as_str().into());
     }
@@ -490,7 +491,7 @@ impl App {
                 g.set_found_text(if all.is_empty() { "No machine or UniFi entry looks like a TrueNAS, so type its DNS name." } else { "These look like a TrueNAS by their names. Nothing is sent to one before you press Save and Connect." }.into());
                 g.set_found(ModelRc::new(VecModel::from(all.into_iter().map(|(a, d, good)| FoundRow { address: a.into(), details: d.into(), good }).collect::<Vec<_>>())));
             }
-            Done::Connected(address, user, r) => {
+            Done::Connected(address, user, before, r) => {
                 let Some(w) = &self.main else { return };
                 let g = w.global::<Shares>();
                 g.set_connecting(false);
@@ -508,8 +509,11 @@ impl App {
                         g.set_password(SharedString::new());
                         g.set_address(SharedString::new());
                         g.set_connect_message(SharedString::new());
-                        g.set_adding(false);
+                        if matches!(w.get_c_form(), 3 | 4) && g.get_editing() == before.as_str() {
+                            w.set_c_form(0);
+                        }
                         log::info!("TrueNAS {} connected, {} datasets", reading.version, reading.datasets.len());
+                        self.forget_nas(&before);
                         self.settings.truenas.retain(|o| o.address != address);
                         self.settings.truenas.push(t);
                         self.save();
@@ -635,17 +639,34 @@ impl App {
                 g.set_new_on(address.into());
             }
             Click::MakeDataset => self.make_dataset(),
-            Click::Look => self.look_for_nas(),
             Click::Connect => self.connect_new(),
-            Click::Remove(address) => {
-                let ours = self.settings.truenas.iter().any(|t| t.address == address && t.key_ours);
-                self.settings.truenas.retain(|t| t.address != address);
-                self.save();
-                if let Some(o) = self.nas.list.remove(&address).filter(|_| ours && !self.demo) {
-                    self.rt.spawn(async move { o.client.drop_key().await });
+            Click::Edit(address) => {
+                let Some(w) = &self.main else { return };
+                let g = w.global::<Shares>();
+                g.set_editing(address.as_str().into());
+                g.set_address(address.as_str().into());
+                g.set_password(SharedString::new());
+                g.set_connect_message(SharedString::new());
+                g.set_user(self.nas_user(host_of(&address)).into());
+                w.set_c_form(if address.is_empty() { 3 } else { 4 });
+                if address.is_empty() {
+                    self.look_for_nas();
                 }
+            }
+            Click::Remove(address) => {
+                self.forget_nas(&address);
+                self.save();
                 self.show_nas();
             }
+        }
+    }
+
+    /// Takes one off the list, and Crawlspace's key off the TrueNAS.
+    fn forget_nas(&mut self, address: &str) {
+        let ours = self.settings.truenas.iter().any(|t| t.address == address && t.key_ours);
+        self.settings.truenas.retain(|t| t.address != address);
+        if let Some(o) = self.nas.list.remove(address).filter(|_| ours && !self.demo) {
+            self.rt.spawn(async move { o.client.drop_key().await });
         }
     }
 
@@ -768,7 +789,7 @@ impl App {
         let typed = g.get_password().to_string();
         let why = if self.demo {
             "This is the demo. Start Crawlspace without --demo to connect your TrueNAS."
-        } else if self.nas.list.contains_key(&address) {
+        } else if self.nas.list.contains_key(&address) && g.get_editing() != address.as_str() {
             "This one is connected already."
         } else if typed.trim().is_empty() {
             "Type the password of this user, or paste an API key."
@@ -780,6 +801,7 @@ impl App {
             return;
         }
         g.set_connecting(true);
+        let before = g.get_editing().to_string();
         let name = format!("Crawlspace-{}", hex_of_now());
         self.rt.spawn(async move {
             let work = async {
@@ -792,7 +814,7 @@ impl App {
                 Ok(Box::new((key, ours, fp, reading)))
             };
             let r = work.await;
-            push(Cmd::Nas(Done::Connected(address, user, r)));
+            push(Cmd::Nas(Done::Connected(address, user, before, r)));
         });
     }
 

@@ -64,17 +64,14 @@ impl App {
         let servers = self.servers();
         g.set_can_update_all(self.updating.is_empty() && servers.iter().any(|s| self.care.get(&s.target).is_some_and(|c| c.busy.is_none() && c.report.as_ref().is_some_and(|r| r.updates > Some(0)))));
         let rows: Vec<ServerRow> = servers.iter().map(|s| self.server_row(s)).collect();
-        // (only what changed, so that a text box in an opened server keeps its focus)
+        let keep = |was: &ServerRow, new: ServerRow| ServerRow {
+            shares: view::renew(&was.shares, new.shares.iter().collect(), |a, b| a.target == b.target, |_, r| r).unwrap_or(was.shares.clone()),
+            differences: view::renew(&was.differences, new.differences.iter().collect(), |a, b| a.title == b.title, |_, r| r).unwrap_or(was.differences.clone()),
+            ..new
+        };
         use slint::Model;
-        let old = g.get_rows();
-        if old.row_count() == rows.len() && old.iter().zip(&rows).all(|(a, b)| a.host == b.host && a.vmid == b.vmid) {
-            for (i, r) in rows.into_iter().enumerate() {
-                if old.row_data(i).map_or(true, |o| !same(&o, &r)) {
-                    old.set_row_data(i, r);
-                }
-            }
-        } else {
-            g.set_rows(ModelRc::new(VecModel::from(rows)));
+        if let Some(all) = view::renew(&g.get_rows(), rows, |a, b| a.whole == b.whole && a.vmid == b.vmid, keep) {
+            g.set_rows(all);
         }
     }
 
@@ -125,6 +122,7 @@ impl App {
         };
         let list = |r: &Report| r.differences(&self.settings.setup).iter().map(|d| DifferenceRow { title: d.title().into(), change: d.change(&self.settings.setup).into() }).collect::<Vec<_>>();
         ServerRow {
+            whole: self.whole(&s.id).into(),
             host: s.id.as_str().into(),
             vmid: s.vmid as i32,
             name: s.name.as_str().into(),
@@ -396,12 +394,6 @@ pub enum ServerClick {
 }
 
 /// Slint compares the lists inside a row by where they are, not by what is in them.
-fn same(a: &ServerRow, b: &ServerRow) -> bool {
-    use slint::Model;
-    let lists = a.shares.iter().eq(b.shares.iter()) && a.differences.iter().eq(b.differences.iter());
-    lists && ServerRow { shares: b.shares.clone(), differences: b.differences.clone(), ..a.clone() } == *b
-}
-
 pub fn wire(w: &MainWindow) {
     let g = w.global::<Servers>();
     let send = |c| click(Click::Server(c));

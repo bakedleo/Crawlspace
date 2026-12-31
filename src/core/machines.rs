@@ -129,6 +129,8 @@ pub struct Part<'a> {
     /// The name in DNS of the host, for SSH, or empty.
     pub ssh: String,
     pub summary: String,
+    /// What is missing for a feature, or empty.
+    pub note: String,
     pub memory: String,
     pub failed: bool,
     pub machines: Vec<&'a Machine>,
@@ -188,7 +190,12 @@ impl Host {
     /// The name under which the settings keep something about a machine. The same through every
     /// host of a cluster.
     pub fn key(&self, vmid: u32) -> String {
-        format!("{}/{vmid}", if self.reading.id.is_empty() { &self.id } else { &self.reading.id })
+        format!("{}/{vmid}", self.whole())
+    }
+
+    /// What this connection leads to: the same through every host of a cluster.
+    pub fn whole(&self) -> &str {
+        if self.reading.id.is_empty() { &self.id } else { &self.reading.id }
     }
 
     pub fn note(&self, vmid: u32) -> Option<&Progress> {
@@ -233,16 +240,22 @@ impl Host {
     }
 
     /// The hosts with their machines. A server of its own goes by the name the user gave it, the
-    /// hosts of a cluster by their own.
+    /// hosts of a cluster by their own. The headings stay while the server does not answer.
     pub fn parts(&self) -> Vec<Part<'_>> {
         let r = &self.reading;
-        let whole = |summary: String, memory: &str, failed| vec![Part { title: self.name.clone(), ssh: String::new(), summary, memory: memory.into(), failed, machines: r.machines.iter().collect() }];
-        match &self.link {
-            Link::Connecting => return whole(format!("Connecting to {}…", self.address), "Connecting…", false),
-            Link::Failed(why) => return whole(why.clone(), "Not connected", true),
-            Link::Connected => {}
-        }
         let several = r.nodes.len() > 1;
+        let lost = match &self.link {
+            Link::Connecting => Some((format!("Connecting to {}…", self.address), "Connecting…", false)),
+            Link::Failed(why) => Some((why.clone(), "Not connected", true)),
+            Link::Connected => None,
+        };
+        if let Some((summary, memory, failed)) = lost {
+            let part = |title: &str, ssh, machines| Part { title: title.into(), ssh, summary: summary.clone(), note: String::new(), memory: memory.into(), failed, machines };
+            return match several {
+                false => vec![part(&self.name, r.nodes.first().and_then(|n| self.ssh_name(&n.name)).unwrap_or_default(), r.machines.iter().collect())],
+                true => r.nodes.iter().map(|n| part(&n.name, self.ssh_name(&n.name).unwrap_or_default(), r.machines.iter().filter(|m| m.node == n.name).collect())).collect(),
+            };
+        }
         r.nodes
             .iter()
             .map(|n| {
@@ -263,10 +276,9 @@ impl Host {
                     summary = "Too few hosts of the cluster are on, so Proxmox allows no changes until more of them are back.".into();
                 }
                 let ssh = self.ssh_name(&n.name).unwrap_or_default();
-                if n.online && ssh.is_empty() {
-                    summary += &format!(" DNS does not know the name {}, so there is no Open SSH.", n.name);
-                }
+                let note = if n.online && ssh.is_empty() { format!("DNS does not know the name {}, so there is no Open SSH.", n.name) } else { String::new() };
                 Part {
+                    note,
                     ssh: if n.online { ssh } else { String::new() },
                     title: if several { n.name.clone() } else { self.name.clone() },
                     summary,
@@ -286,9 +298,18 @@ pub fn same_as<'a>(hosts: &'a [Host], h: &Host) -> Option<&'a Host> {
     same().find(|o| o.link == Link::Connected).or(same().next()).filter(|o| o.id != h.id)
 }
 
-/// The connections without those that show the same machines again.
+/// The connections without those that show the same machines again. A cluster keeps its place in
+/// the list, whichever of its connections stands for it.
 pub fn shown(hosts: &[Host]) -> impl Iterator<Item = &Host> {
-    hosts.iter().filter(|h| same_as(hosts, h).is_none())
+    hosts.iter().enumerate().filter(|(i, h)| !hosts[..*i].iter().any(|o| o.whole() == h.whole())).map(|(_, h)| same_as(hosts, h).unwrap_or(h))
+}
+
+/// The names under which the settings and the app keep something about a host of Proxmox, given
+/// one of them: one for each connection to its cluster, the first connection first.
+pub fn keys_of(hosts: &[Host], key: &str) -> Vec<String> {
+    let Some((id, node)) = key.split_once('/') else { return vec![] };
+    let Some(one) = hosts.iter().find(|h| h.id == id) else { return vec![key.into()] };
+    hosts.iter().filter(|h| h.whole() == one.whole()).map(|h| format!("{}/{node}", h.id)).collect()
 }
 
 impl Machine {
@@ -530,7 +551,7 @@ mod tests {
         h.reading.nodes = vec![node("a", true), node("b", true), node("c", true), node("d", false)];
         h.reading.peers = ["a", "b", "d"].map(|n| Peer { name: n.into(), address: format!("{n}.lan"), ..Default::default() }).to_vec();
         assert_eq!(h.parts().iter().map(|p| p.ssh.as_str()).collect::<Vec<_>>(), ["a.lan", "b.lan", "", ""]);
-        assert!(h.parts()[2].summary.contains("DNS does not know the name c"));
+        assert!(h.parts()[2].note.contains("DNS does not know the name c"));
     }
 
     #[test]
@@ -592,9 +613,19 @@ mod tests {
         hosts[0].link = Link::Failed("No answer.".into());
         assert_eq!(shown(&hosts).map(|h| h.id.as_str()).collect::<Vec<_>>(), ["basement"]);
         assert_eq!(overview(&hosts).0, Dot::Good);
+        // which changes neither what an opened machine goes by nor the order of the list
+        assert_eq!(hosts[0].key(101), hosts[1].key(101));
+        hosts.insert(1, Host::new("shed", "Shed", "pve3.home.arpa"));
+        assert_eq!(shown(&hosts).map(|h| h.id.as_str()).collect::<Vec<_>>(), ["basement", "shed"]);
+        assert_eq!(keys_of(&hosts, "basement/pve2"), ["attic/pve2", "basement/pve2"]);
+        assert_eq!(keys_of(&hosts, "shed/pve"), ["shed/pve"]);
+        // and with both ways lost the headings stay
+        hosts[2].link = Link::Failed("No answer.".into());
+        let lost = shown(&hosts).next().unwrap().parts();
+        assert_eq!(lost.iter().map(|p| (p.title.as_str(), p.machines.len(), p.failed)).collect::<Vec<_>>(), [("pve1", 4, true), ("pve2", 1, true)]);
         // servers whose number is not known are never taken for the same
         hosts.iter_mut().for_each(|h| h.reading.id.clear());
-        assert_eq!(shown(&hosts).count(), 2);
+        assert_eq!(shown(&hosts).count(), 3);
     }
 
     #[test]
