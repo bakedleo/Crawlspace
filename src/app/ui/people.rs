@@ -1,24 +1,35 @@
-//! The page of the users and groups of a TrueNAS.
+//! The page of the people and groups, the same on all TrueNAS servers.
 
 use super::*;
 use crate::{LevelRow, People, PickRow};
-use crawlspace::core::rights::{self, Level, Rights, Who};
-use crawlspace::net::nas::Deed;
+use crawlspace::core::accounts::{self, Account, All};
+use crawlspace::core::rights::{Level, Member, Rights, Who};
+use crawlspace::net::nas::{Deed, Join};
 use slint::Model;
+use std::collections::BTreeMap;
 
 #[derive(Default)]
 pub struct State {
-    /// The TrueNAS that is shown, by its address.
-    on: String,
-    rights: Option<Rights>,
-    busy: bool,
-    problem: String,
-    /// The path of the open dataset, and the levels that the user picked. The levels are also for
-    /// the reset, which has no path here.
-    open: String,
-    picked: Vec<(Who, String, Level)>,
+    /// What there is on each TrueNAS that answers.
+    all: All,
+    /// Why the others don't.
+    problems: BTreeMap<String, String>,
+    reading: Vec<String>,
+    work: Option<Work>,
+    /// The TrueNAS and the path of the open dataset, and the levels that the user picked. The
+    /// levels are also for the reset, which has only names.
+    open: (String, String),
+    picked: Vec<(Option<Who>, String, Level)>,
     /// Which of the people or groups were on when the page was opened.
     before: Vec<bool>,
+}
+
+/// Something that is being done on one or more servers.
+struct Work {
+    waiting: Vec<String>,
+    good: usize,
+    bad: Vec<String>,
+    said: String,
 }
 
 /// The page that resets permissions (People.form).
@@ -26,42 +37,42 @@ const RESET: i32 = 5;
 
 impl State {
     pub fn is_busy(&self) -> bool {
-        self.busy
+        self.work.is_some()
     }
 }
 
 pub enum Done {
     Read(String, Result<Box<Rights>, String>),
-    /// What was done, for the user, or why not, and what there is now.
-    Did(String, Result<String, String>, Option<Box<Rights>>),
+    /// What was done on this server or why not, and what there is now.
+    Did(String, Result<(), String>, Option<Box<Rights>>),
 }
 
 pub enum Click {
-    PickNas,
+    /// The TrueNAS and the path, or "" for none.
     Open(String),
     Level(i32, i32),
     SaveLevels,
-    Start(i32, i32),
+    /// The form, and the name of whom it is about.
+    Start(i32, String),
     Picked,
     Reset,
     Save,
-    DropMember(i32),
-    DropGroup(i32),
+    DropMember(String),
+    DropGroup(String),
     CloseNotice,
 }
 
 pub fn wire(w: &MainWindow) {
     let g = w.global::<People>();
     let send = |c| click(super::Click::People(c));
-    g.on_pick_nas(move || send(Click::PickNas));
     g.on_open(move |p| send(Click::Open(p.into())));
     g.on_level(move |i, l| send(Click::Level(i, l)));
     g.on_save_levels(move || send(Click::SaveLevels));
-    g.on_start(move |f, id| send(Click::Start(f, id)));
+    g.on_start(move |f, name| send(Click::Start(f, name.into())));
     g.on_save(move || send(Click::Save));
     g.on_reset(move || send(Click::Reset));
-    g.on_drop_member(move |id| send(Click::DropMember(id)));
-    g.on_drop_group(move |id| send(Click::DropGroup(id)));
+    g.on_drop_member(move |name| send(Click::DropMember(name.into())));
+    g.on_drop_group(move |name| send(Click::DropGroup(name.into())));
     g.on_close_notice(move || send(Click::CloseNotice));
     let weak = w.as_weak();
     g.on_pick(move |i, on| {
@@ -74,67 +85,74 @@ pub fn wire(w: &MainWindow) {
 }
 
 impl App {
-    /// The paths of the datasets on the TrueNAS that is shown.
-    fn paths(&self) -> Vec<String> {
-        self.nas.list.get(&self.people.on).and_then(|o| o.reading.as_ref()).map(|r| r.datasets.iter().filter(|d| !d.path.is_empty() && !d.locked).map(|d| d.path.clone()).collect()).unwrap_or_default()
+    /// The paths of the datasets on a TrueNAS.
+    fn paths(&self, address: &str) -> Vec<String> {
+        self.nas.list.get(address).and_then(|o| o.reading.as_ref()).map(|r| r.datasets.iter().filter(|d| !d.path.is_empty() && !d.locked).map(|d| d.path.clone()).collect()).unwrap_or_default()
     }
 
     pub fn open_people(&mut self) {
-        if !self.nas.list.contains_key(&self.people.on) {
-            self.people = State { on: self.nas.list.keys().next().cloned().unwrap_or_default(), ..Default::default() };
-        }
+        let there: Vec<String> = self.nas.list.keys().cloned().collect();
+        self.people.all.retain(|a, _| there.contains(a));
+        self.people.problems.retain(|a, _| there.contains(a));
         if self.demo {
-            self.people.rights.get_or_insert_with(rights::demo);
+            if self.people.all.is_empty() {
+                self.people.all = accounts::demo();
+                self.people.all.retain(|a, _| there.contains(a));
+            }
             return self.show_people();
         }
-        let on = self.people.on.clone();
-        let Some(o) = self.nas.list.get(&on).filter(|_| !self.people.busy) else { return self.show_people() };
-        self.people.busy = true;
-        let client = o.client.clone();
-        self.rt.spawn(async move {
-            // (the datasets may be new, too)
-            let work = async {
-                let r = client.read().await?;
-                let paths: Vec<String> = r.datasets.iter().filter(|d| !d.path.is_empty() && !d.locked).map(|d| d.path.clone()).collect();
-                push(Cmd::Nas(super::nas::Done::Read(on.clone(), Ok(Box::new(r)))));
-                client.rights(&paths).await
-            };
-            let r = work.await.map(Box::new);
-            push(Cmd::People(Done::Read(on, r)));
-        });
+        if self.people.work.is_none() {
+            for (on, o) in &self.nas.list {
+                if self.people.reading.contains(on) {
+                    continue;
+                }
+                self.people.reading.push(on.clone());
+                let (on, client) = (on.clone(), o.client.clone());
+                self.rt.spawn(async move {
+                    // (the datasets may be new, too)
+                    let work = async {
+                        let r = client.read().await?;
+                        let paths: Vec<String> = r.datasets.iter().filter(|d| !d.path.is_empty() && !d.locked).map(|d| d.path.clone()).collect();
+                        push(Cmd::Nas(super::nas::Done::Read(on.clone(), Ok(Box::new(r)))));
+                        client.rights(&paths).await
+                    };
+                    let r = work.await.map(Box::new);
+                    push(Cmd::People(Done::Read(on, r)));
+                });
+            }
+        }
         self.show_people();
     }
 
     pub fn show_people(&self) {
         let Some(w) = self.main.as_ref().filter(|w| w.get_page() == 8) else { return };
         let g = w.global::<People>();
-        let nases: Vec<&String> = self.nas.list.keys().collect();
-        g.set_nas(nases.iter().position(|n| **n == self.people.on).unwrap_or(0) as i32);
-        if !g.get_nases().iter().eq(nases.iter().map(|n| SharedString::from(n.as_str()))) {
-            g.set_nases(view::strings(nases.into_iter().map(|n| n.as_str())));
+        let p = &self.people;
+        g.set_servers(self.nas.list.len() as i32);
+        g.set_busy(p.work.is_some());
+        let problems: Vec<String> = p.problems.iter().map(|(a, why)| format!("{a}: {why} What you change here is not changed there until it answers.")).collect();
+        g.set_problem(problems.join("\n").into());
+        g.set_ready(!p.all.is_empty());
+        let open = if p.open.1.is_empty() { String::new() } else { format!("{}|{}", p.open.0, p.open.1) };
+        if g.get_opened() != open.as_str() {
+            g.set_opened(open.into());
         }
-        g.set_busy(self.people.busy);
-        g.set_problem(self.people.problem.as_str().into());
-        g.set_ready(self.people.rights.is_some());
-        if g.get_opened() != self.people.open.as_str() {
-            g.set_opened(self.people.open.as_str().into());
-        }
-        let Some(r) = &self.people.rights else { return };
-        view::people(&g, r);
-        let acl = r.acls.get(&self.people.open);
-        let rows: Vec<LevelRow> = self.people.picked.iter().map(|(_, n, l)| LevelRow { name: n.as_str().into(), level: *l as i32 }).collect();
+        view::people(&g, &p.all);
+        let rows: Vec<LevelRow> = p.picked.iter().map(|(_, n, l)| LevelRow { name: n.as_str().into(), level: *l as i32 }).collect();
         if !g.get_levels().iter().eq(rows.iter().cloned()) {
             g.set_levels(ModelRc::new(VecModel::from(rows)));
         }
-        let picked: Vec<(Who, Level)> = self.people.picked.iter().map(|(w, _, l)| (*w, *l)).collect();
-        g.set_levels_warning(r.warning(&self.people.open, &picked).unwrap_or_default().into());
-        g.set_changed_levels(acl.is_some_and(|a| self.people.picked.iter().any(|(w, _, l)| a.level(*w) != *l)));
+        let r = p.all.get(&p.open.0);
+        let picked: Vec<(Who, Level)> = p.picked.iter().filter_map(|(w, _, l)| Some(((*w)?, *l))).collect();
+        g.set_levels_warning(r.and_then(|r| r.warning(&p.open.1, &picked)).unwrap_or_default().into());
+        g.set_changed_levels(r.and_then(|r| r.acls.get(&p.open.1)).is_some_and(|a| picked.iter().any(|(w, l)| a.level(*w) != *l)));
     }
 
-    fn open_rights(&mut self, path: String) {
-        let Some(r) = &self.people.rights else { return };
-        self.people.picked = r.acls.get(&path).map(|a| r.whom(&path).into_iter().map(|(w, n)| (w, n, a.level(w))).collect()).unwrap_or_default();
-        self.people.open = path;
+    fn open_rights(&mut self, key: String) {
+        let (on, path) = key.split_once('|').unwrap_or_default();
+        let found = self.people.all.get(on).and_then(|r| Some((r, r.acls.get(path)?)));
+        self.people.picked = found.map(|(r, a)| r.whom(path).into_iter().map(|(w, n)| (Some(w), n, a.level(w))).collect()).unwrap_or_default();
+        self.people.open = (on.into(), path.into());
         if let Some(w) = &self.main {
             w.global::<People>().set_all_files(true);
             w.global::<People>().set_message(SharedString::new());
@@ -142,79 +160,95 @@ impl App {
         self.show_people();
     }
 
-    fn do_deed(&mut self, d: Deed, said: String) {
-        let on = self.people.on.clone();
-        let paths = self.paths();
-        let Some(o) = self.nas.list.get(&on).filter(|_| !self.people.busy) else { return };
-        self.people.busy = true;
-        if self.demo {
-            let mut r = self.people.rights.clone().unwrap_or_default();
-            made_up(&mut r, &d);
-            push(Cmd::People(Done::Did(on, Ok(said), Some(Box::new(r)))));
-            return self.show_people();
+    /// Does something on each of these servers, at the same time.
+    fn do_deeds(&mut self, all: Vec<(String, Deed)>, said: String) {
+        if self.people.work.is_some() || all.is_empty() {
+            return;
         }
-        let client = o.client.clone();
-        self.rt.spawn(async move {
-            let (done, r) = client.deed(&d, &paths).await;
-            push(Cmd::People(Done::Did(on, done.map(|_| said), r.map(Box::new))));
-        });
+        self.people.work = Some(Work { waiting: all.iter().map(|(on, _)| on.clone()).collect(), good: 0, bad: vec![], said });
+        for (on, d) in all {
+            if self.demo {
+                let mut r = self.people.all.get(&on).cloned().unwrap_or_default();
+                made_up(&mut r, &d);
+                push(Cmd::People(Done::Did(on, Ok(()), Some(Box::new(r)))));
+                continue;
+            }
+            let paths = self.paths(&on);
+            let Some(client) = self.nas.list.get(&on).map(|o| o.client.clone()) else {
+                push(Cmd::People(Done::Did(on, Err("It is not connected any more.".into()), None)));
+                continue;
+            };
+            self.rt.spawn(async move {
+                let (done, r) = client.deed(&d, &paths).await;
+                push(Cmd::People(Done::Did(on, done, r.map(Box::new))));
+            });
+        }
         self.show_people();
     }
 
     pub fn on_people(&mut self, d: Done) {
         match d {
-            Done::Read(on, r) if on == self.people.on => {
-                self.people.busy = false;
-                match r {
-                    Ok(r) => {
-                        self.people.rights = Some(*r);
-                        self.people.problem.clear();
-                    }
-                    Err(why) => self.people.problem = why,
-                }
-            }
-            Done::Did(on, done, r) if on == self.people.on => {
-                self.people.busy = false;
-                if let Some(r) = r {
-                    self.people.rights = Some(*r);
-                }
-                let Some(w) = &self.main else { return };
-                let g = w.global::<People>();
-                match done {
-                    Ok(said) => {
-                        g.set_form(0);
-                        g.set_password(SharedString::new());
-                        g.set_notice(said.into());
-                        g.set_notice_bad(false);
-                        self.people.open.clear();
-                    }
-                    Err(why) => {
-                        log::warn!("TrueNAS: users and rights: {why}");
-                        if g.get_form() != 0 || !self.people.open.is_empty() {
-                            g.set_message(why.into());
-                        } else {
-                            g.set_notice(why.into());
-                            g.set_notice_bad(true);
+            Done::Read(on, r) => {
+                self.people.reading.retain(|a| *a != on);
+                // (what was read while something changes is old already)
+                if self.nas.list.contains_key(&on) && self.people.work.is_none() {
+                    match r {
+                        Ok(r) => {
+                            self.people.problems.remove(&on);
+                            self.people.all.insert(on, *r);
+                        }
+                        Err(why) => {
+                            self.people.all.remove(&on);
+                            self.people.problems.insert(on, why);
                         }
                     }
                 }
             }
-            _ => {}
+            Done::Did(on, done, r) => {
+                if let Some(r) = r {
+                    self.people.all.insert(on.clone(), *r);
+                }
+                let several = self.nas.list.len() > 1;
+                let Some(work) = &mut self.people.work else { return };
+                work.waiting.retain(|a| *a != on);
+                match done {
+                    Ok(()) => work.good += 1,
+                    Err(why) => {
+                        log::warn!("TrueNAS: users and rights: {why}");
+                        work.bad.push(if several { format!("Not done on {on}: {why}") } else { why });
+                    }
+                }
+                if work.waiting.is_empty() {
+                    let work = self.people.work.take().unwrap();
+                    self.worked(work);
+                }
+            }
         }
         self.show_people();
     }
 
+    fn worked(&mut self, work: Work) {
+        let Some(w) = &self.main else { return };
+        let g = w.global::<People>();
+        let bad = work.bad.join(" ");
+        if work.good == 0 && (g.get_form() != 0 || !self.people.open.1.is_empty()) {
+            return g.set_message(bad.into());
+        }
+        g.set_password(SharedString::new());
+        g.set_form(0);
+        self.people.open = Default::default();
+        let text = match (work.good, bad.is_empty()) {
+            (0, _) => bad.clone(),
+            (_, true) => work.said,
+            _ => format!("{} {bad}", work.said),
+        };
+        g.set_notice(text.into());
+        g.set_notice_bad(!bad.is_empty());
+    }
+
     pub fn on_people_click(&mut self, c: Click) {
         match c {
-            Click::PickNas => {
-                let Some(w) = &self.main else { return };
-                let i = w.global::<People>().get_nas().max(0) as usize;
-                if let Some(on) = self.nas.list.keys().nth(i).cloned() {
-                    self.people = State { on, ..Default::default() };
-                    self.open_people();
-                }
-            }
-            Click::Open(path) => self.open_rights(path),
+            Click::Open(key) => self.open_rights(key),
             Click::Level(i, l) => {
                 if let Some(p) = self.people.picked.get_mut(i.max(0) as usize) {
                     p.2 = Level::from_index(l);
@@ -222,43 +256,19 @@ impl App {
                 self.show_people();
             }
             Click::SaveLevels => {
-                let Some(acl) = self.people.rights.as_ref().and_then(|r| r.acls.get(&self.people.open)) else { return };
-                let changed = self.people.picked.iter().any(|(w, _, l)| acl.level(*w) != *l);
+                let (on, path) = self.people.open.clone();
+                let Some(acl) = self.people.all.get(&on).and_then(|r| r.acls.get(&path)) else { return };
+                let picked: Vec<(Who, Level)> = self.people.picked.iter().filter_map(|(w, _, l)| Some(((*w)?, *l))).collect();
+                let changed = picked.iter().any(|(w, l)| acl.level(*w) != *l);
                 // (the servers always, so that they keep theirs when the groups change)
-                let new: Vec<(Who, Level)> = self.people.picked.iter().filter(|(w, _, l)| acl.level(*w) != *l || matches!(w, Who::Servers(..))).map(|(w, _, l)| (*w, *l)).collect();
+                let new: Vec<(Who, Level)> = picked.into_iter().filter(|(w, l)| acl.level(*w) != *l || matches!(w, Who::Servers(..))).collect();
                 let all = self.main.as_ref().is_some_and(|w| w.global::<People>().get_all_files());
-                let path = self.people.open.clone();
                 // (also without a change: files from before may not have these permissions yet)
                 if changed || all {
-                    self.do_deed(Deed::Rights(path.clone(), new, all), format!("The permissions of {path} are changed."));
+                    self.do_deeds(vec![(on, Deed::Rights(path.clone(), new, all))], format!("The permissions of {} are changed.", path.trim_start_matches("/mnt/")));
                 }
             }
-            Click::Start(form, id) => {
-                let (Some(w), Some(r)) = (&self.main, &self.people.rights) else { return };
-                let g = w.global::<People>();
-                let m = r.members.iter().find(|m| m.id == id as i64 && form == 3);
-                let x = r.groups.iter().find(|x| x.id == id as i64 && form == 4);
-                g.set_member(id);
-                g.set_admin(m.is_some_and(|m| m.admin) || x.is_some_and(|x| x.admin));
-                g.set_name(m.map(|m| m.name.as_str()).or(x.map(|x| x.name.as_str())).unwrap_or_default().into());
-                g.set_full_name(SharedString::new());
-                g.set_password(SharedString::new());
-                g.set_signs_in(true);
-                g.set_message(SharedString::new());
-                let row = |id: i64, name: &str, on| PickRow { id: id as i32, name: name.into(), on, ..Default::default() };
-                let picks: Vec<PickRow> = match form {
-                    2 | 4 => r.members.iter().filter(|m| !m.admin).map(|m| row(m.id, &m.name, x.is_some_and(|x| m.groups.contains(&x.id)))).collect(),
-                    RESET => r.acls.keys().enumerate().map(|(i, p)| PickRow { details: r.summary(p).into(), ..row(i as i64, p.strip_prefix("/mnt/").unwrap_or(p), false) }).collect(),
-                    _ => r.groups.iter().filter(|x| !m.is_some_and(|m| m.admin) || !x.admin).map(|x| row(x.id, &x.name, m.is_some_and(|m| m.groups.contains(&x.id)))).collect(),
-                };
-                self.people.before = picks.iter().map(|p| p.on).collect();
-                g.set_picks(ModelRc::new(VecModel::from(picks)));
-                g.set_changed_picks(false);
-                self.people.open.clear();
-                self.people.picked = if form == RESET { r.everyone().into_iter().map(|(w, n)| (w, n, Level::None)).collect() } else { vec![] };
-                g.set_form(form);
-                self.show_people();
-            }
+            Click::Start(form, name) => self.start_form(form, &name),
             Click::Picked => {
                 if let Some(w) = &self.main {
                     let g = w.global::<People>();
@@ -266,30 +276,19 @@ impl App {
                     g.set_message(SharedString::new());
                 }
             }
-            Click::Reset => {
-                let (Some(w), Some(r)) = (&self.main, &self.people.rights) else { return };
-                let paths: Vec<String> = w.global::<People>().get_picks().iter().zip(r.acls.keys()).filter(|(p, _)| p.on).map(|(_, path)| path.clone()).collect();
-                let new: Vec<(Who, Level)> = self.people.picked.iter().map(|(w, _, l)| (*w, *l)).collect();
-                if paths.is_empty() {
-                    return;
+            Click::Reset => self.reset_rights(),
+            Click::Save => self.save_account(),
+            Click::DropMember(name) => {
+                if let Some(a) = accounts::people(&self.people.all).into_iter().find(|a| a.name == name && !a.admin) {
+                    let all = a.on.into_keys().map(|on| (on, Deed::DropPerson(name.clone()))).collect();
+                    self.do_deeds(all, format!("{name} is deleted."));
                 }
-                let lost: Vec<&str> = paths.iter().filter(|p| r.unknown_servers(p)).map(|p| p.trim_start_matches("/mnt/")).collect();
-                let mut said = if paths.len() == 1 { format!("The permissions of {} are reset.", paths[0].trim_start_matches("/mnt/")) } else { format!("The permissions of {} datasets are reset.", paths.len()) };
-                if !lost.is_empty() {
-                    said += &format!(" Servers use {} by NFS as a user that this TrueNAS does not know. Open it on the Shares page and pick Servers (Automatic) for Files Belong To.", lost.join(" and "));
+            }
+            Click::DropGroup(name) => {
+                if let Some(a) = accounts::groups(&self.people.all).into_iter().find(|a| a.name == name && !a.admin) {
+                    let all = a.on.into_keys().map(|on| (on, Deed::DropTeam(name.clone()))).collect();
+                    self.do_deeds(all, format!("The group {name} is deleted."));
                 }
-                self.do_deed(Deed::Reset(paths, new), said);
-            }
-            Click::Save => self.save_person(),
-            Click::DropMember(id) => {
-                let Some(m) = self.people.rights.as_ref().and_then(|r| r.members.iter().find(|m| m.id == id as i64 && !m.admin)) else { return };
-                let (id, said) = (m.id, format!("{} is deleted.", m.name));
-                self.do_deed(Deed::DropMember(id), said);
-            }
-            Click::DropGroup(id) => {
-                let Some(x) = self.people.rights.as_ref().and_then(|r| r.groups.iter().find(|x| x.id == id as i64)) else { return };
-                let (id, said) = (x.id, format!("The group {} is deleted.", x.name));
-                self.do_deed(Deed::DropGroup(id), said);
             }
             Click::CloseNotice => {
                 if let Some(w) = &self.main {
@@ -299,65 +298,179 @@ impl App {
         }
     }
 
-    fn save_person(&mut self) {
-        let (Some(w), Some(r)) = (&self.main, &self.people.rights) else { return };
+    fn start_form(&mut self, form: i32, name: &str) {
+        let Some(w) = &self.main else { return };
         let g = w.global::<People>();
-        let name = g.get_name().trim().to_string();
-        let password = g.get_password().to_string();
-        let picked: Vec<i64> = g.get_picks().iter().filter(|p| p.on).map(|p| p.id as i64).collect();
-        let form = g.get_form();
-        let problem = match form {
-            1 | 2 => rights::name_problem(r, &name, form == 2),
+        let all = &self.people.all;
+        let (people, groups) = (accounts::people(all), accounts::groups(all));
+        let one = match form {
+            3 => people.iter().find(|a| a.name == name),
+            4 => groups.iter().find(|a| a.name == name),
             _ => None,
         };
+        g.set_admin(one.is_some_and(|a| a.admin));
+        g.set_name(one.map(|a| a.name.as_str()).unwrap_or_default().into());
+        g.set_full_name(SharedString::new());
+        g.set_password(SharedString::new());
+        g.set_signs_in(one.map_or(true, |a| a.smb));
+        g.set_message(SharedString::new());
+        g.set_note(one.map(note).unwrap_or_default().into());
+        g.set_lacking(one.is_some_and(|a| !a.admin && !a.missing.is_empty()));
+        g.set_places(one.map(|a| a.on.keys().cloned().collect::<Vec<_>>().join(" and ")).unwrap_or_default().into());
+        let row = |name: &str, details: &str, on| PickRow { name: name.into(), details: details.into(), on };
+        let on = |name: &str| one.is_some_and(|a| a.with.iter().any(|w| w == name));
+        let picks: Vec<PickRow> = match form {
+            2 | 4 => people.iter().filter(|p| !p.admin).map(|p| row(&p.name, "", on(&p.name))).collect(),
+            RESET => all.iter().flat_map(|(a, r)| r.acls.keys().map(move |p| (a, r, p))).map(|(a, r, p)| row(&view::dataset_name(all, a, p), &r.summary(p), false)).collect(),
+            _ => groups.iter().filter(|x| !one.is_some_and(|m| m.admin) || !x.admin).map(|x| row(&x.name, "", on(&x.name))).collect(),
+        };
+        self.people.before = picks.iter().map(|p| p.on).collect();
+        g.set_picks(ModelRc::new(VecModel::from(picks)));
+        g.set_changed_picks(false);
+        self.people.open = Default::default();
+        self.people.picked = if form == RESET { accounts::everyone(all).into_iter().map(|n| (None, n, Level::None)).collect() } else { vec![] };
+        g.set_form(form);
+        self.show_people();
+    }
+
+    fn reset_rights(&mut self) {
+        let Some(w) = &self.main else { return };
+        let all = &self.people.all;
+        let datasets: Vec<(&String, &Rights, &String)> = all.iter().flat_map(|(a, r)| r.acls.keys().map(move |p| (a, r, p))).collect();
+        let picked: Vec<_> = w.global::<People>().get_picks().iter().zip(datasets).filter(|(p, _)| p.on).map(|(_, d)| d).collect();
+        let levels: Vec<(String, Level)> = self.people.picked.iter().map(|(_, n, l)| (n.clone(), *l)).collect();
+        let mut said = match &picked[..] {
+            [] => return,
+            [(a, _, p)] => format!("The permissions of {} are reset.", view::dataset_name(all, a, p)),
+            more => format!("The permissions of {} datasets are reset.", more.len()),
+        };
+        let lost: Vec<String> = picked.iter().filter(|(_, r, p)| r.unknown_servers(p)).map(|(a, _, p)| view::dataset_name(all, a, p)).collect();
+        if !lost.is_empty() {
+            said += &format!(" Servers use {} by NFS as a user that the TrueNAS does not know. Open it on the Shares page and pick Servers (Automatic) for Files Belong To.", lost.join(" and "));
+        }
+        let mut each: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (a, _, p) in picked {
+            each.entry(a.clone()).or_default().push(p.clone());
+        }
+        let deeds = each.into_iter().map(|(a, paths)| (a.clone(), Deed::Reset(paths, accounts::levels_on(&all[&a], &levels)))).collect();
+        self.do_deeds(deeds, said);
+    }
+
+    fn save_account(&mut self) {
+        let Some(w) = &self.main else { return };
+        let g = w.global::<People>();
+        let all = &self.people.all;
+        let name = g.get_name().trim().to_string();
+        let password = g.get_password().to_string();
+        let form = g.get_form();
+        let new = form == 1 || form == 2;
+        let (people, groups) = (accounts::people(all), accounts::groups(all));
+        let problem = if new { accounts::name_problem(all, &name) } else { None };
         let problem = problem.or((form == 1 && g.get_signs_in() && password.is_empty()).then_some("Type a password for signing in from Windows."));
         g.set_message(problem.unwrap_or_default().into());
         if problem.is_some() {
             return;
         }
-        let (deed, said) = match form {
-            1 if g.get_signs_in() => (Deed::AddMember { name: name.clone(), full_name: g.get_full_name().trim().into(), password, groups: picked }, format!("{name} is added.")),
-            1 => (Deed::AddOwner { name: name.clone(), groups: picked }, format!("{name} is added.")),
-            2 => (Deed::AddGroup(name.clone(), picked), format!("The group {name} is added.")),
-            4 => (Deed::EditGroup { id: g.get_member() as i64, join: picked, leave: g.get_picks().iter().filter(|p| !p.on).map(|p| p.id as i64).collect() }, format!("{name} is changed.")),
-            _ => {
-                let Some(m) = r.members.iter().find(|m| m.id == g.get_member() as i64) else { return };
-                let leave = g.get_picks().iter().filter(|p| !p.on).map(|p| p.id as i64).collect();
-                // (the password of an admin is changed in TrueNAS)
-                (Deed::EditMember { id: m.id, join: picked, leave, password: if m.admin { String::new() } else { password } }, format!("{name} is changed."))
+        let number = accounts::next_number(all, self.settings.last_number);
+        let now = if form == 3 { &people } else { &groups }.iter().find(|a| a.name == name && !new);
+        if !new && now.is_none() {
+            return;
+        }
+        let smb = now.map_or(g.get_signs_in(), |a| a.smb);
+        let picks = |on: bool| g.get_picks().iter().filter(|p| p.on == on).map(|p| p.name.to_string()).collect::<Vec<_>>();
+        // (a number that is not the same everywhere stays as it is on each)
+        let number_on = |a: Option<&Account>, on: &str| a.and_then(|a| a.on.get(on).copied().or(a.on.values().next().copied())).unwrap_or(number);
+        let mut left_out = vec![];
+        let mut deeds = vec![];
+        for on in all.keys() {
+            let missing = now.is_some_and(|a| !a.on.contains_key(on));
+            if missing && now.is_some_and(|a| a.admin) {
+                continue;
             }
+            let d = if form == 1 || form == 3 {
+                if missing && smb && password.is_empty() {
+                    left_out.push(on.clone());
+                    continue;
+                }
+                let full_name = if new { g.get_full_name().trim().to_string() } else { now.map(|a| a.full_name.clone()).unwrap_or_default() };
+                let join = picks(true).into_iter().map(|n| Join { gid: number_on(groups.iter().find(|x| x.name == n), on), name: n }).collect();
+                Deed::Person { name: name.clone(), full_name, uid: number_on(now, on), smb, password: password.clone(), join, leave: picks(false) }
+            } else {
+                Deed::Team { group: Join { name: name.clone(), gid: number_on(now, on) }, join: picks(true), leave: picks(false) }
+            };
+            deeds.push((on.clone(), d));
+        }
+        let mut said = match form {
+            1 => format!("{name} is added."),
+            2 => format!("The group {name} is added."),
+            _ => format!("{name} is changed."),
         };
-        self.do_deed(deed, said);
+        if !left_out.is_empty() {
+            said += &format!(" It is still missing on {}. Save it with the password to make it there too.", left_out.join(" and "));
+        }
+        if new {
+            // (never given again, even when this one is deleted: files keep the number)
+            self.settings.last_number = number;
+            self.save();
+        }
+        self.do_deeds(deeds, said);
     }
 }
 
-/// What it does to the made-up users of the demo.
+/// What the page of a person or a group says about the servers.
+fn note(a: &Account) -> String {
+    let Some(what) = a.differs() else { return String::new() };
+    let how = match (a.number().is_some(), a.missing.is_empty(), a.smb) {
+        (false, ..) => "",
+        (_, false, true) => " Type the password and press Save to make this person there too. It becomes the password on all of them.",
+        (_, false, false) => " Press Save to make it there too.",
+        _ => " Press Save to make it the same as shown here.",
+    };
+    format!("{what}.{how}")
+}
+
+/// What it does to the made-up servers of the demo.
 fn made_up(r: &mut Rights, d: &Deed) {
-    let id = 1 + r.members.iter().map(|m| m.id).chain(r.groups.iter().map(|g| g.id)).max().unwrap_or(0);
-    let member = |name: &str, groups: &[i64], smb| rights::Member { id, name: name.into(), smb, groups: groups.to_vec(), ..Default::default() };
+    let mut id = r.members.iter().map(|m| m.id).chain(r.groups.iter().map(|g| g.id)).max().unwrap_or(0);
+    let mut group = |r: &mut Rights, g: &Join| match r.groups.iter().find(|x| x.name == g.name) {
+        Some(x) => x.id,
+        None => {
+            id += 1;
+            r.groups.push(crawlspace::core::rights::Group { id, gid: g.gid, name: g.name.clone(), admin: false });
+            r.numbers.push(g.gid);
+            id
+        }
+    };
     match d {
         Deed::Rights(path, new, _) => {
             if let Some(a) = r.acls.get_mut(path) {
                 a.acl = Some(a.with(new));
             }
         }
-        Deed::AddMember { name, groups, .. } => r.members.push(member(name, groups, true)),
-        Deed::AddOwner { name, groups } => r.members.push(member(name, groups, false)),
-        Deed::EditMember { id, join, leave, .. } => r.members.iter_mut().filter(|m| m.id == *id).for_each(|m| {
-            m.groups.retain(|g| !leave.contains(g) && !join.contains(g));
-            m.groups.extend(join);
-        }),
-        Deed::DropMember(id) => r.members.retain(|m| m.id != *id),
-        Deed::AddGroup(name, users) => {
-            r.groups.push(rights::Group { id, gid: 3000 + id, name: name.clone(), admin: false });
-            r.members.iter_mut().filter(|m| users.contains(&m.id)).for_each(|m| m.groups.push(id));
-        }
-        Deed::EditGroup { id, join, leave } => r.members.iter_mut().for_each(|m| {
-            m.groups.retain(|g| g != id || !leave.contains(&m.id));
-            if join.contains(&m.id) && !m.groups.contains(id) {
-                m.groups.push(*id);
+        Deed::Person { name, full_name, uid, smb, join, leave, .. } => {
+            let join: Vec<i64> = join.iter().map(|g| group(r, g)).collect();
+            let leave: Vec<i64> = r.groups.iter().filter(|g| leave.contains(&g.name)).map(|g| g.id).collect();
+            if !r.members.iter().any(|m| m.name == *name) {
+                r.members.push(Member { id: *uid, uid: *uid, name: name.clone(), full_name: full_name.clone(), smb: *smb, ..Default::default() });
+                r.numbers.push(*uid);
             }
-        }),
+            for m in r.members.iter_mut().filter(|m| m.name == *name) {
+                m.groups.retain(|g| !leave.contains(g) && !join.contains(g));
+                m.groups.extend(&join);
+            }
+        }
+        Deed::DropPerson(name) => r.members.retain(|m| m.name != *name),
+        Deed::Team { group: g, join, leave } => {
+            let id = group(r, g);
+            for m in &mut r.members {
+                if leave.contains(&m.name) {
+                    m.groups.retain(|g| *g != id);
+                } else if join.contains(&m.name) && !m.groups.contains(&id) {
+                    m.groups.push(id);
+                }
+            }
+        }
+        Deed::DropTeam(name) => r.groups.retain(|g| g.name != *name),
         Deed::Reset(paths, new) => {
             for (path, a) in r.acls.iter_mut().filter(|(p, _)| paths.contains(p)) {
                 let mut all = new.clone();
@@ -365,6 +478,5 @@ fn made_up(r: &mut Rights, d: &Deed) {
                 a.acl = Some(a.fresh(&all));
             }
         }
-        Deed::DropGroup(id) => r.groups.retain(|g| g.id != *id),
     }
 }

@@ -229,6 +229,8 @@ impl Acl {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Member {
     pub id: i64,
+    /// Its number on the system.
+    pub uid: i64,
     pub name: String,
     pub full_name: String,
     /// Signs in to SMB shares.
@@ -283,6 +285,8 @@ pub struct Rights {
     /// By the path of the dataset.
     pub acls: std::collections::BTreeMap<String, Acl>,
     pub servers: Vec<Servers>,
+    /// The numbers of all users and groups, and those that the access lists still name.
+    pub numbers: Vec<i64>,
 }
 
 impl Rights {
@@ -305,17 +309,12 @@ impl Rights {
         self.servers_of(path).any(|s| s.user.is_none())
     }
 
-    /// Whom the user can pick a level for in all datasets.
-    pub fn everyone(&self) -> Vec<(Who, String)> {
-        self.whom("")
-    }
-
     /// Whom the user can pick a level for in a dataset. (Root may do everything anyway.)
     pub fn whom(&self, path: &str) -> Vec<(Who, String)> {
         let mut all: Vec<(Who, String)> = self.servers_of(path).filter_map(|s| Some((s.who().filter(|w| !matches!(w, Who::Servers(0, _)))?, s.name()))).collect();
         all.extend(self.groups.iter().map(|g| (Who::Group(g.gid), g.name.clone())));
-        all.push((Who::Group(SMB_USERS), "Everybody Who Signs In by SMB".into()));
-        all.push((Who::Everybody, "Everybody, Also Without Signing In".into()));
+        all.push((Who::Group(SMB_USERS), super::accounts::EVERY_SMB.into()));
+        all.push((Who::Everybody, super::accounts::EVERYBODY.into()));
         all
     }
 
@@ -363,19 +362,19 @@ impl Rights {
 }
 
 /// What is wrong with the name for a new user or group.
-pub fn name_problem(r: &Rights, name: &str, group: bool) -> Option<&'static str> {
+pub fn name_problem(r: &Rights, name: &str) -> Option<&'static str> {
     let ok = !name.is_empty() && name.len() <= 32 && name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-_.".contains(c));
     if !ok {
         return Some("Use small letters, digits, - and _ for the name, and start with a letter.");
     }
     let used = name.eq_ignore_ascii_case(super::nas::SERVERS) || r.groups.iter().any(|g| g.name.eq_ignore_ascii_case(name)) || r.members.iter().any(|m| m.name.eq_ignore_ascii_case(name));
-    used.then_some(if group { "This name is taken already, by a group or a user." } else { "This name is taken already." })
+    used.then_some("This name is taken already, by a person or a group.")
 }
 
 /// Made-up rights for `--demo` and for pictures.
 pub fn demo() -> Rights {
     let group = |id, name: &str| Group { id, gid: 3000 + id, name: name.into(), admin: false };
-    let member = |id, name: &str, smb, groups: &[i64]| Member { id, name: name.into(), full_name: String::new(), smb, admin: false, groups: groups.to_vec() };
+    let member = |id, name: &str, smb, groups: &[i64]| Member { id, uid: 3100 + id, name: name.into(), full_name: String::new(), smb, admin: false, groups: groups.to_vec() };
     let base = Acl { acltype: "NFS4".into(), uid: Some(0), gid: Some(0), acl: Some(vec![json!({ "tag": "owner@", "type": "ALLOW", "perms": { "BASIC": "FULL_CONTROL" }, "flags": { "BASIC": "INHERIT" }, "id": null })]) };
     let media = Some(("media".to_string(), 3102, 3102));
     let with = |new: &[(i64, Level)]| Acl { acl: Some(base.with(&new.iter().map(|(g, l)| (if *g == 0 { Who::Servers(3102, 3102) } else { Who::Group(3000 + g) }, *l)).collect::<Vec<_>>())), ..base.clone() };
@@ -385,6 +384,7 @@ pub fn demo() -> Rights {
         groups: vec![group(1, "family"), group(2, "guests")],
         acls: acls.into_iter().map(|(n, a)| (format!("/mnt/tank/{n}"), a)).collect(),
         servers: [("videos", true), ("archive", false)].map(|(n, write)| Servers { path: format!("/mnt/tank/{n}"), user: media.clone(), write }).to_vec(),
+        numbers: vec![3001, 3002, 3101, 3102, 3103, 3104],
     }
 }
 
@@ -509,9 +509,9 @@ mod tests {
         assert_eq!(r.summary("/mnt/tank/videos"), "Servers by NFS (media) may read and change, family may read and change, guests may read");
         assert_eq!(r.summary("/mnt/tank/apps"), "Only its owner and admins");
         assert_eq!((r.whom("/mnt/tank/apps").len(), r.whom("/mnt/tank/videos").len()), (4, 5));
-        assert_eq!(name_problem(&r, "kim", false), None);
+        assert_eq!(name_problem(&r, "kim"), None);
         for bad in ["", "Kim", "a b", "1x", "alex", "family", "@x"] {
-            assert!(name_problem(&r, bad, false).is_some(), "{bad}");
+            assert!(name_problem(&r, bad).is_some(), "{bad}");
         }
     }
 }

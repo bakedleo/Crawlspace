@@ -115,6 +115,8 @@ pub struct Settings {
     /// Optional, for the reservations and DNS names of new machines.
     pub unifi: Option<Unifi>,
     pub truenas: Vec<Truenas>,
+    /// The last number that a new person or group of the TrueNAS servers got.
+    pub last_number: i64,
     /// What every new Ubuntu server gets.
     pub setup: Setup,
     pub appearance: Appearance,

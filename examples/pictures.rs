@@ -97,11 +97,12 @@ fn servers(g: &Servers) {
 
 /// Its users and groups: the lists, or one of their pages.
 fn people(g: &People, name: &str) {
-    let r = crawlspace::core::rights::demo();
-    g.set_nases(view::strings(["truenas.home.arpa"].into_iter()));
+    let all = crawlspace::core::accounts::demo();
+    let r = &all["truenas.home.arpa"];
+    g.set_servers(2);
     g.set_ready(true);
-    view::people(g, &r);
-    let picks = |all: &[(&str, &str, bool)]| ModelRc::new(VecModel::from(all.iter().enumerate().map(|(i, (n, d, on))| PickRow { id: i as i32, name: (*n).into(), details: (*d).into(), on: *on }).collect::<Vec<_>>()));
+    view::people(g, &all);
+    let picks = |all: &[(&str, &str, bool)]| ModelRc::new(VecModel::from(all.iter().map(|(n, d, on)| PickRow { name: (*n).into(), details: (*d).into(), on: *on }).collect::<Vec<_>>()));
     let form = |f, name: &str| {
         g.set_form(f);
         g.set_name(name.into());
@@ -116,25 +117,30 @@ fn people(g: &People, name: &str) {
             g.set_message("This name is taken already.".into());
         }
         "people-person" => {
-            form(3, "alex");
+            form(3, "sam");
+            g.set_signs_in(true);
+            g.set_lacking(true);
+            g.set_places("truenas.home.arpa".into());
+            g.set_note("Missing on truenas-2.home.arpa. Type the password and press Save to make this person there too. It becomes the password on all of them.".into());
             g.set_picks(picks(&[("family", "", true), ("guests", "", false)]));
         }
         "people-group" => {
             form(4, "family");
+            g.set_places("truenas.home.arpa and truenas-2.home.arpa".into());
             g.set_picks(picks(&[("alex", "", true), ("media", "", true), ("sam", "", false)]));
         }
         "people-reset" => {
             form(5, "");
             g.set_picks(picks(&[("tank/archive", "Servers by NFS (media) may read", true), ("tank/photos", "family may read and change", false)]));
             g.set_changed_picks(true);
-            levels(r.everyone(), "");
+            levels(crawlspace::core::accounts::everyone(&all).into_iter().map(|n| (crawlspace::core::rights::Who::Everybody, n)).collect(), "");
         }
         "people-rights" => {
             levels(r.whom("/mnt/tank/videos"), "/mnt/tank/videos");
             g.set_all_files(true);
             g.set_levels_warning("Servers change files here by NFS as media. Without Read and Change, the apps on them can't.".into());
             g.set_changed_levels(true);
-            g.set_opened("/mnt/tank/videos".into());
+            g.set_opened("truenas.home.arpa|/mnt/tank/videos".into());
         }
         _ => {}
     }

@@ -1,6 +1,7 @@
 //! Crawlspace core: everything that does not touch Windows, so it can be unit-tested anywhere.
 
 pub mod core {
+    pub mod accounts;
     pub mod appearance;
     pub mod create;
     pub mod icon;

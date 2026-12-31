@@ -104,7 +104,7 @@ try {
   if ([System.Windows.Forms.Clipboard]::ContainsText()) { throw "the private key is still in the clipboard" }
   Press "Connections"
   Press "Add a TrueNAS"
-  [void](Find "Use nas-2.home.arpa")
+  [void](Find "Use nas-3.home.arpa")
   Shot "6-connect-truenas"
   Press "Cancel"
   Shot "6-connections"
@@ -187,6 +187,12 @@ try {
   [void](Find "The group readers is added.")
   Press "OK"
   Shot "6-people"
+  Press "Open sam"              # missing on the second TrueNAS
+  Fill "Password of the Person" "another one"
+  Shot "6-people-missing"
+  Press "Save the Person"
+  [void](Find "sam is changed.")
+  Press "OK"
   Press "Open readers"
   Shot "6-people-group"
   Press "Delete the group readers"   # asks once more
@@ -195,12 +201,12 @@ try {
   Press "OK"
   Scroll "Crawlspace" -40 264
   Press "Open Reset Permissions"
-  Press "tank/archive"
+  Press "tank/archive on truenas.home.arpa"
   Scroll "Crawlspace" -40 264
   Press "Reset the Permissions"
   Shot "6-people-reset"
   Press "Reset"
-  [void](Find "The permissions of tank/archive are reset.")
+  [void](Find "The permissions of tank/archive on truenas.home.arpa are reset.")
   Press "OK"
   Press "Virtual Machines"
   Press "Add a Machine on Attic"

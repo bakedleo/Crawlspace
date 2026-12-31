@@ -134,7 +134,10 @@ impl App {
         if self.demo {
             let one = One { client: Arc::new(Nas::new("truenas.home.arpa", shares::ADMIN, Secret::Key(String::new()), Arc::default())), pins: Arc::default(), reading: Some(shares::demo()), problem: String::new(), busy: false };
             self.nas.list.insert("truenas.home.arpa".into(), one);
-            self.settings.truenas = vec![Truenas { address: "truenas.home.arpa".into(), user: shares::ADMIN.into(), ..Default::default() }];
+            let two = Read { datasets: vec![Dataset { id: "tank/backup".into(), path: "/mnt/tank/backup".into(), used: 900 << 30, locked: false }], smb: vec![], nfs: vec![], ..shares::demo() };
+            let one = One { client: Arc::new(Nas::new("truenas-2.home.arpa", shares::ADMIN, Secret::Key(String::new()), Arc::default())), pins: Arc::default(), reading: Some(two), problem: String::new(), busy: false };
+            self.nas.list.insert("truenas-2.home.arpa".into(), one);
+            self.settings.truenas = ["truenas.home.arpa", "truenas-2.home.arpa"].map(|a| Truenas { address: a.into(), user: shares::ADMIN.into(), ..Default::default() }).to_vec();
             return;
         }
         for t in self.settings.truenas.clone() {
@@ -743,7 +746,7 @@ impl App {
             });
         }
         if self.demo {
-            return push(Cmd::Nas(Done::Found(vec![("nas-2.home.arpa".into(), "nas-2, in UniFi".into(), true)])));
+            return push(Cmd::Nas(Done::Found(vec![("nas-3.home.arpa".into(), "nas-3, in UniFi".into(), true)])));
         }
         let unifi = self.unifi_now.lock().unwrap().clone();
         self.rt.spawn(async move {

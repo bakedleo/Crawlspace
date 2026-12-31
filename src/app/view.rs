@@ -1,13 +1,13 @@
 //! What the windows show, made from what the app knows. No Windows calls here: examples/pictures.rs
 //! draws the same windows into picture files.
 
-use crate::{ConnectionRow, DatasetRow, GroupRow, MemberRow, People, RightsRow, NasRow, Shares, FirstIp, HostRow, IconTile, Look, MachineRow, Machines, MainWindow, New, StepRow};
+use crate::{ConnectionRow, DatasetRow, AccountRow, People, RightsRow, NasRow, Shares, FirstIp, HostRow, IconTile, Look, MachineRow, Machines, MainWindow, New, StepRow};
 use crawlspace::core::appearance::{Appearance, Palette, ThemeMode};
 use crawlspace::core::icon::{icon_style, render_icon, IconStyle, ICONS};
 use crawlspace::core::create::{Place, Plan, Setup, Step, System};
 use crawlspace::core::nas::{Dataset, Reading};
 use crawlspace::core::pattern::Pattern;
-use crawlspace::core::rights::Rights;
+use crawlspace::core::accounts::{self, Account, All};
 use crawlspace::core::machines::{keys_of, overview, shown, size, Dot, Host, Link, Part, Progress};
 use crawlspace::net::create::Making;
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedPixelBuffer, SharedString, VecModel};
@@ -253,38 +253,42 @@ pub fn nas(g: &Shares, rows: Vec<NasRow>) {
     }
 }
 
-/// The datasets, people and groups on their page.
-pub fn people(g: &People, r: &Rights) {
-    let names = |ids: &[i64]| r.groups.iter().filter(|x| ids.contains(&x.id)).map(|x| x.name.clone()).collect::<Vec<_>>().join(", ");
-    let datasets: Vec<RightsRow> = r.acls.iter().map(|(path, a)| RightsRow { path: path.as_str().into(), name: path.strip_prefix("/mnt/").unwrap_or(path).into(), summary: r.summary(path).into(), editable: a.problem().is_none() }).collect();
-    let members: Vec<MemberRow> = r
-        .members
-        .iter()
-        .map(|m| {
-            let groups = names(&m.groups);
-            let mut details = if groups.is_empty() { "In no group".to_string() } else { format!("In {groups}") };
-            details += if m.smb { ". Signs in to SMB shares" } else { ". Does not sign in to SMB shares" };
-            if m.admin {
-                details += ". An admin, so everything but the groups is changed in TrueNAS";
-            }
-            MemberRow { id: m.id as i32, name: m.name.as_str().into(), details: details.into(), admin: m.admin }
-        })
-        .collect();
-    let groups: Vec<GroupRow> = r
-        .groups
-        .iter()
-        .map(|x| {
-            let all: Vec<&str> = r.members.iter().filter(|m| m.groups.contains(&x.id)).map(|m| m.name.as_str()).collect();
-            GroupRow { id: x.id as i32, name: x.name.as_str().into(), details: if all.is_empty() { "Nobody is in it".into() } else { all.join(", ").into() } }
-        })
-        .collect();
-    if let Some(all) = renew(&g.get_datasets(), datasets, |a, b| a.path == b.path, |_, r| r) {
+/// The name of a dataset, with its TrueNAS if there are several.
+pub fn dataset_name(all: &All, address: &str, path: &str) -> String {
+    let name = path.strip_prefix("/mnt/").unwrap_or(path);
+    if all.len() > 1 { format!("{name} on {address}") } else { name.into() }
+}
+
+/// The people, the groups, and what these may do in each dataset.
+pub fn people(g: &People, all: &All) {
+    let mut datasets: Vec<RightsRow> = vec![];
+    for (address, r) in all {
+        for (i, (path, a)) in r.acls.iter().enumerate() {
+            let head = if i == 0 && all.len() > 1 { address.as_str() } else { "" };
+            datasets.push(RightsRow { key: format!("{address}|{path}").into(), head: head.into(), name: path.strip_prefix("/mnt/").unwrap_or(path).into(), summary: r.summary(path).into(), editable: a.problem().is_none() });
+        }
+    }
+    let row = |a: &Account, details: String| {
+        let differs = a.differs();
+        let state = if a.number().is_none() { "Number differs" } else if differs.is_some() && !a.missing.is_empty() { "Missing" } else if differs.is_some() { "Differs" } else { "" };
+        AccountRow { name: a.name.as_str().into(), details: differs.map_or(details.clone(), |d| format!("{details}. {d}")).into(), state: if a.admin { "" } else { state }.into() }
+    };
+    let members = accounts::people(all).into_iter().map(|a| {
+        let mut details = if a.with.is_empty() { "In no group".to_string() } else { format!("In {}", a.with.join(", ")) };
+        details += if a.smb { ". Signs in to SMB shares" } else { ". Does not sign in to SMB shares" };
+        if a.admin {
+            details += ". An admin, so everything but the groups is changed in TrueNAS";
+        }
+        row(&a, details)
+    });
+    let groups = accounts::groups(all).iter().map(|a| row(a, if a.with.is_empty() { "Nobody is in it".into() } else { a.with.join(", ") })).collect();
+    if let Some(all) = renew(&g.get_datasets(), datasets, |a, b| a.key == b.key, |_, r| r) {
         g.set_datasets(all);
     }
-    if let Some(all) = renew(&g.get_members(), members, |a, b| a.id == b.id, |_, r| r) {
+    if let Some(all) = renew(&g.get_members(), members.collect(), |a, b| a.name == b.name, |_, r| r) {
         g.set_members(all);
     }
-    if let Some(all) = renew(&g.get_groups(), groups, |a, b| a.id == b.id, |_, r| r) {
+    if let Some(all) = renew(&g.get_groups(), groups, |a, b| a.name == b.name, |_, r| r) {
         g.set_groups(all);
     }
 }
