@@ -74,7 +74,7 @@ impl App {
         let m = w.global::<Machines>();
         view::machines(&m, &self.hosts, |h, one| self.known(&h.id, one.vmid, one.can_ssh() && !one.is_nas(), one.is_ubuntu()));
         let own = self.settings.servers.iter().enumerate().map(|(i, s)| view::own_row(i, &s.name, &s.address, self.known(OWN, i as u32, true, true))).collect();
-        if let Some(all) = view::renew(&m.get_own(), own, |a, b| a.name == b.name && a.system == b.system, |_, r| r) {
+        if let Some(all) = view::renew(&m.get_own(), own, |a, b| a.vmid == b.vmid, |_, r| r) {
             m.set_own(all);
         }
         self.show_picked_machines(&m);
