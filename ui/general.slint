@@ -1,5 +1,6 @@
 // The General page: the start with Windows, and how machines are named.
 import { LineEdit, Switch } from "std-widgets.slint";
+import { WarnSettings } from "watch.slint";
 import { Look, Ic, Page, Gap, Hint, SectionTitle, SettingCard } from "shared.slint";
 
 // Where the addresses for new machines on one host start.
@@ -19,6 +20,7 @@ export component GeneralPage inherits Page {
     in property <string> ip-message;
     title: "General";
     SettingCard { icon: Ic.power; title: "Start with Windows"; description: "Crawlspace waits in the notification area"; control-width: 120px; Switch { accessible-label: "Start with Windows"; checked <=> root.autostart; toggled => { root.set-autostart(root.autostart); } } }
+    WarnSettings { }
     Gap { }
     SectionTitle { text: "Names of Machines"; }
     Hint { text: "Crawlspace connects by DNS name and makes it from the name in Proxmox. Write * for the application and # for its number."; }

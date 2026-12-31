@@ -1,7 +1,7 @@
 //! What the windows show, made from what the app knows. No Windows calls here: examples/pictures.rs
 //! draws the same windows into picture files.
 
-use crate::{ConnectionRow, DatasetRow, AccountRow, LevelRow, NumberRow, People, RightsRow, NasRow, Shares, FirstIp, HostRow, IconTile, Look, MachineRow, Machines, MainWindow, New, StepRow};
+use crate::{PoolRow, ConnectionRow, DatasetRow, AccountRow, LevelRow, NumberRow, People, RightsRow, NasRow, Shares, FirstIp, HostRow, IconTile, Look, MachineRow, Machines, MainWindow, New, StepRow};
 use crawlspace::core::appearance::{Appearance, Palette, ThemeMode};
 use crawlspace::core::icon::{icon_style, render_icon, IconStyle, ICONS};
 use crawlspace::core::create::{Place, Plan, Setup, Step, System};
@@ -9,7 +9,7 @@ use crawlspace::core::nas::{Dataset, Reading};
 use crawlspace::core::pattern::Pattern;
 use crawlspace::core::accounts::{self, Account, All};
 use crawlspace::core::rights::{Level, Who};
-use crawlspace::core::machines::{keys_of, overview, shown, size, Dot, Host, Link, Part, Progress};
+use crawlspace::core::machines::{keys_of, overview, shown, size, used, Dot, Host, Link, Part, Progress};
 use crawlspace::net::create::Making;
 use std::collections::BTreeMap;
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedPixelBuffer, SharedString, VecModel};
@@ -95,6 +95,14 @@ pub fn machines(m: &Machines, hosts: &[Host]) {
     if let Some(all) = renew(&m.get_hosts(), rows, |a, b| a.whole == b.whole && a.name == b.name, keep) {
         m.set_hosts(all);
     }
+}
+
+/// The pools of one TrueNAS in the panel.
+pub fn pools(on: &str, space: &[crawlspace::core::watch::Space], problem: &str, w: &crawlspace::core::watch::Warn) -> Vec<PoolRow> {
+    if !problem.is_empty() {
+        return vec![PoolRow { name: on.into(), on: "".into(), text: "Not connected".into(), part: -1.0, bad: true }];
+    }
+    space.iter().map(|s| PoolRow { name: s.name.as_str().into(), on: on.into(), text: format!("{} used", used(s.used, s.total)).into(), part: s.percent() as f32 / 100.0, bad: w.space && s.percent() >= w.limit }).collect()
 }
 
 /// Brings a list up to date in place. The rows that were there stay the same ones on the screen,

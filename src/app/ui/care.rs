@@ -95,6 +95,7 @@ impl App {
             _ => (0, "Up to date"),
         };
         let mut details = match report {
+            Some(r) if !r.note.is_empty() => r.note.trim_end_matches('.').to_string(),
             Some(r) => format!("{}. {}. Checked {}", r.system, r.about(), c.at),
             None => s.target.clone(),
         };
@@ -180,7 +181,7 @@ impl App {
         self.show_servers();
     }
 
-    fn around(&self, id: &str, vmid: u32, target: &str, job: &Job) -> Around {
+    pub(super) fn around(&self, id: &str, vmid: u32, target: &str, job: &Job) -> Around {
         let report = self.care.get(target).and_then(|c| c.report.as_ref());
         let nas = match job {
             Job::Replace(_, s) | Job::Add(s) => self.nas.list.values().map(|o| &o.client).find(|n| n.host().eq_ignore_ascii_case(&s.server)).cloned(),
@@ -264,6 +265,7 @@ impl App {
             News::Busy(s) => c.busy = Some(s),
             News::Done(job, done, report) => {
                 c.busy = None;
+                let seen = report.clone();
                 if let Some(r) = report {
                     c.report = Some(*r);
                     c.at = chrono::Local::now().format("%H:%M").to_string();
@@ -291,7 +293,24 @@ impl App {
                 if job == Job::Update {
                     self.next_update(done.is_ok());
                 }
+                if let Some(r) = seen {
+                    self.seen(&target, &r);
+                    self.warn(&target);
+                }
                 self.server_done(&target, &done);
+            }
+        }
+        self.show_servers();
+    }
+
+    /// The shares and drives as they were seen in the background.
+    pub fn care_seen(&mut self, target: &str, r: &Report) {
+        if self.nas.is_open() || self.nas.is_busy() {
+            return;
+        }
+        if let Some(c) = self.care.get_mut(target).filter(|c| c.busy.is_none()) {
+            if let Some(known) = &mut c.report {
+                (known.mounts, known.fstab, known.drives) = (r.mounts.clone(), r.fstab.clone(), r.drives.clone());
             }
         }
         self.show_servers();

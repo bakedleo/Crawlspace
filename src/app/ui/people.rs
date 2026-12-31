@@ -42,6 +42,17 @@ const RESET: i32 = 5;
 const NUMBERS: i32 = 6;
 
 impl State {
+    /// Another TrueNAS may get this name.
+    pub fn forget(&mut self, address: &str) {
+        self.all.remove(address);
+        self.problems.remove(address);
+        self.files.remove(address);
+        self.reading.retain(|a| a != address);
+        if self.open.0 == address {
+            self.open = Default::default();
+        }
+    }
+
     pub fn is_busy(&self) -> bool {
         self.work.is_some()
     }

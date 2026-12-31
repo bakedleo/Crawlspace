@@ -2,6 +2,7 @@
 import { Button, LineEdit, ScrollView, Palette } from "std-widgets.slint";
 import { Look, Icon, Ic, IconButton, Page, Gap, Mid, State, Card, Hint, SectionTitle, SettingCard, RowCard, AskRow, EmptyCard, Heading, Nav } from "shared.slint";
 import { New, NewPage } from "create.slint";
+import { Watch, PoolList, WarningList } from "watch.slint";
 
 export struct MachineRow { vmid: int, name: string, details: string, state: int, state-text: string, running: bool, usable: bool, ssh: bool, desktop: bool, problem: string, typed: string, about-address: string }
 // a new machine that was not finished
@@ -372,7 +373,7 @@ export component PanelWindow inherits Window {
                 Mid { IconButton { icon: Ic.power; label: "Quit Crawlspace"; clicked => { root.quit(); } } }
             }
             Rectangle { height: 1px; background: Look.line; }
-            if Machines.hosts.length == 0: VerticalLayout {
+            if Machines.hosts.length == 0 && Watch.pools.length == 0: VerticalLayout {
                 vertical-stretch: 1;
                 alignment: center;
                 spacing: 14px;
@@ -380,7 +381,7 @@ export component PanelWindow inherits Window {
                 Text { text: "Add a Proxmox server to see its machines here."; color: Look.text-dim; horizontal-alignment: center; wrap: word-wrap; }
                 HorizontalLayout { alignment: center; Button { text: "Set Up Crawlspace"; primary: true; clicked => { root.set-up(); } } }
             }
-            if Machines.hosts.length > 0: sv := ScrollView {
+            if Machines.hosts.length > 0 || Watch.pools.length > 0: sv := ScrollView {
                 vertical-stretch: 1;
                 content-width: self.visible-width;
                 content-height: list.preferred-height;
@@ -388,6 +389,7 @@ export component PanelWindow inherits Window {
                     width: sv.visible-width;
                     alignment: start;
                     padding-bottom: 8px;
+                    if Watch.warnings.length > 0: WarningList { }
                     for h in Machines.hosts: VerticalLayout {
                         HorizontalLayout {
                             padding-left: 14px;
@@ -400,8 +402,12 @@ export component PanelWindow inherits Window {
                         }
                         for m in h.machines: MachineCard { small: true; host: h.id; whole: h.whole; m: m; asked <=> root.asked; }
                     }
+                    // (more than a few would leave no room for the machines)
+                    if Watch.pools.length > 4: PoolList { }
                 }
             }
+            if Watch.pools.length > 0 && Watch.pools.length <= 4: Rectangle { height: 1px; background: Look.line; }
+            if Watch.pools.length > 0 && Watch.pools.length <= 4: PoolList { }
         }
     }
 }

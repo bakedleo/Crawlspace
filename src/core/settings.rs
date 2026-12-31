@@ -177,6 +177,17 @@ pub struct Updates {
 }
 
 impl Settings {
+    /// Nothing that was known of a TrueNAS counts for another one that gets its name later.
+    pub fn forget_nas(&mut self, address: &str) {
+        let host = |a: &str| a.split(':').next().unwrap_or_default().to_lowercase();
+        let gone = host(address);
+        self.truenas.retain(|t| t.address != address);
+        self.shares.retain(|s| host(&s.server) != gone);
+        self.open_change = self.open_change.take().filter(|c| c.nas != address);
+        let short = gone.split('.').next().unwrap_or_default().to_string();
+        self.warned.retain(|k| !k.starts_with(&format!("space {gone} ")) && !k.starts_with(&format!("space {short} ")));
+    }
+
     /// Reads the file. One that can't be read is kept beside the new one as settings.bad.json.
     pub fn load(path: &Path) -> Settings {
         let mut read = std::fs::read_to_string(path);
@@ -436,5 +447,14 @@ mod tests {
         assert_eq!(Settings::load(&path), Settings::default());
         assert!(dir.join("settings.bad.json").exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_nas_can_have_the_name_of_an_old_one() {
+        let t = |a: &str| Truenas { address: a.into(), key_enc: "x".into(), fingerprint: "ab".into(), ..Default::default() };
+        let n = |s: &str| NasShare { server: s.into(), path: "/mnt/a".into(), name: "a".into() };
+        let mut s = Settings { truenas: vec![t("nas-1.lan"), t("nas-2.lan")], shares: vec![n("NAS-1.lan"), n("nas-2.lan")], open_change: Some(OpenChange { nas: "nas-1.lan".into(), ..Default::default() }), warned: vec!["space nas-1 tank".into(), "space nas-2 tank".into()], ..Default::default() };
+        s.forget_nas("nas-1.lan");
+        assert_eq!((s.truenas.len(), s.shares.len(), s.open_change.is_none(), &s.warned[..]), (1, 1, true, &["space nas-2 tank".to_string()][..]));
     }
 }

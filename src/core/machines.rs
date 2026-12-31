@@ -444,6 +444,11 @@ pub fn size(bytes: u64) -> String {
     }
 }
 
+/// Such as "1.2 of 4 TB".
+pub fn used(part: u64, whole: u64) -> String {
+    format!("{} of {}", number(part, whole), size(whole))
+}
+
 /// The part in use, without its unit when the whole has the same one.
 fn number(part: u64, whole: u64) -> String {
     let (p, w) = (size(part), size(whole));

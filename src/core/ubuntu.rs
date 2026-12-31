@@ -71,6 +71,8 @@ pub struct Report {
     pub fstab: String,
     pub mounts: Vec<Mount>,
     pub drives: Vec<Space>,
+    /// Something about the last job that is good to know.
+    pub note: String,
 }
 
 /// Text for the shell in single quotes.
@@ -124,12 +126,12 @@ fi
 } </dev/null
 "#
     .replace("@PACKAGES@", &packages.join(" "))
-    .replace("@WATCH@", WATCH)
+    .replace("@WATCH@", &format!("{MOUNTED}\n{WATCH}"))
 }
 
 /// Asks only for the shares and the drives, which is quick. The answer is a report, too.
 pub fn watch_script() -> String {
-    format!("{{\nexport LC_ALL=C\n{WATCH}echo end=1\n}} </dev/null\n")
+    format!("{{\nexport LC_ALL=C\n{MOUNTED}\n{WATCH}echo end=1\n}} </dev/null\n")
 }
 
 const WATCH: &str = r#"echo "fstab=$(base64 -w0 /etc/fstab)"
@@ -138,7 +140,7 @@ findmnt --fstab -rn -t nfs,nfs4,cifs -o TARGET | while read -r t; do
   # (this also makes systemd mount what is only mounted when used)
   timeout -k 1 8 stat -t "$d/." >/dev/null 2>&1; r=$?
   if [ $r -ge 124 ]; then s=dead
-  elif findmnt -rn -t nfs,nfs4,cifs --mountpoint "$d" >/dev/null; then if [ $r = 0 ]; then s=on; else s=dead; fi
+  elif mounted "$d"; then if [ $r = 0 ]; then s=on; else s=dead; fi
   else s=off; fi
   echo "mount=$s $t"
 done
@@ -477,6 +479,15 @@ pub fn remove(fstab: &str, target: &str) -> Option<String> {
     Some(lines[..i - marked as usize].iter().chain(&lines[i + 1..]).copied().collect())
 }
 
+/// What to say when the folder of a share that was removed is still there.
+pub fn left_over(answer: &str, target: &str) -> Option<String> {
+    let t = unescaped(target);
+    match answer.lines().find_map(|l| l.strip_prefix("left="))?.trim() {
+        "files" => Some(format!("The share is removed, but the folder {t} stays, because it has files of its own on this server. They were hidden under the share. Look at them by SSH before you mount something there again.")),
+        _ => Some(format!("The share is removed, but the folder {t} stays, because the server still uses it. It is empty, so a new share can go there.")),
+    }
+}
+
 /// The line of a share with the comment of Crawlspace above it, as they are in the file.
 pub fn lines_of(fstab: &str, target: &str) -> String {
     let lines: Vec<&str> = fstab.split_inclusive('\n').collect();
@@ -504,6 +515,10 @@ pub enum Change {
     PutBack,
 }
 
+/// Whether a share is mounted at a folder now, by the list of the kernel: findmnt looks at the
+/// folder itself, and hangs when the NAS is off.
+const MOUNTED: &str = r#"mounted() { T=$(printf %s "$1" | sed 's/ /\\040/g') awk '$5 == ENVIRON["T"] { for (i = 7; i < NF; i++) if ($i == "-") { if ($(i + 1) ~ /^(nfs|nfs4|cifs)$/) f = 1; break } } END { exit !f }' /proc/self/mountinfo; }"#;
+
 /// Installs what mounts NFS shares, where it is missing.
 const NFS: &str = r#"if ! command -v mount.nfs >/dev/null; then
   export DEBIAN_FRONTEND=noninteractive; apt="apt-get -q -y -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=4 -o DPkg::Lock::Timeout=300"
@@ -520,7 +535,7 @@ pub fn fstab_script(old: &str, new: &str, change: Change, target: &str) -> Strin
 [ -z "$(ls -A "$t")" ] || exit 34"#,
             r#"systemctl start "$auto"
 timeout -k 2 40 stat -t "$t/." >/dev/null 2>&1
-if ! findmnt -rn -t nfs,nfs4 --mountpoint "$t" >/dev/null; then
+if ! mounted "$t"; then
   journalctl -q -u "$unit" -n 6 -o cat --no-pager >&2
   systemctl stop "$auto" "$unit" 2>/dev/null
   cp -p /etc/fstab.before-crawlspace /etc/fstab; systemctl daemon-reload
@@ -532,27 +547,31 @@ fi"#,
             "",
             r#"mkdir -p "$t"; systemctl start "$auto" 2>/dev/null
 timeout -k 2 40 stat -t "$t/." >/dev/null 2>&1
-findmnt -rn -t nfs,nfs4,cifs --mountpoint "$t" >/dev/null || timeout -k 2 40 mount "$t" >&2 || exit 39"#,
+mounted "$t" || timeout -k 2 40 mount "$t" >&2 || exit 39"#,
         ),
         Change::Remove => (
-            r#"lazy=; timeout -k 1 8 stat -t "$t/." >/dev/null 2>&1; [ $? -ge 124 ] && lazy=-l
+            r#"lazy=; timeout -k 1 8 stat -t "$t/." >/dev/null 2>&1; [ $? -ge 124 ] && lazy="-l -c"
 # (first the share: stopping the automount would take it away also from a program that uses it)
-if findmnt -rn -t nfs,nfs4,cifs --mountpoint "$t" >/dev/null && ! timeout -k 2 30 umount $lazy "$t" >&2; then exit 35; fi
+if mounted "$t" && ! timeout -k 2 30 umount $lazy "$t" >&2; then exit 35; fi
 systemctl is-active -q "$auto" && systemctl stop "$auto""#,
-            r#"rmdir "$t" 2>/dev/null"#,
+            // (a new share by this name starts with a folder of its own)
+            r#"systemctl stop --no-block "$unit" 2>/dev/null
+if [ -d "$t" ] && ! rmdir "$t" 2>/dev/null; then
+  if [ -n "$(timeout -k 1 8 ls -A "$t" 2>/dev/null | head -n 1)" ]; then echo left=files; else echo left=busy; fi
+fi"#,
         ),
         // (the file is new when the old share goes, so the way back is the same for all that fails)
         Change::Replace => (
-            r#"had=0; findmnt -rn -t nfs,nfs4,cifs --mountpoint "$t" >/dev/null && had=1
+            r#"had=0; mounted "$t" && had=1
 systemctl is-active -q "$auto" && had=1
-lazy=; timeout -k 1 8 stat -t "$t/." >/dev/null 2>&1; [ $? -ge 124 ] && lazy=-l
+lazy=; timeout -k 1 8 stat -t "$t/." >/dev/null 2>&1; [ $? -ge 124 ] && lazy="-l -c"
 back() { cp -p /etc/fstab.before-crawlspace /etc/fstab; systemctl daemon-reload; }"#,
-            r#"if findmnt -rn -t nfs,nfs4,cifs --mountpoint "$t" >/dev/null && ! timeout -k 2 30 umount $lazy "$t" >&2; then back; exit 35; fi
+            r#"if mounted "$t" && ! timeout -k 2 30 umount $lazy "$t" >&2; then back; exit 35; fi
 systemctl stop "$auto" 2>/dev/null
 mkdir -p "$t"
 systemctl start "$auto"
 timeout -k 2 40 stat -t "$t/." >/dev/null 2>&1
-if ! findmnt -rn -t nfs,nfs4 --mountpoint "$t" >/dev/null; then
+if ! mounted "$t"; then
   journalctl -q -u "$unit" -n 6 -o cat --no-pager >&2
   systemctl stop "$auto" "$unit" 2>/dev/null
   back
@@ -568,11 +587,13 @@ cmp -s "$old" /etc/fstab; same=$?; rm -f "$old"
 [ $same = 0 ] || exit 30
 t={target}
 auto=$(systemd-escape -p --suffix=automount "$t"); unit=$(systemd-escape -p --suffix=mount "$t")
+{MOUNTED}
 {nfs}
 {before}
 new=$(mktemp /etc/fstab.XXXXXX) || exit 1
 echo {new} | base64 -d > "$new"; chown --reference=/etc/fstab "$new"; chmod --reference=/etc/fstab "$new"
-if ! findmnt --verify --tab-file "$new" >&2 && findmnt --verify >/dev/null 2>&1; then rm -f "$new"; exit 31; fi
+timeout -k 1 20 findmnt --verify --tab-file "$new" >&2; good=$?
+if [ $good != 0 ] && [ $good -lt 124 ] && timeout -k 1 20 findmnt --verify >/dev/null 2>&1; then rm -f "$new"; exit 31; fi
 cp -p /etc/fstab /etc/fstab.before-crawlspace && mv -f "$new" /etc/fstab || exit 1
 systemctl daemon-reload
 {after}
@@ -589,12 +610,13 @@ exit 0
 pub fn compare_script(target: &str, s: &Share) -> String {
     format!(
         r#"{{ export LC_ALL=C; t={}; src={}
+{MOUNTED}
 command -v mount.nfs >/dev/null || exit 33
 d=$(mktemp -d) || exit 1; a=$(mktemp); b=$(mktemp)
 trap 'umount -l "$d" 2>/dev/null; rmdir "$d"; rm -f "$a" "$b"' EXIT
 timeout -k 2 40 mount -t nfs -o ro,soft,timeo=50,retrans=2 "$src" "$d" >&2 || exit 32
 timeout -k 1 30 ls -A "$d" >"$b" || exit 38
-if timeout -k 1 20 stat -t "$t/." >/dev/null 2>&1 && findmnt -rn -t nfs,nfs4,cifs --mountpoint "$t" >/dev/null && timeout -k 1 30 ls -A "$t" >"$a"; then
+if timeout -k 1 20 stat -t "$t/." >/dev/null 2>&1 && mounted "$t" && timeout -k 1 30 ls -A "$t" >"$a"; then
   echo "old=$(wc -l <"$a")"
   sort -o "$a" "$a"; sort -o "$b" "$b"
   comm -23 "$a" "$b" | while IFS= read -r n; do echo "miss=$n"; done
@@ -640,8 +662,9 @@ pub fn compared(text: &str) -> Option<(String, bool)> {
 pub fn mount_script(target: &str) -> String {
     format!(
         r#"{{ t={}; systemctl daemon-reload
+{MOUNTED}
 {NFS}
-findmnt -rn -t nfs,nfs4,cifs --mountpoint "$t" >/dev/null && exit 0
+mounted "$t" && exit 0
 mkdir -p "$t"; timeout -k 2 60 mount "$t" >&2 || exit 32
 }} </dev/null
 "#,
@@ -724,9 +747,27 @@ mod tests {
         assert!(script(Change::Add).contains("install nfs-common") && mount_script("/mnt/videos").contains("install nfs-common"));
         assert!(!script(Change::Remove).contains("nfs-common"));
         #[cfg(unix)]
-        for s in [script(Change::Add), script(Change::Remove), mount_script("/mnt/videos")] {
+        for s in [script(Change::Add), script(Change::Remove), script(Change::Replace), script(Change::PutBack), mount_script("/mnt/videos"), compare_script("/mnt/videos", &share()), watch_script(), check_script("htop")] {
+            assert!(s.contains("mounted() {") && !s.contains("--mountpoint"));
             assert!(std::process::Command::new("bash").args(["-n", "-c", &s]).status().unwrap().success());
         }
+    }
+
+    /// (also with a space in the name, and without a look at the folder)
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn knows_what_is_mounted() {
+        let is = |list: &str, t: &str| {
+            let file = std::env::temp_dir().join(format!("crawlspace-mounts-{}-{}", std::process::id(), t.len()));
+            std::fs::write(&file, list).unwrap();
+            let script = format!("{}\nmounted '{t}'", MOUNTED.replace("/proc/self/mountinfo", file.to_str().unwrap()));
+            let yes = std::process::Command::new("bash").args(["-c", &script]).status().unwrap().success();
+            std::fs::remove_file(file).unwrap();
+            yes
+        };
+        let list = "58 29 0:48 / /mnt/my\\040films rw,relatime shared:5 - nfs4 nas:/x rw\n59 29 0:49 / /mnt/a rw - autofs systemd-1 rw\n60 59 0:50 / /mnt/b rw master:1 - tmpfs x rw\n";
+        assert!(is(list, "/mnt/my films"));
+        assert!(!is(list, "/mnt/a") && !is(list, "/mnt/b") && !is(list, "/mnt/my"));
     }
 
     #[test]
@@ -755,5 +796,7 @@ mod tests {
         }
         assert_eq!(lines_of(old, "/mnt/b"), "# Crawlspace: b\nnas:/b  /mnt/b  nfs  ro  0  0\n");
         assert_eq!(lines_of(old, "/mnt/z"), "");
+        assert!(left_over("left=files\n", r"/mnt/my\040b").unwrap().contains("folder /mnt/my b stays, because it has files"));
+        assert_eq!(left_over("", "/mnt/b"), None);
     }
 }

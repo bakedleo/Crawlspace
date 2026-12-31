@@ -465,6 +465,14 @@ fn main() {
             w.invoke_set_scheme(dark);
             view::machines(&w.global::<Machines>(), hosts);
             w.set_asked(opened.into());
+            if !hosts.is_empty() {
+                let g = w.global::<Watch>();
+                let r = crawlspace::core::nas::demo();
+                let mut pools = view::pools("truenas", &r.space, "", &Default::default());
+                pools.extend(view::pools("truenas-2", &[crawlspace::core::watch::Space { name: "tank".into(), used: 3110 << 30, total: 3725 << 30 }], "", &Default::default()));
+                g.set_pools(ModelRc::new(VecModel::from(pools)));
+                g.set_warnings(ModelRc::new(VecModel::from(vec![WarnRow { title: "web Has a Drive That Is 90% Full".into(), text: "At /, 3 GB of 32 GB are free. Delete files there, or give the machine a larger disk in Proxmox.".into() }])));
+            }
             w.show().unwrap();
             shot.take(w.window(), 384, 560, dark, name);
         }

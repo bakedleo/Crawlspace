@@ -31,6 +31,7 @@ mod nas;
 mod people;
 mod tidy;
 mod updates;
+mod watch;
 pub use updates::{leave, start_updates};
 
 /// Everything that can happen.
@@ -39,6 +40,7 @@ pub enum Cmd {
     /// Another start of the program asks for the main window.
     Show,
     Tick,
+    Watch(watch::News),
     ThemeChanged,
     /// From the task of a connection: its id, the run of that task, and what it read.
     Read(String, u64, Result<Reading, Error>),
@@ -127,6 +129,8 @@ pub enum Click {
     PutKey(String, u32),
     CheckKeys,
     Autostart(bool),
+    /// What to warn about was changed.
+    Warn,
     Appearance,
     Icon(i32),
     Link(String),
@@ -239,6 +243,7 @@ struct App {
     bad_token: Vec<String>,
     /// What is known of the Ubuntu servers, by user@host.
     care: HashMap<String, care::Care>,
+    watch: watch::State,
     /// The ones that wait for their updates, by connection and number.
     updating: Vec<(String, u32)>,
     /// The private key is in the clipboard under this number.
@@ -306,6 +311,7 @@ impl App {
             affinity: HashMap::new(),
             bad_token: vec![],
             care: HashMap::new(),
+            watch: Default::default(),
             updating: vec![],
             secret: None,
             locked_key: None,
@@ -656,6 +662,7 @@ impl App {
             wire_main(&w);
             wire_machines(&w.global::<Machines>());
             wire_new(&w);
+            watch::wire(&w.global::<crate::Watch>());
             self.main = Some(w);
             self.edit("");
         }
@@ -673,6 +680,7 @@ impl App {
         w.set_dns_pattern(self.settings.names.dns.as_str().into());
         w.set_pattern_hint(view::pattern_hint(&self.settings.names).into());
         view::appearance(w, &self.settings.appearance);
+        self.show_warn_settings();
         self.show_updates();
         self.show_state();
         self.restyle();
@@ -1032,6 +1040,12 @@ impl App {
             };
             w.global::<Look>().set_icon_font(sys::icon_face().into());
             wire_machines(&w.global::<Machines>());
+            if self.demo {
+                // (as if they were checked already)
+                for s in self.servers() {
+                    self.seen(&s.target, &crawlspace::net::ubuntu::demo(&s.target, &self.settings.setup.clone()));
+                }
+            }
             w.on_dismissed(|| click(Click::ClosePanel));
             w.on_settings(|| click(Click::OpenMain(0)));
             w.on_set_up(|| click(Click::OpenMain(2)));
@@ -1039,6 +1053,8 @@ impl App {
             self.panel = Some(w);
         }
         self.show_state();
+        self.warn("");
+        self.look_soon();
         self.restyle();
         let w = self.panel.as_ref().unwrap();
         w.invoke_fold();
@@ -1471,6 +1487,7 @@ impl App {
                     self.style_frames();
                 }
                 self.check_panel();
+                self.watch();
                 if self.copied.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
                     self.copied = None;
                     if let Some(w) = &self.main {
@@ -1503,6 +1520,7 @@ impl App {
                 self.own.extend(all);
                 self.show_state();
             }
+            Cmd::Watch(news) => self.on_watch(news),
             Cmd::Care(target, news) => self.on_care(target, news),
             Cmd::Unifi(address, r) => {
                 let Some(u) = self.settings.unifi.as_mut().filter(|u| u.address == address) else { return };
@@ -1838,6 +1856,7 @@ impl App {
             }
             Click::PutKey(id, vmid) => self.put_key(&id, vmid),
             Click::CheckKeys => self.check_keys(),
+            Click::Warn => self.save_warn_settings(),
             Click::Autostart(on) => {
                 if !self.demo {
                     if let Err(e) = sys::set_autostart(on) {

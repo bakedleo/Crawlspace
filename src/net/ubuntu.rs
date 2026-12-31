@@ -115,6 +115,10 @@ pub async fn run(job: Job, a: &Around, say: impl Fn(String) + Send + Sync) -> (R
         Err(why) if job != Job::Check => return (Err(why), None),
         _ => act(&job, a, &say).await,
     };
+    let (note, done) = match done {
+        Ok(note) => (note, Ok(())),
+        Err(why) => (String::new(), Err(why)),
+    };
     if let Err(why) = &done {
         log::warn!("{}: {}: {why}", a.target, job.busy());
         // nobody there: a check would only take as long again
@@ -126,7 +130,8 @@ pub async fn run(job: Job, a: &Around, say: impl Fn(String) + Send + Sync) -> (R
         say(Job::Check.busy());
     }
     match check(a).await {
-        Ok(r) => {
+        Ok(mut r) => {
+            r.note = note;
             let lost: Vec<&str> = r.mounts.iter().filter(|m| m.state != MountState::Mounted && a.mounted.contains(&m.target)).map(|m| m.target.as_str()).collect();
             match (&job, &done) {
                 (Job::Upgrade(_), Ok(())) if !lost.is_empty() => (Err(format!("The upgrade is done, but {} did not come back. Press Mount below.", lost.join(" and "))), Some(r)),
@@ -137,10 +142,12 @@ pub async fn run(job: Job, a: &Around, say: impl Fn(String) + Send + Sync) -> (R
     }
 }
 
-async fn act(job: &Job, a: &Around, say: &(impl Fn(String) + Send + Sync)) -> Result<(), String> {
+/// Gives back what is good to know about it, or "".
+async fn act(job: &Job, a: &Around, say: &(impl Fn(String) + Send + Sync)) -> Result<String, String> {
+    let none = |()| String::new();
     let edit = |new: Option<String>, change, target: &str| new.map(|n| fstab_script(&a.fstab, &n, change, target)).ok_or(why(Some(30)).to_string());
     let script = match job {
-        Job::Check => return Ok(()),
+        Job::Check => return Ok(String::new()),
         Job::Update => {
             if let (Some(m), true) = (&a.machine, a.snapshot) {
                 say("Taking a snapshot…".into());
@@ -148,15 +155,15 @@ async fn act(job: &Job, a: &Around, say: &(impl Fn(String) + Send + Sync)) -> Re
             }
             update_script(false)
         }
-        Job::Restart => return restart(a, say, 5).await,
-        Job::Upgrade(to) => return upgrade(a, to, say).await,
+        Job::Restart => return restart(a, say, 5).await.map(none),
+        Job::Upgrade(to) => return upgrade(a, to, say).await.map(none),
         Job::Apply(d) => d.script(&a.setup),
         Job::Add(s) => {
             let script = edit(Some(add(&a.fstab, s)?), Change::Add, &s.target())?;
             // (the share may be made in another way, so the mount shows whether it works)
             if let Some(Err(why)) = allow(a, s, say).await {
                 say(job.busy());
-                return root(a, script).await.map(drop).map_err(|e| format!("{e} {why}"));
+                return root(a, script).await.map(|_| String::new()).map_err(|e| format!("{e} {why}"));
             }
             script
         }
@@ -176,7 +183,11 @@ async fn act(job: &Job, a: &Around, say: &(impl Fn(String) + Send + Sync)) -> Re
         }
     };
     say(job.busy());
-    root(a, script).await.map(drop)
+    let said = root(a, script).await?;
+    Ok(match job {
+        Job::Remove(t) => left_over(&said, t).unwrap_or_default(),
+        _ => String::new(),
+    })
 }
 
 /// Lets the server use a share of a TrueNAS that is connected here. None: it is of another one.

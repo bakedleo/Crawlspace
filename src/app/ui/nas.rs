@@ -17,6 +17,8 @@ pub struct One {
     pub reading: Option<Read>,
     problem: String,
     busy: bool,
+    /// Its key could be read.
+    can_ask: bool,
 }
 
 #[derive(Default)]
@@ -30,6 +32,39 @@ pub struct All {
 }
 
 impl All {
+    /// A dataset is open.
+    pub fn is_open(&self) -> bool {
+        self.edit.is_some()
+    }
+
+    pub fn readings(&self) -> impl Iterator<Item = (&String, &Read)> {
+        self.list.iter().filter_map(|(a, o)| Some((a, o.reading.as_ref()?)))
+    }
+
+    /// The pools of each, and why one does not answer.
+    pub fn spaces(&self) -> impl Iterator<Item = (&String, &[crawlspace::core::watch::Space], &str)> {
+        self.list.iter().map(|(a, o)| (a, o.reading.as_ref().map(|r| &r.space[..]).unwrap_or_default(), o.problem.as_str()))
+    }
+
+    /// Those to read in the background, with what is known of them.
+    pub fn quiet(&self) -> Vec<(String, Arc<Nas>, Option<Read>)> {
+        self.list.iter().filter(|(_, o)| !o.busy && o.can_ask).map(|(a, o)| (a.clone(), o.client.clone(), o.reading.clone())).collect()
+    }
+
+    /// What such a reading found. False: something else happened in the meantime, so it is old.
+    pub fn heard(&mut self, address: &str, was: Option<Read>, r: Result<Box<Read>, String>) -> bool {
+        let busy = self.is_busy() || self.edit.is_some();
+        let Some(o) = self.list.get_mut(address).filter(|o| !busy && o.reading == was) else { return false };
+        match r {
+            Ok(r) => {
+                o.reading = Some(*r);
+                o.problem.clear();
+            }
+            Err(why) => o.problem = why,
+        }
+        true
+    }
+
     pub fn is_busy(&self) -> bool {
         self.apply.is_some() || self.list.values().any(|o| o.busy)
     }
@@ -74,6 +109,8 @@ struct Apply {
     gone: Vec<(String, String, String)>,
     step: Phase,
     problems: Vec<String>,
+    /// What is good to know, though it worked.
+    notes: Vec<String>,
     /// Something could not be put back, so it stays written down.
     lost: bool,
 }
@@ -228,12 +265,12 @@ impl App {
     pub fn connect_nas(&mut self) {
         self.nas = All::default();
         if self.demo {
-            let one = One { client: Arc::new(Nas::new("truenas.home.arpa", shares::ADMIN, Secret::Key(String::new()), Arc::default())), pins: Arc::default(), reading: Some(shares::demo()), problem: String::new(), busy: false };
+            let one = One { client: Arc::new(Nas::new("truenas.home.arpa", shares::ADMIN, Secret::Key(String::new()), Arc::default())), pins: Arc::default(), reading: Some(shares::demo()), problem: String::new(), busy: false, can_ask: true };
             self.nas.list.insert("truenas.home.arpa".into(), one);
             // (made by somebody else, a share for each server)
             let found = |id, host: &str| shares::Nfs { id, path: "/mnt/tank/backup".into(), enabled: true, hosts: vec![host.into()], ..Default::default() };
-            let two = Read { datasets: vec![Dataset { id: "tank/backup".into(), path: "/mnt/tank/backup".into(), used: 900 << 30, locked: false }], smb: vec![], nfs: vec![found(1, "192.168.1.21"), found(2, "web.home.arpa")], ..shares::demo() };
-            let one = One { client: Arc::new(Nas::new("truenas-2.home.arpa", shares::ADMIN, Secret::Key(String::new()), Arc::default())), pins: Arc::default(), reading: Some(two), problem: String::new(), busy: false };
+            let two = Read { datasets: vec![Dataset { id: "tank/backup".into(), path: "/mnt/tank/backup".into(), used: 900 << 30, locked: false }], space: vec![crawlspace::core::watch::Space { name: "tank".into(), used: 3110 << 30, total: 3725 << 30 }], smb: vec![], nfs: vec![found(1, "192.168.1.21"), found(2, "web.home.arpa")], ..shares::demo() };
+            let one = One { client: Arc::new(Nas::new("truenas-2.home.arpa", shares::ADMIN, Secret::Key(String::new()), Arc::default())), pins: Arc::default(), reading: Some(two), problem: String::new(), busy: false, can_ask: true };
             self.nas.list.insert("truenas-2.home.arpa".into(), one);
             self.settings.truenas = ["truenas.home.arpa", "truenas-2.home.arpa"].map(|a| Truenas { address: a.into(), user: shares::ADMIN.into(), ..Default::default() }).to_vec();
             return;
@@ -250,7 +287,8 @@ impl App {
             });
             let problem = if key.is_empty() { "The saved key can't be read. Remove the connection and add it again.".into() } else { String::new() };
             let client = Arc::new(Nas::new(&t.address, &t.user, Secret::Key(key), pins.clone()));
-            self.nas.list.insert(t.address.clone(), One { client, pins, reading: None, problem, busy: false });
+            let can_ask = problem.is_empty();
+            self.nas.list.insert(t.address.clone(), One { client, pins, reading: None, problem, busy: false, can_ask });
         }
         self.read_nas();
     }
@@ -599,7 +637,7 @@ impl App {
         let nfs = e.plan.changes.iter().any(|c| matches!(c, Change::MakeNfs(_) | Change::SetNfs(_) | Change::DropNfs(_)));
         self.settings.open_change = (nfs || !gone.is_empty()).then(|| OpenChange { nas: e.nas.clone(), path: path.clone(), shares: before, lines: gone.clone() });
         self.save();
-        self.nas.apply = Some(Apply { nas: e.nas.clone(), path, waiting: e.plan.off.iter().map(|o| o.0.clone()).collect(), changes: e.plan.changes, seen, on: e.plan.on, gone, step: Phase::LettingGo, problems: vec![], lost: false });
+        self.nas.apply = Some(Apply { nas: e.nas.clone(), path, waiting: e.plan.off.iter().map(|o| o.0.clone()).collect(), changes: e.plan.changes, seen, on: e.plan.on, gone, step: Phase::LettingGo, problems: vec![], notes: vec![], lost: false });
         if let Some(o) = self.nas.list.get_mut(&e.nas) {
             o.busy = true;
         }
@@ -624,6 +662,7 @@ impl App {
     /// Called for every job that ends on a server.
     pub fn server_done(&mut self, target: &str, done: &Result<(), String>) {
         let name = self.servers().into_iter().find(|s| s.target == target).map_or(target.to_string(), |s| s.name);
+        let note = self.care.get(target).and_then(|c| c.report()).map(|r| r.note.clone()).filter(|n| !n.is_empty());
         let Some(a) = self.nas.apply.as_mut().filter(|a| a.waiting.iter().any(|t| t == target)) else {
             // what it mounts can be known now
             self.look_up_places();
@@ -631,6 +670,9 @@ impl App {
             return self.show_nas();
         };
         a.waiting.retain(|t| t != target);
+        if let Some(note) = note {
+            a.notes.push(format!("{name}: {note}"));
+        }
         if let Err(why) = done {
             a.problems.push(format!("{name}: {why}"));
             if a.step == Phase::LettingGo {
@@ -668,7 +710,7 @@ impl App {
         let Some(c) = self.settings.open_change.clone().filter(|_| self.nas.apply.is_none()) else { return };
         let Some(o) = self.nas.list.get_mut(&c.nas).filter(|o| !o.busy) else { return self.say_nas(&format!("{} is not connected or busy. Try again in a moment.", c.nas), true) };
         o.busy = true;
-        self.nas.apply = Some(Apply { nas: c.nas.clone(), path: c.path.clone(), waiting: vec![], changes: vec![], seen: vec![], on: vec![], gone: c.lines, step: Phase::PuttingBack, problems: vec![], lost: false });
+        self.nas.apply = Some(Apply { nas: c.nas.clone(), path: c.path.clone(), waiting: vec![], changes: vec![], seen: vec![], on: vec![], gone: c.lines, step: Phase::PuttingBack, problems: vec![], notes: vec![], lost: false });
         let (client, demo) = (o.client.clone(), self.demo);
         self.rt.spawn(async move {
             let (done, r) = if demo { (Ok(()), None) } else { client.put_back(&c.path, &c.shares).await };
@@ -727,7 +769,7 @@ impl App {
             self.save();
         }
         if a.problems.is_empty() {
-            self.say_nas(&if back { format!("The shares of {} are as they were before.", a.path) } else { format!("The shares of {} are changed.", a.path) }, false);
+            self.say_nas(&if back { format!("The shares of {} are as they were before.", a.path) } else { format!("The shares of {} are changed. {}", a.path, a.notes.join(" ")).trim().to_string() }, false);
         } else {
             self.say_nas(&a.problems.join("\n"), true);
         }
@@ -805,6 +847,7 @@ impl App {
                 }
                 self.renew_edit();
                 self.show_nas();
+                self.warn("");
             }
             Done::Changed(address, done, r, what) => {
                 if let Some(o) = self.nas.list.get_mut(&address) {
@@ -939,7 +982,9 @@ impl App {
     /// Takes one off the list, and Crawlspace's key off the TrueNAS.
     fn forget_nas(&mut self, address: &str) {
         let ours = self.settings.truenas.iter().any(|t| t.address == address && t.key_ours);
-        self.settings.truenas.retain(|t| t.address != address);
+        self.settings.forget_nas(address);
+        self.people.forget(address);
+        self.nas.edit = None;
         if let Some(o) = self.nas.list.remove(address).filter(|_| ours && !self.demo) {
             self.rt.spawn(async move { o.client.drop_key().await });
         }
