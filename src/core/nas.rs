@@ -43,6 +43,16 @@ impl Nfs {
     fn is_for_nobody(&self) -> bool {
         self.networks.is_empty() && !self.hosts.is_empty() && self.hosts.iter().all(|h| h == NOBODY)
     }
+
+    /// The description for the list in TrueNAS, where the two shares of a dataset look the same
+    /// without one. What somebody typed there stays.
+    fn description(&self) -> String {
+        const OURS: [&str; 3] = ["Read Only", "Read and Change", "No server yet"];
+        if !self.comment.trim().is_empty() && !OURS.contains(&self.comment.as_str()) {
+            return self.comment.clone();
+        }
+        OURS[if self.is_for_nobody() { 2 } else { !self.ro as usize }].into()
+    }
 }
 
 /// A user of the NAS that files can belong to.
@@ -169,6 +179,12 @@ impl Reading {
             *place = Some(s.clone());
         }
         Some(a)
+    }
+
+    /// The shares for the user of Crawlspace that lack their description, as they should be.
+    pub fn undescribed(&self) -> Vec<Nfs> {
+        let ours = |s: &&Nfs| s.enabled && s.mapall_user.as_deref() == Some(SERVERS);
+        self.nfs.iter().filter(ours).map(|s| Nfs { comment: s.description(), ..s.clone() }).filter(|s| !self.nfs.contains(s)).collect()
     }
 
     /// A folder in it, not a dataset, that is shared by NFS.
@@ -423,7 +439,8 @@ fn wanted(d: &Dataset, a: &Access, w: &Wish) -> Result<Access, &'static str> {
         vec![w.network.clone()]
     };
     let readers = if !everybody && networks.is_empty() && readers.is_empty() && writers.is_empty() { vec![NOBODY.to_string()] } else { readers };
-    let one = |old: &Option<Nfs>, s: Nfs| owned(w, Nfs { ro: s.ro, networks: s.networks, hosts: s.hosts, ..old.clone().unwrap_or(Nfs { path: d.path.clone(), enabled: true, ..Default::default() }) });
+    let described = |s: Nfs| Nfs { comment: s.description(), ..s };
+    let one = |old: &Option<Nfs>, s: Nfs| described(owned(w, Nfs { ro: s.ro, networks: s.networks, hosts: s.hosts, ..old.clone().unwrap_or(Nfs { path: d.path.clone(), enabled: true, ..Default::default() }) }));
     Ok(Access {
         // (never one without a name in it: that would be open to everybody)
         wide: (everybody || !networks.is_empty() || !readers.is_empty()).then(|| one(&a.wide, Nfs { ro: w.all != Level::Change, networks, hosts: if everybody { vec![] } else { readers }, ..Default::default() })),
@@ -492,7 +509,8 @@ fn same(a: &Nfs, b: &Nfs) -> bool {
     let sorted = |s: &Nfs| {
         let mut h = s.hosts.clone();
         h.sort();
-        Nfs { hosts: h, ..s.clone() }
+        // (a description alone is nothing to ask the user about)
+        Nfs { hosts: h, comment: String::new(), ..s.clone() }
     };
     sorted(a) == sorted(b)
 }
@@ -707,6 +725,18 @@ mod tests {
         let (_, shut) = after(&r, "archive", set(&[], &[]));
         assert!(Wish::of(&shut, d).nfs && Wish::of(&shut, d).readers.is_empty() && who_now(&shut, d) == "No server may use it yet");
         assert_eq!(changes(&shut, d, &Wish::of(&shut, d)).unwrap(), []);
+        // each says what it is for
+        let says = |r: &Reading| { let mut all: Vec<String> = r.nfs_of(d).iter().map(|s| s.comment.clone()).collect(); all.sort(); all };
+        assert_eq!(says(&shut), ["No server yet"]);
+        assert_eq!(says(&after(&shut, "archive", set(&["a.lan"], &["b.lan"])).1), ["Read Only", "Read and Change"]);
+        let mut old = after(&shut, "archive", set(&["a.lan"], &["b.lan"])).1;
+        for s in &mut old.nfs {
+            s.comment = if s.ro { "My films".into() } else { String::new() };
+            s.mapall_user = Some(SERVERS.into());
+        }
+        assert_eq!(old.undescribed().iter().map(|s| (s.ro, s.comment.as_str())).collect::<Vec<_>>(), old.nfs.iter().filter(|s| !s.ro).map(|_| (false, "Read and Change")).collect::<Vec<_>>());
+        assert_eq!(changes(&old, d, &Wish::of(&old, d)).unwrap(), []);
+        assert!(says(&after(&old, "archive", set(&["a.lan", "c.lan"], &["b.lan"])).1).contains(&"My films".to_string()));
         // and the first server takes its place, whatever it may do
         let hosts = |r: &Reading| r.nfs_of(d).iter().flat_map(|s| s.hosts.clone()).collect::<Vec<_>>();
         assert_eq!(hosts(&after(&shut, "archive", set(&["a.lan"], &[])).1), ["a.lan"]);

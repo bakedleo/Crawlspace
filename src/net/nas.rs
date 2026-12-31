@@ -243,6 +243,22 @@ impl Nas {
         self.open().await?.read(&self.user).await
     }
 
+    /// Writes on the shares that Crawlspace made before it did that what they are for. Nothing else
+    /// of them changes, and what could not be written is tried again the next time.
+    pub async fn describe(&self, r: &mut Reading) {
+        let all = r.undescribed();
+        if all.is_empty() {
+            return;
+        }
+        let Ok(mut s) = self.open().await else { return };
+        for one in all {
+            match s.call("sharing.nfs.update", json!([one.id, { "comment": one.comment }])).await {
+                Ok(_) => r.nfs.iter_mut().filter(|o| o.id == one.id).for_each(|o| o.comment = one.comment.clone()),
+                Err(why) => return log::warn!("TrueNAS: a description was not written: {why}"),
+            }
+        }
+    }
+
     pub(super) fn user(&self) -> &str {
         &self.user
     }
@@ -1274,7 +1290,7 @@ fn by_reason(all: Vec<(String, String)>) -> String {
 /// What an NFS share is made of. The path of one that is there stays.
 fn form(s: &Nfs, new: bool) -> Value {
     let name = |n: &Option<String>| n.clone().filter(|n| !n.is_empty());
-    let mut v = json!({ "ro": s.ro, "networks": s.networks, "hosts": s.hosts, "mapall_user": name(&s.mapall_user), "mapall_group": name(&s.mapall_group), "maproot_user": name(&s.maproot_user) });
+    let mut v = json!({ "ro": s.ro, "networks": s.networks, "hosts": s.hosts, "mapall_user": name(&s.mapall_user), "mapall_group": name(&s.mapall_group), "maproot_user": name(&s.maproot_user), "comment": s.comment });
     if s.maproot_user.is_none() {
         v["maproot_group"] = Value::Null;
     }
@@ -1282,7 +1298,6 @@ fn form(s: &Nfs, new: bool) -> Value {
         if v["maproot_user"].is_string() {
             v["maproot_group"] = json!(name(&s.maproot_group));
         }
-        v["comment"] = json!(s.comment);
         v["security"] = json!(s.security);
         // (only newer ones know it)
         if s.expose_snapshots {
@@ -1481,9 +1496,15 @@ pub(super) mod tests {
     async fn turns_nfs_on_for_one_server() {
         let made: Arc<Mutex<Vec<Value>>> = Arc::default();
         let seen = made.clone();
+        let wrote: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let written = wrote.clone();
         let nas = server(move |method, p| {
             Ok(match method {
                 "sharing.nfs.query" => json!([]),
+                "sharing.nfs.update" => {
+                    written.lock().unwrap().push(p.clone());
+                    json!({ "id": 8 })
+                }
                 "sharing.nfs.create" => {
                     seen.lock().unwrap().push(p[0].clone());
                     json!({ "id": 5 })
@@ -1499,8 +1520,13 @@ pub(super) mod tests {
         })
         .await;
         assert_eq!(nas.allow("/mnt/tank/music", "Web.lan", true).await, Ok(()));
+        // (one from before gets its description, and nothing else)
+        let mut r = Reading { nfs: vec![Nfs { id: 8, ro: true, enabled: true, mapall_user: Some(SERVERS.into()), hosts: vec!["a.lan".into()], ..Default::default() }], ..Default::default() };
+        nas.describe(&mut r).await;
+        assert_eq!((r.nfs[0].comment.as_str(), wrote.lock().unwrap().as_slice()), ("Read Only", &[json!([8, { "comment": "Read Only" }])][..]));
         let made = made.lock().unwrap();
         assert_eq!(made.len(), 1);
+        assert_eq!(made[0]["comment"], "Read and Change");
         assert_eq!((&made[0]["hosts"], &made[0]["networks"], &made[0]["ro"], &made[0]["mapall_user"]), (&json!(["web.lan"]), &json!([]), &json!(false), &json!(SERVERS)));
     }
 

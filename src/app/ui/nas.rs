@@ -412,8 +412,12 @@ impl App {
             one.busy = true;
             let (address, client) = (address.clone(), one.client.clone());
             self.rt.spawn(async move {
-                let r = client.read().await.map(Box::new);
-                push(Cmd::Nas(Done::Read(address, r)));
+                let mut r = client.read().await;
+                if let Ok(r) = &mut r {
+                    // (no change can start while it is read)
+                    client.describe(r).await;
+                }
+                push(Cmd::Nas(Done::Read(address, r.map(Box::new))));
             });
         }
         self.show_nas();
