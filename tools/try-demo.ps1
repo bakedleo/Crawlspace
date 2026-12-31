@@ -151,6 +151,18 @@ try {
   Press "Create the Dataset"
   [void](Find "SMB for music")
   Shot "6-shares"
+  Press "Users and Groups"
+  Press "Add a Person"
+  Fill "User Name" "kim"
+  Press "guests"
+  Press "Add the Person"
+  [void](Find "Type a password for signing in from Windows.")
+  Fill "Password of the Person" "a made-up password"
+  Press "Add the Person"
+  [void](Find "kim is added.")
+  [void](Find "In guests. Signs in to SMB shares")
+  Press "OK"
+  Shot "6-people"
   Press "Virtual Machines"
   Press "New Virtual Machine"
   Start-Sleep 1

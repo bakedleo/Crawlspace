@@ -1,0 +1,311 @@
+//! Who may do what in the datasets of a TrueNAS: its access lists, of both kinds, read as three
+//! levels for each group, and changed for one group at a time.
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+/// The group that every user with SMB is in.
+pub const SMB_USERS: i64 = 545;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum Level {
+    #[default]
+    None,
+    Read,
+    Change,
+}
+
+impl Level {
+    pub fn from_index(i: i32) -> Level {
+        [Level::None, Level::Read, Level::Change][i.clamp(0, 2) as usize]
+    }
+
+    pub fn text(self) -> &'static str {
+        ["no access", "may read", "may read and change"][self as usize]
+    }
+}
+
+/// Whom an entry is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Who {
+    /// By its number on the system (gid).
+    Group(i64),
+    Everybody,
+}
+
+/// The access list of a dataset, as TrueNAS sends it.
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+pub struct Acl {
+    /// NFS4, POSIX1E or DISABLED.
+    pub acltype: String,
+    pub gid: Option<i64>,
+    pub acl: Option<Vec<Value>>,
+}
+
+fn level_of(perms: &Value) -> Level {
+    match perms["BASIC"].as_str() {
+        Some("FULL_CONTROL" | "MODIFY") => return Level::Change,
+        Some("READ") => return Level::Read,
+        Some(_) => return Level::None,
+        None => {}
+    }
+    let on = |k: &str| perms[k] == true;
+    if on("WRITE_DATA") || on("WRITE") {
+        Level::Change
+    } else if on("READ_DATA") || on("READ") {
+        Level::Read
+    } else {
+        Level::None
+    }
+}
+
+impl Acl {
+    fn entries(&self) -> &[Value] {
+        self.acl.as_deref().unwrap_or_default()
+    }
+
+    /// Why it can't be changed here.
+    pub fn problem(&self) -> Option<&'static str> {
+        match self.acltype.as_str() {
+            "NFS4" | "POSIX1E" if self.entries().iter().any(|e| e["type"] == "DENY") => Some("Its permissions forbid something to somebody, so they are changed on the web page of the TrueNAS."),
+            "NFS4" | "POSIX1E" => None,
+            _ => Some("This dataset has no access list. Turn it on in TrueNAS: Edit the dataset, Advanced Options, ACL Type."),
+        }
+    }
+
+    fn is_nfs4(&self) -> bool {
+        self.acltype == "NFS4"
+    }
+
+    /// Whether an entry is about them.
+    fn about(&self, e: &Value, who: Who) -> bool {
+        let tag = e["tag"].as_str().unwrap_or_default();
+        match who {
+            Who::Everybody => tag == "everyone@" || tag == "OTHER",
+            Who::Group(g) => tag == "GROUP" && e["id"].as_i64() == Some(g) || self.gid == Some(g) && (tag == "group@" || tag == "GROUP_OBJ"),
+        }
+    }
+
+    pub fn level(&self, who: Who) -> Level {
+        self.entries().iter().filter(|e| e["default"] != true && self.about(e, who)).map(|e| level_of(&e["perms"])).max().unwrap_or_default()
+    }
+
+    /// The groups that have an entry of their own.
+    pub fn groups(&self) -> Vec<i64> {
+        let mut all: Vec<i64> = self.entries().iter().filter(|e| e["tag"] == "GROUP").filter_map(|e| e["id"].as_i64()).chain(self.gid.filter(|g| *g > 0)).collect();
+        all.sort();
+        all.dedup();
+        all
+    }
+
+    /// The whole list with other levels for some. The rest of it stays.
+    pub fn with(&self, new: &[(Who, Level)]) -> Vec<Value> {
+        // only what TrueNAS takes back: a name beside the number would be one too many
+        let clean = |e: &Value| {
+            let mut e = e.clone();
+            if let Some(o) = e.as_object_mut() {
+                o.retain(|k, _| ["tag", "type", "perms", "flags", "id", "default"].contains(&k.as_str()));
+            }
+            e
+        };
+        let mut all: Vec<Value> = self.entries().iter().map(clean).collect();
+        if self.is_nfs4() {
+            for (who, level) in new {
+                let at = all.iter().position(|e| self.about(e, *who)).unwrap_or(all.len());
+                let special = all.iter().any(|e| self.about(e, *who) && e["tag"] == "group@");
+                all.retain(|e| !self.about(e, *who));
+                if *level == Level::None {
+                    continue;
+                }
+                let (tag, id) = match who {
+                    Who::Everybody => ("everyone@", Value::Null),
+                    Who::Group(_) if special => ("group@", Value::Null),
+                    Who::Group(g) => ("GROUP", json!(g)),
+                };
+                let perms = if *level == Level::Change { "MODIFY" } else { "READ" };
+                all.insert(at.min(all.len()), json!({ "tag": tag, "type": "ALLOW", "perms": { "BASIC": perms }, "flags": { "BASIC": "INHERIT" }, "id": id }));
+            }
+            return all;
+        }
+        // new files get the entries that are marked as default: there has to be a whole set of them
+        if !all.iter().any(|e| e["default"] == true) {
+            let mut more = all.clone();
+            more.iter_mut().for_each(|e| e["default"] = json!(true));
+            all.extend(more);
+        }
+        for (who, level) in new {
+            let perms = json!({ "READ": *level != Level::None, "WRITE": *level == Level::Change, "EXECUTE": *level != Level::None });
+            let owner = matches!(who, Who::Group(g) if self.gid == Some(*g));
+            for default in [false, true] {
+                let tag = match who {
+                    Who::Everybody => "OTHER",
+                    Who::Group(_) if owner => "GROUP_OBJ",
+                    Who::Group(_) => "GROUP",
+                };
+                all.retain(|e| !(e["default"] == default && self.about(e, *who)));
+                if tag != "GROUP" || *level != Level::None {
+                    let id = match who {
+                        Who::Group(g) if !owner => json!(g),
+                        _ => Value::Null,
+                    };
+                    all.push(json!({ "tag": tag, "default": default, "perms": perms, "id": id }));
+                }
+            }
+        }
+        // the mask limits all named ones, so it has to let through what any of them may
+        for default in [false, true] {
+            let named = |e: &&Value| e["default"] == default && ["USER", "GROUP", "GROUP_OBJ"].contains(&e["tag"].as_str().unwrap_or_default());
+            let any = |k: &str| all.iter().filter(named).any(|e| e["perms"][k] == true);
+            let mask = json!({ "tag": "MASK", "default": default, "perms": { "READ": any("READ"), "WRITE": any("WRITE"), "EXECUTE": any("EXECUTE") }, "id": null });
+            let needed = all.iter().any(|e| e["default"] == default && (e["tag"] == "USER" || e["tag"] == "GROUP"));
+            all.retain(|e| !(e["default"] == default && e["tag"] == "MASK"));
+            if needed {
+                all.push(mask);
+            }
+        }
+        all
+    }
+}
+
+/// A user of the NAS.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Member {
+    pub id: i64,
+    pub name: String,
+    pub full_name: String,
+    /// Signs in to SMB shares.
+    pub smb: bool,
+    /// Runs the TrueNAS itself, so it is changed there.
+    pub admin: bool,
+    /// By the id of the group, not its number. All of them, also those that are not shown.
+    pub groups: Vec<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Group {
+    pub id: i64,
+    pub gid: i64,
+    pub name: String,
+}
+
+/// Everything about rights, read at once.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Rights {
+    pub members: Vec<Member>,
+    /// The groups that somebody made.
+    pub groups: Vec<Group>,
+    /// By the path of the dataset.
+    pub acls: std::collections::BTreeMap<String, Acl>,
+}
+
+impl Rights {
+    /// Whom the user can pick a level for.
+    pub fn whom(&self) -> Vec<(Who, String)> {
+        let mut all: Vec<(Who, String)> = self.groups.iter().map(|g| (Who::Group(g.gid), g.name.clone())).collect();
+        all.push((Who::Group(SMB_USERS), "Everybody Who Signs In by SMB".into()));
+        all.push((Who::Everybody, "Everybody, Also Without Signing In".into()));
+        all
+    }
+
+    /// One line about a dataset.
+    pub fn summary(&self, acl: &Acl) -> String {
+        if let Some(p) = acl.problem() {
+            return p.into();
+        }
+        let all: Vec<String> = self.whom().into_iter().filter(|(w, _)| acl.level(*w) != Level::None).map(|(w, n)| format!("{n} {}", acl.level(w).text())).collect();
+        if all.is_empty() {
+            "Only its owner and admins".into()
+        } else {
+            all.join(", ")
+        }
+    }
+}
+
+/// What is wrong with the name for a new user or group.
+pub fn name_problem(r: &Rights, name: &str, group: bool) -> Option<&'static str> {
+    let ok = !name.is_empty() && name.len() <= 32 && name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-_.".contains(c));
+    if !ok {
+        return Some("Use small letters, digits, - and _ for the name, and start with a letter.");
+    }
+    let used = r.groups.iter().any(|g| g.name.eq_ignore_ascii_case(name)) || r.members.iter().any(|m| m.name.eq_ignore_ascii_case(name));
+    used.then_some(if group { "This name is taken already, by a group or a user." } else { "This name is taken already." })
+}
+
+/// Made-up rights for `--demo` and for pictures.
+pub fn demo() -> Rights {
+    let group = |id, name: &str| Group { id, gid: 3000 + id, name: name.into() };
+    let member = |id, name: &str, smb, groups: &[i64]| Member { id, name: name.into(), full_name: String::new(), smb, admin: false, groups: groups.to_vec() };
+    let base = Acl { acltype: "NFS4".into(), gid: Some(0), acl: Some(vec![json!({ "tag": "owner@", "type": "ALLOW", "perms": { "BASIC": "FULL_CONTROL" }, "flags": { "BASIC": "INHERIT" }, "id": null })]) };
+    let with = |new: &[(i64, Level)]| Acl { acl: Some(base.with(&new.iter().map(|(g, l)| (Who::Group(3000 + g), *l)).collect::<Vec<_>>())), ..base.clone() };
+    let acls = [("videos", with(&[(1, Level::Change), (2, Level::Read)])), ("audio", with(&[(1, Level::Change)])), ("photos", with(&[(1, Level::Change)])), ("archive", with(&[])), ("apps", with(&[]))];
+    Rights {
+        members: vec![member(1, "alex", true, &[1]), member(2, "media", false, &[1]), member(3, "sam", true, &[2])],
+        groups: vec![group(1, "family"), group(2, "guests")],
+        acls: acls.into_iter().map(|(n, a)| (format!("/mnt/tank/{n}"), a)).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_newer_kind() {
+        let a: Acl = serde_json::from_value(json!({ "path": "/mnt/tank/x", "user": null, "uid": 0, "gid": 0, "acltype": "NFS4", "trivial": false, "acl": [
+            { "tag": "owner@", "type": "ALLOW", "perms": { "BASIC": "FULL_CONTROL" }, "flags": { "BASIC": "INHERIT" }, "id": null, "who": null },
+            { "tag": "group@", "type": "ALLOW", "perms": { "BASIC": "FULL_CONTROL" }, "flags": { "BASIC": "INHERIT" }, "id": null, "who": null },
+            { "tag": "GROUP", "type": "ALLOW", "perms": { "BASIC": "MODIFY" }, "flags": { "BASIC": "INHERIT" }, "id": 545, "who": "builtin_users" },
+            { "tag": "GROUP", "type": "ALLOW", "perms": { "READ_DATA": true, "WRITE_DATA": false }, "flags": {}, "id": 3001, "who": null }] }))
+        .unwrap();
+        assert_eq!((a.level(Who::Group(545)), a.level(Who::Group(3001)), a.level(Who::Group(3002)), a.level(Who::Everybody)), (Level::Change, Level::Read, Level::None, Level::None));
+        let new = Acl { acl: Some(a.with(&[(Who::Group(545), Level::None), (Who::Group(3002), Level::Change), (Who::Group(3001), Level::Change)])), ..a.clone() };
+        assert_eq!((new.level(Who::Group(545)), new.level(Who::Group(3001)), new.level(Who::Group(3002))), (Level::None, Level::Change, Level::Change));
+        let list = new.acl.unwrap();
+        assert_eq!(list.len(), 4);
+        assert!(list.iter().all(|e| e.get("who").is_none()));
+        assert_eq!(list[0]["perms"]["BASIC"], "FULL_CONTROL");
+        // the group that owns it has its own entry
+        let own = Acl { gid: Some(3009), ..a.clone() };
+        assert_eq!(own.level(Who::Group(3009)), Level::Change);
+        let less = own.with(&[(Who::Group(3009), Level::Read)]);
+        assert!(less[1]["tag"] == "group@" && less[1]["perms"]["BASIC"] == "READ" && less.len() == 4);
+        // nothing asked for, nothing changed
+        assert_eq!(Acl { acl: Some(a.with(&[])), ..a.clone() }.level(Who::Group(3001)), Level::Read);
+        let deny = Acl { acl: Some(vec![json!({ "tag": "everyone@", "type": "DENY", "perms": {} })]), ..a };
+        assert!(deny.problem().is_some());
+    }
+
+    #[test]
+    fn the_older_kind() {
+        let e = |tag: &str, r, w, id: Value| json!({ "tag": tag, "default": false, "perms": { "READ": r, "WRITE": w, "EXECUTE": r }, "id": id });
+        let a = Acl { acltype: "POSIX1E".into(), gid: Some(0), acl: Some(vec![e("USER_OBJ", true, true, Value::Null), e("GROUP_OBJ", true, false, Value::Null), e("OTHER", true, false, Value::Null)]) };
+        assert_eq!((a.level(Who::Everybody), a.level(Who::Group(3001))), (Level::Read, Level::None));
+        let new = Acl { acl: Some(a.with(&[(Who::Group(3001), Level::Change), (Who::Everybody, Level::None)])), ..a.clone() };
+        assert_eq!((new.level(Who::Everybody), new.level(Who::Group(3001))), (Level::None, Level::Change));
+        let list = new.acl.clone().unwrap();
+        // both sets are whole, with a mask that lets the group write
+        for default in [false, true] {
+            let mut tags: Vec<&str> = list.iter().filter(|e| e["default"] == default).map(|e| e["tag"].as_str().unwrap()).collect();
+            tags.sort();
+            assert_eq!(tags, ["GROUP", "GROUP_OBJ", "MASK", "OTHER", "USER_OBJ"]);
+            assert!(list.iter().any(|e| e["default"] == default && e["tag"] == "MASK" && e["perms"]["WRITE"] == true));
+        }
+        // the last named one gone: no mask
+        let none = new.with(&[(Who::Group(3001), Level::None)]);
+        assert!(!none.iter().any(|e| e["tag"] == "MASK" || e["tag"] == "GROUP") && none.len() == 6);
+        assert!(Acl { acltype: "DISABLED".into(), ..Default::default() }.problem().is_some());
+    }
+
+    #[test]
+    fn lines_and_names() {
+        let r = demo();
+        assert_eq!(r.summary(&r.acls["/mnt/tank/videos"]), "family may read and change, guests may read");
+        assert_eq!(r.summary(&r.acls["/mnt/tank/apps"]), "Only its owner and admins");
+        assert_eq!(r.whom().len(), 4);
+        assert_eq!(name_problem(&r, "kim", false), None);
+        for bad in ["", "Kim", "a b", "1x", "alex", "family", "@x"] {
+            assert!(name_problem(&r, bad, false).is_some(), "{bad}");
+        }
+    }
+}

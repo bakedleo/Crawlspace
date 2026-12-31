@@ -28,6 +28,7 @@ mod care;
 mod entry;
 mod import;
 mod nas;
+mod people;
 mod tidy;
 
 /// Everything that can happen.
@@ -54,6 +55,7 @@ pub enum Cmd {
     NumberChecked(String, String, bool),
     Entry(entry::Done),
     Nas(nas::Done),
+    People(people::Done),
     /// The addresses of hosts, by Place::key.
     Own(Vec<(String, std::net::Ipv4Addr)>),
     /// What an address that was typed for a new machine belongs to.
@@ -79,6 +81,7 @@ pub enum Click {
     Act(String, u32, i32),
     Entry(entry::Click),
     Nas(nas::Click),
+    People(people::Click),
     HostSsh(String),
     Ssh(String, u32),
     Desktop(String, u32),
@@ -212,6 +215,7 @@ struct App {
     fix: Option<(String, u32, Option<entry::Before>)>,
     tidy: tidy::Tidy,
     nas: nas::All,
+    people: people::State,
     /// By connection: whether the server lets the app set processor affinity.
     affinity: HashMap<String, bool>,
     /// The connections whose token the server refuses.
@@ -276,6 +280,7 @@ impl App {
             fix: None,
             tidy: Default::default(),
             nas: Default::default(),
+            people: Default::default(),
             affinity: HashMap::new(),
             bad_token: vec![],
             care: HashMap::new(),
@@ -1441,6 +1446,7 @@ impl App {
             }
             Cmd::Entry(d) => self.on_entry(d),
             Cmd::Nas(d) => self.on_nas(d),
+            Cmd::People(d) => self.on_people(d),
             Cmd::IpChecked(ip, taken) => {
                 if let Some(w) = self.new.as_ref().filter(|w| w.get_ip().trim() == ip) {
                     w.set_ip_bad(taken.is_some());
@@ -1499,6 +1505,7 @@ impl App {
             Click::Act(id, vmid, a) => self.act(id, vmid, a),
             Click::Entry(c) => self.on_entry_click(c),
             Click::Nas(c) => self.on_nas_click(c),
+            Click::People(c) => self.on_people_click(c),
             Click::HostSsh(name) => self.open_host(&name),
             Click::Ssh(id, vmid) => self.open_ssh(&id, vmid),
             Click::Desktop(id, vmid) => self.open_desktop(&id, vmid),
@@ -1533,6 +1540,7 @@ impl App {
             Click::PageShown(page) => {
                 match page {
                     1 => self.check_keys(),
+                    8 => self.open_people(),
                     7 => {
                         self.read_nas();
                         self.check_servers(false);
@@ -1874,6 +1882,7 @@ fn wire_main(w: &MainWindow) {
     w.on_add_connection(|| click(Click::Add));
     care::wire(w);
     nas::wire(w);
+    people::wire(w);
     tidy::wire_main(w);
     w.on_save_unifi(|| click(Click::SaveUnifi));
     w.on_remove_unifi(|| click(Click::RemoveUnifi));

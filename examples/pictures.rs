@@ -96,6 +96,26 @@ fn servers(g: &Servers) {
     g.set_opened("attic/101".into());
 }
 
+/// Its users and groups: one dataset open, or a form.
+fn people(g: &People, name: &str) {
+    let r = crawlspace::core::rights::demo();
+    g.set_nases(view::strings(["truenas.home.arpa"].into_iter()));
+    g.set_ready(true);
+    view::people(g, &r);
+    let pick = |id, name: &str, on| PickRow { id, name: name.into(), on };
+    g.set_picks(ModelRc::new(VecModel::from(vec![pick(1, "family", true), pick(2, "guests", false)])));
+    if name == "people-small" {
+        g.set_form(1);
+        g.set_message("This name is taken already.".into());
+        return g.set_name("alex".into());
+    }
+    let acl = &r.acls["/mnt/tank/videos"];
+    g.set_levels(ModelRc::new(VecModel::from(r.whom().into_iter().map(|(w, n)| LevelRow { name: n.into(), level: acl.level(w) as i32 }).collect::<Vec<_>>())));
+    g.set_all_files(true);
+    g.set_changed_levels(true);
+    g.set_opened("/mnt/tank/videos".into());
+}
+
 /// A made-up TrueNAS, with a dataset that is about to be shared.
 fn truenas(g: &Shares, name: &str) {
     use crawlspace::core::nas::{changes, demo, Wish};
@@ -128,7 +148,7 @@ fn truenas(g: &Shares, name: &str) {
         g.set_address("nas-2.home.arpa".into());
         g.set_found_text("These look like a TrueNAS by their names. Nothing is sent to one before you press Save and Connect.".into());
         let found = |a: &str, d: &str, good| FoundRow { address: a.into(), details: d.into(), good };
-        g.set_found(ModelRc::new(VecModel::from(vec![found("nas-2.home.arpa", "vm-truenas-2, VM 110 on pve", true), found("", "vm-truenas-1, VM 108 on pve. Give it one on the Virtual Machines page with Set IP and DNS Name", false)])));
+        g.set_found(ModelRc::new(VecModel::from(vec![found("nas-2.home.arpa", "vm-nas-2, VM 113 on pve", true), found("", "vm-nas-1, VM 112 on pve. Give it one on the Virtual Machines page with Set IP and DNS Name", false)])));
     }
 }
 
@@ -172,6 +192,8 @@ fn main() {
             ("shares", 7, &hosts, "", 0, 1040, 1250),
             ("shares-small", 7, &hosts, "", 0, 780, 1100),
             ("shares-none", 7, &hosts, "", 0, 1040, 500),
+            ("people", 8, &hosts, "", 0, 1040, 1300),
+            ("people-small", 8, &hosts, "", 0, 780, 1300),
             ("connect-truenas", 2, &hosts, "", 0, 1040, 1400),
             ("small", 0, &hosts, "attic/101", 0, 780, 480),
         ] {
@@ -199,6 +221,7 @@ fn main() {
             servers(&w.global::<Servers>());
             if name != "shares-none" {
                 truenas(&w.global::<Shares>(), name);
+                people(&w.global::<People>(), name);
             }
             view::appearance_lists(&w);
             view::appearance(&w, &Default::default());

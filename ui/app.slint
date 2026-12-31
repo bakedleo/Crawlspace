@@ -7,6 +7,8 @@ import { UbuntuPage } from "ubuntu.slint";
 export { Servers, ServerRow, ShareRow, DifferenceRow } from "ubuntu.slint";
 import { Shares, SharesPage, NasRow, DatasetRow, MountRow, ChangeRow, FoundRow } from "shares.slint";
 export { Shares, NasRow, DatasetRow, MountRow, ChangeRow, FoundRow }
+import { People, PeoplePage, RightsRow, LevelRow, MemberRow, GroupRow, PickRow } from "people.slint";
+export { People, RightsRow, LevelRow, MemberRow, GroupRow, PickRow }
 import { GeneralPage, FirstIp } from "general.slint";
 export { FirstIp } from "general.slint";
 import { ConnectionsPage, ConnectionRow, LeftoverRow } from "connections.slint";
@@ -245,7 +247,7 @@ export component MainWindow inherits Window {
     min-width: 780px;
     min-height: 480px;
     background: Look.page;
-    // 0 machines, 1 SSH keys, 2 connections, 3 general, 4 appearance, 5 about, 6 Ubuntu servers, 7 shares
+    // 0 machines, 1 SSH keys, 2 connections, 3 general, 4 appearance, 5 about, 6 Ubuntu servers, 7 shares, 8 users and groups
     in-out property <int> page;
     in property <bool> demo;
     // the machine that is open on the first page
@@ -366,6 +368,7 @@ export component MainWindow inherits Window {
                 NavItem { icon: Ic.desktop; text: "Virtual Machines"; selected: root.page == 0; clicked => { root.page = 0; } }
                 NavItem { icon: Ic.server; text: "Ubuntu Servers"; selected: root.page == 6; clicked => { root.page = 6; } }
                 NavItem { icon: Ic.share; text: "Shares"; selected: root.page == 7; clicked => { root.page = 7; } }
+                NavItem { icon: Ic.person; text: "Users and Groups"; selected: root.page == 8; clicked => { root.page = 8; } }
                 NavItem { icon: Ic.key; text: "SSH Keys"; selected: root.page == 1; clicked => { root.page = 1; } }
                 NavItem { icon: Ic.plug; text: "Connections"; selected: root.page == 2; clicked => { root.page = 2; } }
                 NavItem { icon: Ic.gear; text: "General"; selected: root.page == 3; clicked => { root.page = 3; } }
@@ -475,6 +478,7 @@ export component MainWindow inherits Window {
                 keys => { root.page = 1; }
             }
             if root.page == 7: SharesPage { connections => { root.page = 2; } }
+            if root.page == 8: PeoplePage { connections => { root.page = 2; } }
             if root.page == 5: AboutPage { version: root.version; open-link(to) => { root.open-link(to); } open-logs => { root.open-logs(); } }
         }
     }

@@ -1,12 +1,13 @@
 //! What the windows show, made from what the app knows. No Windows calls here: examples/pictures.rs
 //! draws the same windows into picture files.
 
-use crate::{ConnectionRow, DatasetRow, NasRow, Shares, FirstIp, HostRow, IconTile, Look, MachineRow, Machines, MainWindow, NewWindow, StepRow};
+use crate::{ConnectionRow, DatasetRow, GroupRow, MemberRow, People, RightsRow, NasRow, Shares, FirstIp, HostRow, IconTile, Look, MachineRow, Machines, MainWindow, NewWindow, StepRow};
 use crawlspace::core::appearance::{Appearance, Palette, ThemeMode};
 use crawlspace::core::icon::{icon_style, render_icon, IconStyle, ICONS};
 use crawlspace::core::create::{Place, Plan, Setup, Step, System};
 use crawlspace::core::nas::{Dataset, Reading};
 use crawlspace::core::pattern::Pattern;
+use crawlspace::core::rights::Rights;
 use crawlspace::core::machines::{overview, same_as, shown, size, Dot, Host, Link, Part, Progress};
 use crawlspace::net::create::Making;
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedPixelBuffer, SharedString, VecModel};
@@ -226,6 +227,42 @@ pub fn nas(g: &Shares, rows: Vec<NasRow>) {
         if new != was {
             old.set_row_data(i, new);
         }
+    }
+}
+
+/// The datasets, people and groups on their page.
+pub fn people(g: &People, r: &Rights) {
+    let names = |ids: &[i64]| r.groups.iter().filter(|x| ids.contains(&x.id)).map(|x| x.name.clone()).collect::<Vec<_>>().join(", ");
+    let datasets: Vec<RightsRow> = r.acls.iter().map(|(path, a)| RightsRow { path: path.as_str().into(), name: path.strip_prefix("/mnt/").unwrap_or(path).into(), summary: r.summary(a).into(), editable: a.problem().is_none() }).collect();
+    let members: Vec<MemberRow> = r
+        .members
+        .iter()
+        .map(|m| {
+            let groups = names(&m.groups);
+            let mut details = if groups.is_empty() { "In no group".to_string() } else { format!("In {groups}") };
+            details += if m.smb { ". Signs in to SMB shares" } else { ". Does not sign in to SMB shares" };
+            if m.admin {
+                details += ". An admin, so this user is changed in TrueNAS";
+            }
+            MemberRow { id: m.id as i32, name: m.name.as_str().into(), details: details.into(), admin: m.admin }
+        })
+        .collect();
+    let groups: Vec<GroupRow> = r
+        .groups
+        .iter()
+        .map(|x| {
+            let all: Vec<&str> = r.members.iter().filter(|m| m.groups.contains(&x.id)).map(|m| m.name.as_str()).collect();
+            GroupRow { id: x.id as i32, name: x.name.as_str().into(), details: if all.is_empty() { "Nobody is in it".into() } else { all.join(", ").into() } }
+        })
+        .collect();
+    if !g.get_datasets().iter().eq(datasets.iter().cloned()) {
+        g.set_datasets(ModelRc::new(VecModel::from(datasets)));
+    }
+    if !g.get_members().iter().eq(members.iter().cloned()) {
+        g.set_members(ModelRc::new(VecModel::from(members)));
+    }
+    if !g.get_groups().iter().eq(groups.iter().cloned()) {
+        g.set_groups(ModelRc::new(VecModel::from(groups)));
     }
 }
 

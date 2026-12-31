@@ -8,6 +8,7 @@ pub mod core {
     pub mod machines;
     pub mod nas;
     pub mod pattern;
+    pub mod rights;
     pub mod settings;
     pub mod ssh;
     pub mod ubuntu;
