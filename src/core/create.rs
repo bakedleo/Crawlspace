@@ -119,9 +119,15 @@ pub struct Setup {
 impl Default for Setup {
     fn default() -> Setup {
         // the zone of this PC
-        let time_zone = iana_time_zone::get_timezone().ok().filter(|z| valid_zone(z)).unwrap_or_default();
+        let time_zone = iana_time_zone::get_timezone().ok().filter(|z| valid_zone(z)).map(|z| zone_now(&z).to_string()).unwrap_or_default();
         Setup { time_zone, packages: "curl htop".into(), security_updates: true }
     }
+}
+
+/// The name that a time zone has now. Windows still gives some old ones, such as
+/// America/Indianapolis, which Ubuntu only knows with the package tzdata-legacy.
+pub fn zone_now(name: &str) -> &str {
+    include_str!("zones.txt").lines().filter_map(|l| l.split_once(' ')).find(|(old, _)| old.eq_ignore_ascii_case(name)).map_or(name, |(_, new)| new)
 }
 
 impl Setup {
@@ -371,7 +377,7 @@ pub const RESTART: &str = "if [ -e /var/run/reboot-required ]; then systemd-run 
 /// What runs as root on a new Ubuntu server, over SSH.
 pub fn setup_script(p: &Plan) -> String {
     let s = &p.setup;
-    let zone = if s.time_zone.is_empty() { String::new() } else { format!("timedatectl set-timezone {}\n", s.time_zone) };
+    let zone = if s.time_zone.is_empty() { String::new() } else { format!("timedatectl set-timezone {}\n", zone_now(&s.time_zone)) };
     let packages = ["qemu-guest-agent", "nfs-common", "unattended-upgrades"].into_iter().chain(s.packages.split_whitespace()).collect::<Vec<_>>().join(" ");
     let on = s.security_updates as u8;
     // (the shares are mounted first)

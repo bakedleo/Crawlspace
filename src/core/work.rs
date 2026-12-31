@@ -19,6 +19,7 @@ pub const END: &str = r#"packages >$d/after
     cat $d/doing; echo "end=$(date +%s)"; echo "code=$code"
     awk 'NR==FNR{a[$1]=$2;next} !($1 in a){print "new=" $1 " " $2;next} {if(a[$1]!=$2) print "changed=" $1 " " a[$1] " " $2; delete a[$1]} END{for(p in a) print "gone=" p " " a[p]}' $d/before $d/after
     find /etc -xdev \( -name '*.dpkg-dist' -o -name '*.ucf-dist' \) -cnewer $d/before 2>/dev/null | sed 's/\.\(dpkg\|ucf\)-dist$//; s/^/kept=/'
+    [ $code = 0 ] || echo "log=$(for f in /var/log/crawlspace-update.log /var/log/crawlspace-upgrade.log; do [ $f -nt $d/before ] && tail -c 20000 $f | tr '\r' '\n' | grep -v -e '^(Reading database' -e '^[[:space:]]*$' | tail -n 40 | cut -c1-300; done | tail -n 60 | base64 -w0)"
   } >$d/last.new && mv $d/last.new $d/last"#;
 
 /// How far it is. Both kinds write what they do to a log.
@@ -111,6 +112,8 @@ pub struct Work {
     pub gone: Vec<(String, String)>,
     /// Settings files that somebody changed and that stayed as they were.
     pub kept: Vec<String>,
+    /// The end of the log, if it stopped.
+    pub log: String,
 }
 
 fn count(n: usize, one: &str, more: &str) -> String {
@@ -131,6 +134,7 @@ impl Work {
             "changed" => self.changed.extend(p.next().zip(p.next()).map(|(a, b)| (name, a, b))),
             "new" => self.new.extend(p.next().map(|a| (name, a))),
             "gone" => self.gone.extend(p.next().map(|a| (name, a))),
+            "log" => self.log = base64::engine::general_purpose::STANDARD.decode(v).map(|b| String::from_utf8_lossy(&b).trim_end().to_string()).unwrap_or_default(),
             "kept" => self.kept.push(v.into()),
             _ => {}
         }

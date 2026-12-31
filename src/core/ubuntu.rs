@@ -1,7 +1,7 @@
 //! What Crawlspace asks and does on an Ubuntu server: updates, the standard setup, and the shares
 //! in /etc/fstab. Here are the scripts and what their answers mean; net/ubuntu.rs runs them.
 
-use crate::core::create::Setup;
+use crate::core::create::{zone_now, Setup};
 use crate::core::ssh::valid_host;
 use crate::core::watch::Space;
 use crate::core::work::{self, Source, Work};
@@ -223,7 +223,7 @@ impl Report {
         if s.security_updates && !self.auto {
             d.push(Difference::SecurityUpdates);
         }
-        if !s.time_zone.is_empty() && s.time_zone != self.zone {
+        if !s.time_zone.is_empty() && zone_now(&s.time_zone) != zone_now(&self.zone) {
             d.push(Difference::TimeZone(self.zone.clone()));
         }
         if !self.missing.is_empty() {
@@ -302,7 +302,7 @@ impl Difference {
             Difference::GuestAgent => "Installs qemu-guest-agent, which tells Proxmox the address".into(),
             Difference::NfsSupport => "Installs nfs-common, which shares from TrueNAS need".into(),
             Difference::SecurityUpdates => "Ubuntu installs them by itself every day, without a restart".into(),
-            Difference::TimeZone(now) => format!("Changes it from {} to {}", if now.is_empty() { "unknown" } else { now }, s.time_zone),
+            Difference::TimeZone(now) => format!("Changes it from {} to {}", if now.is_empty() { "unknown" } else { now }, zone_now(&s.time_zone)),
             Difference::Packages(p) => format!("Installs {}", p.join(", ")),
             Difference::DiskSpace(n) => format!("Makes the system's volume {} larger. This can't be undone", crate::core::machines::size(*n)),
         }
@@ -316,7 +316,11 @@ impl Difference {
             Difference::GuestAgent => install("qemu-guest-agent") + "; systemctl start qemu-guest-agent 2>/dev/null || true",
             Difference::NfsSupport => install("nfs-common"),
             Difference::SecurityUpdates => install("unattended-upgrades") + r#"; printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' > /etc/apt/apt.conf.d/20auto-upgrades"#,
-            Difference::TimeZone(_) => format!("timedatectl set-timezone {}", quoted(&s.time_zone)),
+            Difference::TimeZone(_) => {
+                let z = quoted(zone_now(&s.time_zone));
+                // (small images come without the zones)
+                format!("[ -e /usr/share/zoneinfo/Etc/UTC ] || {{ {}; }}\n[ -f /usr/share/zoneinfo/{z} ] || exit 45\ntimedatectl set-timezone {z}", install("tzdata"))
+            }
             Difference::Packages(p) => install(&p.iter().map(|p| quoted(p)).collect::<Vec<_>>().join(" ")),
             Difference::DiskSpace(_) => r#"lvextend -r -l +100%FREE "$(findmnt -no SOURCE /)" >&2"#.into(),
         };
@@ -402,7 +406,20 @@ if systemctl is-active -q crawlspace-upgrade; then echo state=on; echo "was=$(ca
 elif [ -e /var/lib/crawlspace-upgrade ]; then echo "state=$(cat /var/lib/crawlspace-upgrade)"
 else echo state=gone; fi
 [ -e /var/run/reboot-required ] && echo restart=1
-echo "error=$(grep -h ' ERROR ' /var/log/dist-upgrade/main.log 2>/dev/null | tail -n 1 | cut -c1-300)"
+main=/var/log/dist-upgrade/main.log; log=/var/log/crawlspace-upgrade.log
+# (what is older is of another upgrade. The last error is always that it gave up, so not that one)
+[ $main -nt /var/lib/crawlspace/was ] && awk '
+  /^[0-9-]+ [0-9:,]+ [A-Z]+ / { if (keep) last=text; keep=0 }
+  / ERROR / && !/view\.abort called|apport|self\.prepare\(\) failed/ { keep=1; text=$0; next }
+  keep { text=text " " $0 }
+  END { if (keep) last=text; if (last) print "error=" substr(last, 1, 700) }' $main
+if [ -e /var/lib/crawlspace-upgrade ] && [ "$(cat /var/lib/crawlspace-upgrade)" != 0 ]; then
+  echo "said=$(tail -c 5000 $log | tr '\r' '\n' | grep -v -e '^[[:space:]]*$' -e '^fetched ' -e '^(Reading' | tail -n 3 | cut -c1-300 | tr '\n' ' ')"
+  # (the upgrader does not begin while these have an update)
+  grep -q 'install all available updates' $log && echo "waiting=$(python3 -c '
+import apt
+print(*[p.name for p in apt.Cache() if p.is_upgradable and "Phased-Update-Percentage" not in p.candidate.record][:8])' 2>/dev/null)"
+fi
 echo end=1
 } </dev/null
 "#;
@@ -417,6 +434,25 @@ pub struct Upgrade {
     pub code: Option<i32>,
     pub restart: bool,
     pub error: String,
+    /// The last lines that it wrote, if it stopped.
+    pub said: String,
+    /// Packages with an update that could not be installed, which it does not begin with.
+    pub waiting: String,
+}
+
+impl Upgrade {
+    /// Why it stopped, in whole sentences.
+    pub fn reason(&self) -> String {
+        if !self.waiting.is_empty() {
+            return format!("These packages have an update that Ubuntu did not install: {}. They may be held. Open SSH and look with apt-mark showhold and sudo apt full-upgrade.", self.waiting.replace(' ', ", "));
+        }
+        let said = if self.error.is_empty() { &self.said } else { &self.error };
+        let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+        match said.trim_end_matches("(None)").trim().trim_end_matches('.') {
+            "" => "Logs in /var/log/dist-upgrade on the server say why.".into(),
+            s => format!("Ubuntu says: {s}."),
+        }
+    }
 }
 
 pub fn read_upgrade(text: &str) -> Option<Upgrade> {
@@ -430,6 +466,8 @@ pub fn read_upgrade(text: &str) -> Option<Upgrade> {
             "restart" => u.restart = true,
             // ("2026-12-31 10:00:00,123 ERROR what is wrong")
             "error" => u.error = v.split_once(" ERROR ").map_or("", |e| e.1).trim().trim_matches('\'').into(),
+            "said" => u.said = v.trim().into(),
+            "waiting" => u.waiting = v.trim().into(),
             "end" => whole = true,
             _ => {}
         }
@@ -742,6 +780,7 @@ pub fn why(code: Option<i32>) -> &'static str {
         Some(36) => "The NAS did not give the new share, so the old one is back. Check that the NAS allows this server.",
         Some(37) => "The NAS did not give the new share. The old line is back in fstab, but that share could not be mounted again either.",
         Some(39) => "Its line is back in fstab, but the share could not be mounted. Press Mount on the page of the server.",
+        Some(45) => "Ubuntu does not know this time zone. Correct it under Standard Setup on the Ubuntu Servers page. It looks like America/New_York, with the same capitals.",
         Some(42) => "It has nothing for this release of Ubuntu yet, so it stays off.",
         Some(43) => "The list of sources changed in the meantime. Press Check Now and try again.",
         Some(44) => "Its key does not fit any more, so it stays off. The website of the program says how to add the source again.",
@@ -796,6 +835,27 @@ mod tests {
             [Difference::GuestAgent, Difference::SecurityUpdates, Difference::TimeZone("Etc/UTC".into()), Difference::Packages(vec!["htop".into()]), Difference::DiskSpace(30 << 30)]
         );
         assert_eq!(read_report(text.strip_suffix("end=1\n").unwrap()), None);
+    }
+
+    #[test]
+    fn says_why_an_upgrade_stopped() {
+        let why = |t: &str| read_upgrade(&format!("release=24.04\nstate=1\n{t}end=1\n")).unwrap().reason();
+        assert_eq!(why("error=2026-12-31 10:00:00,1 ERROR Not enough free disk space The upgrade needs 300 M on disk '/boot'. (None)\nsaid=x\n"), "Ubuntu says: Not enough free disk space The upgrade needs 300 M on disk '/boot'.");
+        assert!(why("said=Please install all available updates\nwaiting=docker-ce nginx\n").starts_with("These packages have an update that Ubuntu did not install: docker-ce, nginx."));
+        assert_eq!(why("said=No new release found.\n"), "Ubuntu says: No new release found.");
+        assert!(why("").starts_with("Logs in"));
+    }
+
+    #[test]
+    fn an_old_time_zone_gets_its_name_of_today() {
+        let s = Setup { time_zone: "America/Indianapolis".into(), packages: String::new(), security_updates: false };
+        let at = |zone: &str| Report { ubuntu: true, nfs: true, zone: zone.into(), ..Default::default() }.differences(&s);
+        assert_eq!(at("Etc/UTC"), [Difference::TimeZone("Etc/UTC".into())]);
+        assert!(at("Etc/UTC")[0].script(&s).contains("timedatectl set-timezone 'America/Indiana/Indianapolis'"));
+        assert_eq!(at("Etc/UTC")[0].change(&s), "Changes it from Etc/UTC to America/Indiana/Indianapolis");
+        // done, under either name
+        assert_eq!((at("America/Indiana/Indianapolis"), at("America/Indianapolis")), (vec![], vec![]));
+        assert_eq!(zone_now("Europe/Amsterdam"), "Europe/Amsterdam");
     }
 
     #[test]

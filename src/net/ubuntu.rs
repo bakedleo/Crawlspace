@@ -359,10 +359,7 @@ async fn upgrade(a: &Around, to: &str, say: &(impl Fn(Told) + Send + Sync)) -> R
         return restart(a, say, 10).await;
     }
     log::warn!("{}: upgrade ended with {:?} at {}", a.target, end.code, end.release);
-    let why = match end.error.as_str() {
-        "" => "The files in /var/log/dist-upgrade on the server say why.".to_string(),
-        e => format!("Ubuntu says: {e}."),
-    };
+    let why = end.reason();
     Err(if end.release == before.release {
         format!("The upgrade stopped, and the server is still on {}. {why}", end.release)
     } else {

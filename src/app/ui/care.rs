@@ -143,6 +143,7 @@ impl App {
             last: last.map(Work::title).unwrap_or_default().into(),
             last_about: last.map(|w| w.about(&when(w.end))).unwrap_or_default().into(),
             last_kept: last.map(|w| w.kept.join("\n")).unwrap_or_default().into(),
+            last_log: last.map(|w| w.log.as_str()).unwrap_or_default().into(),
             last_packages: last.map(Work::packages).unwrap_or_default().into(),
             sources: ModelRc::new(VecModel::from(report.map(|r| r.from.iter().map(source).collect::<Vec<_>>()).unwrap_or_default())),
             whole: self.whole(&s.id).into(),
@@ -441,8 +442,15 @@ impl App {
             }
             ServerClick::Apply(id, vmid, i) => {
                 let d = self.target(&id, vmid).and_then(|t| self.care.get(&t)?.report.as_ref()?.differences(&self.settings.setup).into_iter().nth(i as usize));
-                if let Some(d) = d.filter(|_| self.settings.setup.problem().is_none()) {
-                    self.start_job(&id, vmid, Job::Apply(d));
+                match (d, self.settings.setup.problem()) {
+                    (Some(d), None) => self.start_job(&id, vmid, Job::Apply(d)),
+                    (Some(_), Some(why)) => {
+                        if let Some(c) = self.target(&id, vmid).and_then(|t| self.care.get_mut(&t)) {
+                            c.problem = format!("The Standard Setup has a mistake. {why}");
+                        }
+                        self.show_servers();
+                    }
+                    _ => {}
                 }
             }
             ServerClick::TurnOn(id, vmid, source) => {

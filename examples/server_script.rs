@@ -13,6 +13,7 @@ fn main() {
         ["check"] => check_script(&setup.packages),
         ["update"] => update_script(false, false),
         ["upgrade"] => upgrade_script(),
+        ["state"] => UPGRADE_STATE.into(),
         ["back"] => back_script(),
         ["on", id] => source_script(id),
         ["progress", kind] => crawlspace::core::work::progress_script(kind == "upgrade"),

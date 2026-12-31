@@ -21,7 +21,7 @@ export struct ServerRow {
     // how far updates or an upgrade are, with the last lines of the log, or ""
     doing: string, log: string,
     // "Last Update", "Last Upgrade" or "", and what it did
-    last: string, last-about: string, last-kept: string, last-packages: string,
+    last: string, last-about: string, last-kept: string, last-log: string, last-packages: string,
 }
 
 export global Servers {
@@ -172,6 +172,8 @@ component WorkPage inherits Page {
     if !root.live: Hint { text: root.r.last-about + "."; }
     if !root.live && root.r.last-kept != "": Heading { text: "Settings Files That Stayed"; hint: "Somebody changed them, so the new ones are next to them, with .dpkg-dist or .ucf-dist at the end"; }
     if !root.live && root.r.last-kept != "": Lines { text: root.r.last-kept; }
+    if !root.live && root.r.last-log != "": Heading { text: "The End of the Log"; hint: "It stopped here"; }
+    if !root.live && root.r.last-log != "": Lines { text: root.r.last-log; }
     if !root.live && root.r.last-packages != "": Heading { text: "Packages"; }
     if !root.live && root.r.last-packages != "": Lines { text: root.r.last-packages; }
 }
