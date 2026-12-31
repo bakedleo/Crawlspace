@@ -521,7 +521,7 @@ impl Change {
             format!("{} for {whom}{files}", if s.ro { "Read only" } else { "Read and change" })
         };
         match self {
-            Change::MakeSmb { name, .. } => ("Share It by SMB".into(), format!("As {name}")),
+            Change::MakeSmb { name, .. } => ("Share It by SMB".into(), format!("As {name}. It can take a minute or two until Windows lets you in")),
             Change::EnableSmb(_) => ("Turn the SMB Share On".into(), String::new()),
             Change::Purpose(_, p) if *p == TOGETHER => ("Set the SMB Share to Multi-Protocol".into(), "Because NFS is on too. Open files close for a moment".into()),
             Change::Purpose(..) => ("Set the SMB Share to Its Default Kind".into(), "Because NFS is off. Open files close for a moment".into()),
