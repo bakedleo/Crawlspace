@@ -67,9 +67,9 @@ function Fill($name, $text) {
   Start-Sleep -Milliseconds 300
 }
 # The wheel over the left edge of a window: what is out of view is not in its tree.
-function Scroll($title, $notches) {
+function Scroll($title, $notches, $right = 14) {
   $r = $auto::RootElement.FindFirst([System.Windows.Automation.TreeScope]::Children, (New-Object System.Windows.Automation.PropertyCondition($auto::NameProperty, $title))).Current.BoundingRectangle
-  [void][W]::SetCursorPos([int]($r.Left + 14), [int]($r.Top + 300))
+  [void][W]::SetCursorPos([int]($r.Left + $right), [int]($r.Top + 300))
   Start-Sleep -Milliseconds 200
   for ($n = 0; $n -lt [Math]::Abs($notches); $n++) { [W]::mouse_event(0x0800, 0, 0, 120 * [Math]::Sign($notches), [UIntPtr]::Zero); Start-Sleep -Milliseconds 50 }
   Start-Sleep -Milliseconds 500
@@ -144,10 +144,10 @@ try {
   [void](Find "The shares of /mnt/tank/videos are changed." 60)
   Press "OK"
   Press "NFS for videos"
-  Scroll "Crawlspace" -40
+  Scroll "Crawlspace" -40 264   # (right of the menu)
   [void](Find "Share It by NFS")
   Press "Cancel"
-  Scroll "Crawlspace" 40
+  Scroll "Crawlspace" 40 264
   Press "Set Up SSH to truenas.home.arpa"
   [void](Find "Open SSH to truenas.home.arpa")
   Press "OK"
@@ -166,7 +166,7 @@ try {
   Press "Add the Person"
   [void](Find "kim is added.")
   Press "OK"
-  Scroll "Crawlspace" -5
+  Scroll "Crawlspace" -5 264
   [void](Find "In guests. Signs in to SMB shares")
   Shot "6-people"
   Press "Virtual Machines"
