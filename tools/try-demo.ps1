@@ -177,7 +177,7 @@ try {
   Shot "6-ubuntu-server-pick"
   Press "Mount"
   [void](Find "Mount a Share" 40)
-  Reach "/mnt/archive"
+  Reach "/mnt/backup"
   Reach "Mount a Share"
   Press "Mount a Share"
   Choose "Share" "{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{ENTER}"   # the last one: to type it
