@@ -34,7 +34,7 @@ impl Error {
             Error::CertificateChanged => "The server's certificate has changed. If you installed it again, press Trust New Certificate.",
             Error::TokenRefused => "The server does not accept the token. Replace it with a new one.",
             Error::NotAllowed => "The token lacks a right. The Connections page says what to do.",
-            Error::Refused(_) => "The server could not do this. The log says why.",
+            Error::Refused(_) => "The server could not do this. Logs on the About page say why.",
         }
     }
 }

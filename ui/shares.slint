@@ -113,7 +113,7 @@ component DatasetPage inherits Page {
         for s in Shares.servers: SettingCard { icon: Ic.server; title: s.name; description: s.details; control-width: 260px; fill: true; ComboBox { accessible-label: root.d.name + " on " + s.name; model: [s.other ? "No Access" : "Not Mounted", "Read Only", "Read and Change"]; current-index: s.how; selected => { Shares.server-how(s.key, self.current-index); } } }
     }
     Gap { }
-    AskRow { icon: Ic.shield; name: "Back Up To Another TrueNAS"; about: root.d.backup-text; action: root.d.backup; label: root.d.backup + " " + root.d.name; ready: !root.busy && !root.d.locked && Shares.changes.length == 0; act => { Shares.back-up(root.nas, root.d.id); } }
+    AskRow { icon: Ic.shield; name: "Back Up to Another TrueNAS"; about: root.d.backup-text; action: root.d.backup; label: root.d.backup + " " + root.d.name; ready: !root.busy && !root.d.locked && Shares.changes.length == 0; act => { Shares.back-up(root.nas, root.d.id); } }
     if Shares.changes.length > 0: Gap { }
     if Shares.changes.length > 0: Heading { text: "What Will Change"; hint: "When you press Save, in this order"; }
     if Shares.changes.length > 0: VerticalLayout {

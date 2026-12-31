@@ -98,8 +98,8 @@ fn told(step: Step, e: Error) -> String {
     log::warn!("new machine, {step:?}: {e}");
     match (&e, step) {
         (Error::NotAllowed, _) => "The token lacks a right. On the Connections page copy the command and run it on this server again, once for a whole cluster, then try again.".into(),
-        (Error::Refused(_), Step::Download) => "The server could not download Ubuntu. The log says why.".into(),
-        (Error::NoAnswer, _) => "The server does not answer.".into(),
+        (Error::Refused(_), Step::Download) => "The server could not download Ubuntu. Logs on the About page say why.".into(),
+        (Error::NoAnswer, _) => "The server does not answer. Check that it is on, then try again.".into(),
         _ => e.for_people().into(),
     }
 }
@@ -131,7 +131,7 @@ async fn run(m: &mut Making, step: Step, client: &Client, shell: &Arc<dyn Ssh>, 
             let r = Reservation { name: plan.name.clone(), mac: plan.mac.clone(), ip: plan.ip.parse().map_err(|_| "The IP address does not look right.")?, dns: plan.dns.clone() };
             let done = match unifi {
                 Some(u) => u.reserve(&r, How::New).await,
-                None => Err(Fault::Away("There is no connection to UniFi.".into())),
+                None => Err(Fault::Away("There is no connection to UniFi. The Connections page says why.".into())),
             };
             m.by_hand = None;
             match done {
@@ -241,7 +241,7 @@ async fn run(m: &mut Making, step: Step, client: &Client, shell: &Arc<dyn Ssh>, 
             Err(match said.code {
                 Some(WRONG_MACHINE) => format!("Another machine answers at {}, so nothing was changed on it. Correct the name in your router.", plan.dns),
                 Some(NO_PACKAGES) => "Ubuntu could not install the packages. Check their names on the Ubuntu Servers page and the machine’s way to the internet.".into(),
-                _ => "The setup did not finish. The log says why.".into(),
+                _ => "The setup did not finish. Logs on the About page say why.".into(),
             })
         }
     }
@@ -273,13 +273,13 @@ pub async fn set_affinity(m: &Making, shell: &Arc<dyn Ssh>) -> Result<(), String
     Err(match ssh::key_state(None, &said.messages) {
         ssh::KeyState::NotThere => "Proxmox does not let Crawlspace set it yet. Copy the command and run it on this server, once for a whole cluster.",
         ssh::KeyState::HostChanged => "The server has another SSH key than before. Open SSH to it once to see how to forget the old one.",
-        ssh::KeyState::NoAnswer | ssh::KeyState::Works | ssh::KeyState::SudoAsks => "The server did not set it. The log says why.",
+        ssh::KeyState::NoAnswer | ssh::KeyState::Works | ssh::KeyState::SudoAsks => "The server did not set it. Logs on the About page say why.",
     }
     .into())
 }
 
 fn number(m: &Making) -> Result<u32, String> {
-    m.vmid.ok_or_else(|| "The machine is not there.".into())
+    m.vmid.ok_or_else(|| "Proxmox does not have this machine any more.".into())
 }
 
 fn target(p: &Plan) -> Result<String, String> {

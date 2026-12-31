@@ -944,7 +944,7 @@ impl App {
                 Ok((file, _)) => affinity_key = file.to_string_lossy().into_owned(),
                 Err(e) => {
                     log::error!("key for affinity: {e}");
-                    problem = Some("Windows could not make the key that sets the affinity. The log says why.".into());
+                    problem = Some("Windows could not make the key that sets the affinity. Logs on the About page say why.".into());
                 }
             }
         }
@@ -1348,7 +1348,7 @@ impl App {
         if let Err(e) = sys::remote_desktop(&name) {
             log::error!("Remote Desktop: {e}");
             self.open_main(0);
-            self.notice("Remote Desktop did not start on this PC. The log says why.", true);
+            self.notice("Remote Desktop did not start on this PC. Logs on the About page say why.", true);
         }
     }
 
@@ -1371,7 +1371,7 @@ impl App {
         let text = std::fs::read_to_string(&key).unwrap_or_default();
         let Some(script) = ssh::put_key_script(&self.settings.ssh_user, &t, &text, &sys::key_files()) else {
             log::error!("the .pub file holds no key");
-            self.key_error = "The file of the public key can't be used. The log says why.".into();
+            self.key_error = "The file of the public key can't be used. Logs on the About page say why.".into();
             return self.show_keys();
         };
         if let Err(e) = sys::powershell(&script) {
@@ -1604,7 +1604,7 @@ impl App {
                     Ok(()) => String::new(),
                     Err(e) => {
                         log::error!("key: {e}");
-                        "The key could not be made. The log says why.".into()
+                        "The key could not be made. Logs on the About page say why.".into()
                     }
                 };
                 self.check_keys();
@@ -1729,10 +1729,10 @@ impl App {
                     Err(e) => {
                         log::error!("command for the server: {e}");
                         if let Some(w) = &self.main {
-                            w.set_c_message("The command could not be copied. The log says why.".into());
+                            w.set_c_message("The command could not be copied. Logs on the About page say why.".into());
                         }
                         if let Some(w) = self.new_page() {
-                            w.set_message("The command could not be copied. The log says why.".into());
+                            w.set_message("The command could not be copied. Logs on the About page say why.".into());
                         }
                     }
                 }
@@ -1843,7 +1843,7 @@ impl App {
                     }
                     Err(e) => {
                         log::error!("private key not copied: {e}");
-                        self.key_error = "The private key could not be copied. The log says why.".into();
+                        self.key_error = "The private key could not be copied. Logs on the About page say why.".into();
                         self.show_keys();
                     }
                 }

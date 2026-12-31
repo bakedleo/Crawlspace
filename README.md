@@ -1,18 +1,33 @@
 # Crawlspace
 
-A Windows tray app that looks after the virtual machines on your Proxmox servers and the Ubuntu servers in them. It talks only to your own servers and, for updates, to GitHub: no cloud, no telemetry.
+A Windows tray app that looks after the virtual machines on your Proxmox servers, the Ubuntu servers in them, and the shares of your TrueNAS. It talks only to your own servers and, for updates, to GitHub: no cloud, no telemetry.
 
 **Work in progress.** There is no release yet. What works now:
 
-- See the machines of one or more Proxmox servers, and start, shut down, restart or force them to stop
-- Open an SSH session in PowerShell with one click
-- Share the datasets of a TrueNAS (25.04 or later) by SMB and NFS, and mount them on the Ubuntu servers you pick
-- Look after the users and groups of the TrueNAS, and what each person and group may do in a dataset
-- Set up SSH on the TrueNAS and open it with one click
-- Open Remote Desktop to a Windows machine with one click
-- Create an SSH key for the PC and put it on a server, where your user can then also use sudo without a password
+**Virtual machines**
+
+- See the machines of one or more Proxmox servers or clusters, and start, shut down, restart or force them to stop, also from the notification area
 - Create a machine: pick its disk, memory, processors and the ones it runs on. Ubuntu gets your user, your key and the same standard setup every time; other systems start from an installer on the server
-- Light and dark, and 15 icons with matching colors
+- Set the IP address and DNS name of a machine in UniFi, and delete a machine with its entry there
+- Open SSH in PowerShell, or Remote Desktop for Windows machines, with one click
+
+**Ubuntu servers**
+
+- See what each server lacks of your standard setup, its updates and its mounts, and put that right
+- Upgrade to the next LTS release, after a snapshot
+- Mount, change and remove NFS shares
+- Create or import an SSH key and put it on a server, where your user can then also use sudo without a password
+
+**TrueNAS** (25.04 or later)
+
+- Share datasets by SMB and NFS, pick which servers may read or change each one, and mount it on them in the same step. NFS shares that are there already can be taken over
+- Keep people and groups the same on all your TrueNAS servers, and pick what each may do in a dataset
+- Reset permissions that are a mess, after a snapshot
+- Back up a dataset each night to another TrueNAS, with older versions, and use the copy when the first one is gone
+
+**Warnings**
+
+- The space of each pool in the notification area, and a message when a pool, a drive or a storage gets full, a server loses a share, or a backup fails
 
 ## Try it
 
@@ -32,13 +47,14 @@ Creating Ubuntu machines also needs a storage that may hold system images: on th
 - Copy Private Key keeps the key out of the clipboard history and the cloud clipboard, and takes it out of the clipboard after a minute.
 - A server's certificate is remembered at first contact. If it changes, the app stops and says so.
 - Your TrueNAS password is used once, to make an API key on the TrueNAS. Crawlspace keeps only the key, encrypted for your Windows account, and deletes it on the TrueNAS when you remove the connection.
-- An NFS share gets two entries when some servers may change files and the others only read: one for the network, and one for those servers by their DNS names. TrueNAS looks up these names when a share changes.
+- Only the servers that you pick can connect to an NFS share, by their DNS names. TrueNAS looks up these names when a share changes. A dataset gets two shares when some servers may change files and others only read. You can open one to a whole network instead.
+- For a backup, the TrueNAS with the copy signs in to the other one by SSH, with a key that is made there and stays there. It signs in as the user that Crawlspace uses, who may then run `zfs`, and nothing else, with sudo and no password. The backups go on without this PC.
 - Remote Desktop is Windows' own program. It asks for the password and can remember it; Crawlspace never sees it.
 - The app never sees the password of a server. When it puts a key there, you type the password into `ssh` and `sudo` themselves.
 
 ## Build
 
-Rust on Windows: `cargo build --release`. The core and the Proxmox connection also build and test on Linux: `cargo test --lib`.
+Rust on Windows: `cargo build --release`. The core and the connections to the servers also build and test on Linux: `cargo test --lib`.
 
 `cargo run --release --example pictures -- pictures` draws every window into picture files, without a screen.
 

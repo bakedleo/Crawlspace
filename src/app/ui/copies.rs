@@ -117,7 +117,7 @@ impl App {
             let places = self.places(on);
             let Some(d) = self.nas.list.get(on).and_then(|o| o.reading.as_ref()).and_then(|r| r.datasets.iter().find(|d| d.id == id)) else { return };
             let Some(p) = places.get(g.get_place().max(0) as usize) else {
-                return g.set_message("No other TrueNAS answers now.".into());
+                return g.set_message("No other TrueNAS answers now. The Connections page says why.".into());
             };
             // (a message about what failed stays until something else is picked)
             if let Some(why) = copy::no_room(d.used, p.free) {

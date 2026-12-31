@@ -32,7 +32,7 @@ impl Problem {
             Problem::Unreachable => format!("GitHub can't be reached. {app} tries again later."),
             Problem::Incomplete => format!("This release is not complete yet. {app} tries again later."),
             Problem::Rejected => "The download failed its checks and was thrown away.".into(),
-            Problem::Other => "The update could not be installed. The logs say why (About, Logs).".into(),
+            Problem::Other => "The update could not be installed. Logs on the About page say why.".into(),
         }
     }
 }

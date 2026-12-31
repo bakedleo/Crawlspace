@@ -197,7 +197,7 @@ pub fn dataset_name(all: &All, address: &str, path: &str) -> String {
 /// Why this can't be the name of a new person or group.
 pub fn name_problem(all: &All, name: &str) -> Option<&'static str> {
     if all.is_empty() {
-        return Some("No TrueNAS answers now.");
+        return Some("No TrueNAS answers now. The Connections page says why.");
     }
     all.values().find_map(|r| super::rights::name_problem(r, name))
 }

@@ -675,21 +675,21 @@ mkdir -p "$t"; timeout -k 2 60 mount "$t" >&2 || exit 32
 /// What the exit codes of the scripts above mean.
 pub fn why(code: Option<i32>) -> &'static str {
     match code {
-        Some(255) | None => "The server does not answer over SSH.",
+        Some(255) | None => "The server does not answer over SSH. Check that it is on, and that this PC may sign in to it on the SSH Keys page.",
         Some(UPDATE_RUNS) => "An update is running on this server already.",
         Some(crate::core::create::WRONG_MACHINE) => "Another server answers at this DNS name, so nothing was done there. Correct the name on the page of the machine.",
         Some(41) => "Ubuntu's own program for this is not on the server. Install ubuntu-release-upgrader-core and try again.",
         Some(30) => "The file /etc/fstab changed in the meantime. Press Check Now and try again.",
         Some(31) => "The new /etc/fstab has a mistake, so nothing was changed.",
         Some(32) => "The NAS did not give this share. Check the path, and that the NAS allows this server. Nothing else was changed.",
-        Some(33) => "Ubuntu could not install nfs-common, which mounts NFS shares. The log says why.",
+        Some(33) => "Ubuntu could not install nfs-common, which mounts NFS shares. Logs on the About page say why.",
         Some(34) => "This folder has files in it already, and the share would hide them. Pick another name.",
         Some(35) => "Something on the server still uses this share, so it stays. Stop that first.",
         Some(36) => "The NAS did not give the new share, so the old one is back. Check that the NAS allows this server.",
         Some(37) => "The NAS did not give the new share. The old line is back in fstab, but that share could not be mounted again either.",
         Some(39) => "Its line is back in fstab, but the share could not be mounted. Press Mount on the page of the server.",
         Some(38) => "This server may not look into the new share.",
-        _ => "It did not work. The log says why.",
+        _ => "It did not work. Logs on the About page say why.",
     }
 }
 

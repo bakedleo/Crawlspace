@@ -169,7 +169,7 @@ impl Nas {
         }
         let mut s = self.open().await?;
         let made = s.call("api_key.create", json!([{ "name": name, "username": self.user }])).await?;
-        made["key"].as_str().map(String::from).ok_or_else(|| "The TrueNAS did not give a key.".into())
+        made["key"].as_str().map(String::from).ok_or_else(|| "The TrueNAS did not give an API key. Make one on its web page, and paste it here in place of the password.".into())
     }
 
     pub async fn read(&self) -> Said<Reading> {
@@ -221,7 +221,7 @@ impl Nas {
     pub async fn allow(&self, path: &str, server: &str, write: bool) -> Said<()> {
         let r = self.read().await?;
         let path = path.trim_end_matches('/');
-        let Some(d) = r.datasets.iter().find(|d| d.path == path) else { return Err("The TrueNAS has no dataset there.".into()) };
+        let Some(d) = r.datasets.iter().find(|d| d.path == path) else { return Err("The TrueNAS has no dataset there any more. Press Refresh on the Shares page.".into()) };
         let mut w = Wish::of(&r, d);
         if !w.nfs {
             return Err("The TrueNAS does not share it by NFS any more.".into());
@@ -415,7 +415,10 @@ impl Session {
                 return Ok(v["result"].take());
             }
         };
-        tokio::time::timeout(Duration::from_secs(60), work).await.map_err(|_| format!("The TrueNAS did not finish {method} in time."))?
+        tokio::time::timeout(Duration::from_secs(60), work).await.map_err(|_| {
+            log::warn!("TrueNAS: {method} took too long");
+            "The TrueNAS did not answer in time. Look at Jobs on its web page, and try again when it is done.".to_string()
+        })?
     }
 
     pub(super) async fn rows<T: DeserializeOwned>(&mut self, method: &str, params: Value) -> Said<Vec<T>> {
@@ -1116,7 +1119,7 @@ impl Session {
             let row = self.rows::<Row>("core.get_jobs", json!([[["id", "=", job]]])).await?.into_iter().next();
             match row.as_ref().map(|r| r.state.as_str()) {
                 Some("SUCCESS") => return Ok(()),
-                Some("FAILED" | "ABORTED") => return Err(row.and_then(|r| r.error).map(|e| plain(&e)).unwrap_or_else(|| "The TrueNAS could not do it.".into())),
+                Some("FAILED" | "ABORTED") => return Err(row.and_then(|r| r.error).map(|e| plain(&e)).unwrap_or_else(|| "The TrueNAS could not do it. Jobs on its web page says why.".into())),
                 // (often at first)
                 _ => tokio::time::sleep(Duration::from_millis(if start.elapsed().as_secs() < 20 { 500 } else { 4000 })).await,
             }
@@ -1175,7 +1178,7 @@ fn reason(e: &Value) -> String {
         return all.join(" ");
     }
     let r = [&d["reason"], &e["message"]].into_iter().filter_map(|r| r.as_str()).find(|r| !r.trim().is_empty());
-    r.map(|r| plain(r.lines().next().unwrap_or(r))).unwrap_or_else(|| "The TrueNAS refused it.".into())
+    r.map(|r| plain(r.lines().next().unwrap_or(r))).unwrap_or_else(|| "The TrueNAS refused it and did not say why. Alerts on its web page may tell more.".into())
 }
 
 #[cfg(test)]

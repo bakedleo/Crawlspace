@@ -196,7 +196,7 @@ component NumbersPage inherits Page {
     of: "Users and Groups";
     title: "Numbers of Deleted Accounts";
     back => { People.form = 0; }
-    Hint { text: "Files belong to a number, not to a name. So a new person or group never gets the number of a deleted one by itself. Set one free here, and a new one gets it once no file and no dataset uses it any more. Snapshots are not checked, nor are files that have permissions of their own."; }
+    Hint { text: "Files belong to a number, not to a name. So a new person or group never gets the number of a deleted one by itself. Set one free here, and a new one gets it once no file and no dataset uses it any more. Snapshots and copies are not checked, nor are files that have permissions of their own."; }
     if People.numbers-problem != "": Text { text: People.numbers-problem; font-size: 12px; color: Look.bad; wrap: word-wrap; }
     if People.numbers.length == 0: EmptyCard { icon: Ic.check; title: "None Left"; sub: "Every number is in use or free"; }
     for n in People.numbers: AskRow { icon: Ic.tag; name: n.number; about: n.details; action: "Free"; question: n.used ? "Files or permissions still have this number. It is given again only when they are gone, such as after Reset Permissions. Free it now?" : ""; label: "Free " + n.number; ready: n.ready; act => { People.free(n.number); } }

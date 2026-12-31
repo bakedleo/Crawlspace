@@ -36,10 +36,10 @@ impl Action {
 
     pub fn failed_text(self) -> &'static str {
         match self {
-            Action::Start => "It did not start.",
+            Action::Start => "It did not start. Tasks on the Proxmox web page say why.",
             Action::ShutDown => "It did not shut down. Force Stop turns it off like pulling the plug.",
-            Action::Restart => "It did not restart.",
-            Action::ForceStop => "It did not stop.",
+            Action::Restart => "It did not restart. Tasks on the Proxmox web page say why.",
+            Action::ForceStop => "It did not stop. Tasks on the Proxmox web page say why.",
         }
     }
 
@@ -265,7 +265,7 @@ impl Host {
                 let mut summary = if several { format!("Proxmox {}.", r.version) } else { format!("Proxmox {} at {}.", r.version, self.address) };
                 let mut memory = String::new();
                 if !n.online {
-                    summary = "This host does not answer.".into();
+                    summary = "This host does not answer. Check that it is on.".into();
                     memory = "Not connected".into();
                 } else if n.memory > 0 {
                     memory = format!("{} of {} memory", number(n.memory_used, n.memory), size(n.memory));
