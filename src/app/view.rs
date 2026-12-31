@@ -271,7 +271,7 @@ pub fn numbers(g: &People, all: &All, files: &BTreeMap<String, Result<Vec<accoun
     let row = |n: &i64| {
         let used = accounts::still_there(all, &known, *n);
         let details = match &used {
-            Some(what) => format!("Still used by {what}. Whoever gets this number gets that, too"),
+            Some(what) => format!("Still used by {what}"),
             None if !waiting.is_empty() => format!("Asking {}…", waiting.join(" and ")),
             None if !bad.is_empty() => "Not found where Crawlspace could look".into(),
             None => "No file and no permission of a dataset uses it".into(),

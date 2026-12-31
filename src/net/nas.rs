@@ -693,7 +693,12 @@ impl Session {
             numbers.extend(acl.uid.into_iter().chain(acl.gid).chain(acl.acl.iter().flatten().filter_map(|e| e["id"].as_i64())));
             acls.insert(p.clone(), acl);
         }
-        let mut r = Rights { members, groups, acls, servers: vec![], numbers };
+        let every = json!([[["local", "=", true]]]);
+        let known = match (self.rows::<Row>("user.query", every.clone()).await, self.rows::<Row>("group.query", every).await) {
+            (Ok(u), Ok(g)) => Some((u.iter().map(|u| u.uid).chain([0]).collect(), g.iter().map(|g| g.gid).chain([0, crate::core::rights::SMB_USERS]).collect())),
+            _ => None,
+        };
+        let mut r = Rights { members, groups, acls, servers: vec![], numbers, known };
         let shares: Vec<Nfs> = self.rows::<Nfs>("sharing.nfs.query", json!([])).await?.into_iter().filter(|s| s.enabled).collect();
         self.servers(&mut r, shares).await?;
         Ok(r)

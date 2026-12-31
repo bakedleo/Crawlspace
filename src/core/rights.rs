@@ -362,9 +362,33 @@ pub struct Rights {
     pub servers: Vec<Servers>,
     /// The numbers of all users and groups, and those that the access lists still name.
     pub numbers: Vec<i64>,
+    /// Everybody that this TrueNAS knows, its own accounts too: users and groups by number. None
+    /// if it did not say.
+    pub known: Option<(Vec<i64>, Vec<i64>)>,
 }
 
 impl Rights {
+    /// What still has access here though nobody has its number, such as after the drives came from
+    /// another TrueNAS, in words.
+    pub fn strangers(&self, path: &str) -> Option<String> {
+        let (users, groups) = self.known.as_ref()?;
+        let acl = self.acls.get(path)?;
+        let missing = |who: &Who| match who {
+            // (from there on, numbers belong to a directory on the network)
+            Who::Person(n) => *n < 100_000_000 && !users.contains(n),
+            Who::Group(n) => *n < 100_000_000 && !groups.contains(n),
+            _ => false,
+        };
+        let mut all = acl.known();
+        all.extend(acl.uid.map(Who::Person));
+        all.retain(missing);
+        all.sort();
+        all.dedup();
+        let names: Vec<String> = all.iter().filter_map(|w| match w { Who::Person(n) => Some(format!("user {n}")), Who::Group(n) => Some(format!("group {n}")), _ => None }).collect();
+        let (last, first) = names.split_last()?;
+        Some(if first.is_empty() { last.clone() } else { format!("{} and {last}", first.join(", ")) })
+    }
+
     fn servers_of<'a>(&'a self, path: &'a str) -> impl Iterator<Item = &'a Servers> {
         self.servers.iter().filter(move |s| s.path == path)
     }
@@ -429,10 +453,10 @@ impl Rights {
                 (l, _) => Some(format!("{n} {}", l.text())),
             })
             .collect();
-        if all.is_empty() {
-            "Only its owner and admins".into()
-        } else {
-            all.join(", ")
+        let text = if all.is_empty() { "Only its owner and admins".to_string() } else { all.join(", ") };
+        match self.strangers(path) {
+            Some(s) => format!("{text}. Also {s}, which nobody has here"),
+            None => text,
         }
     }
 }
@@ -461,12 +485,31 @@ pub fn demo() -> Rights {
         acls: acls.into_iter().map(|(n, a)| (format!("/mnt/tank/{n}"), a)).collect(),
         servers: [("videos", true), ("archive", false)].map(|(n, write)| Servers { path: format!("/mnt/tank/{n}"), user: media.clone(), write }).to_vec(),
         numbers: vec![3001, 3002, 3101, 3102, 3103, 3104],
+        known: None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_from_another_nas_are_nobody() {
+        let mut r = demo();
+        let path = "/mnt/tank/photos";
+        assert_eq!(r.strangers(path), None);
+        r.known = Some((vec![0, 3101, 3102, 3103, 3104], vec![0, 545, 3001, 3002]));
+        assert_eq!(r.strangers(path), None);
+        let a = r.acls.get_mut(path).unwrap();
+        *a = Acl { uid: Some(1001), gid: Some(1002), acl: Some(a.with(&[(Who::Group(3000), Level::Read), (Who::Person(3000), Level::Change)])), ..a.clone() };
+        assert_eq!(r.strangers(path).unwrap(), "user 1001, user 3000 and group 3000");
+        assert!(r.summary(path).ends_with(". Also user 1001, user 3000 and group 3000, which nobody has here"), "{}", r.summary(path));
+        // a reset leaves none of them
+        let a = &r.acls[path];
+        let clean = Acl { uid: Some(0), gid: Some(0), acl: Some(a.fresh(&[(Who::Group(3001), Level::Read)])), ..a.clone() };
+        r.acls.insert(path.into(), clean);
+        assert_eq!(r.strangers(path), None);
+    }
 
     #[test]
     fn the_newer_kind() {

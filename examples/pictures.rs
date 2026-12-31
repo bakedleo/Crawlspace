@@ -50,6 +50,10 @@ impl Shot {
     }
 
     fn take(&self, window: &Window, w: u32, h: u32, dark: bool, name: &str) {
+        // (CRAWLSPACE_ONLY=general,panel draws only these)
+        if std::env::var("CRAWLSPACE_ONLY").is_ok_and(|o| !o.split(',').any(|o| name.contains(o))) {
+            return;
+        }
         view::set_widget_accent(window, self.palette(dark).accent);
         let win = LAST.with(|l| l.borrow().clone().unwrap());
         win.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: self.scale });

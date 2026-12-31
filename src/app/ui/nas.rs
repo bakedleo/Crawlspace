@@ -973,6 +973,11 @@ impl App {
             }
             Click::Remove(address) => {
                 self.forget_nas(&address);
+                if !self.demo {
+                    // (the next one with this name has a host key of its own)
+                    let host = host_of(&address).to_string();
+                    self.rt.spawn_blocking(move || sys::WindowsSsh.forget(&host));
+                }
                 self.save();
                 self.show_nas();
             }

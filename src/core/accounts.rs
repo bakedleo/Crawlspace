@@ -132,10 +132,15 @@ fn is_taken(all: &All, n: i64) -> bool {
     all.values().any(|r| r.members.iter().any(|m| m.uid == n || m.gid == n) || r.groups.iter().any(|g| g.gid == n))
 }
 
-/// The number for a new person or group: the lowest that was set free, or else one that no server
+/// Whether an access list names it, also one that came with the drives of another TrueNAS.
+fn is_named(all: &All, n: i64) -> bool {
+    all.values().any(|r| r.numbers.contains(&n))
+}
+
+/// The number for a new person or group: the lowest that was set free and that nothing uses, or else one that no server
 /// has and that was never given. People go on after the groups when their own are used up.
 pub fn next_number(all: &All, given: Given, person: bool) -> i64 {
-    if let Some(n) = given.freed.iter().copied().filter(|n| (*n < FIRST_GROUP) == person && !is_taken(all, *n)).min() {
+    if let Some(n) = given.freed.iter().copied().filter(|n| (*n < FIRST_GROUP) == person && !is_taken(all, *n) && !is_named(all, *n)).min() {
         return n;
     }
     let last = if person { given.last_person } else { given.last_group };
@@ -316,6 +321,9 @@ mod tests {
         let free = given(&[4002, 4003, 4001, 5000]);
         assert_eq!((next_number(&all, free, true), next_number(&all, free, false)), (4001, 5000));
         assert_eq!(next_number(&all, given(&[4002]), true), 4004);
+        // drives of another TrueNAS bring access for a number that was free
+        all.get_mut("truenas-2.home.arpa").unwrap().numbers.push(4001);
+        assert_eq!(next_number(&all, free, true), 4003);
     }
 
     #[test]

@@ -18,6 +18,8 @@ export global Watch {
 }
 
 export component PoolList inherits VerticalLayout {
+    vertical-stretch: 0;
+    alignment: start;
     padding: 14px;
     padding-top: 10px;
     padding-bottom: 12px;
@@ -35,6 +37,7 @@ export component PoolList inherits VerticalLayout {
         }
         if p.part >= 0: Rectangle {
             height: 4px;
+            vertical-stretch: 0;
             border-radius: 2px;
             background: Look.line;
             Rectangle { x: 0; width: parent.width * clamp(p.part, 0, 1); height: 4px; border-radius: 2px; background: p.bad ? Look.bad : Look.accent; }
@@ -64,6 +67,6 @@ export component WarnSettings inherits VerticalLayout {
     Gap { }
     SectionTitle { text: "Warnings"; }
     SettingCard { icon: Ic.storage; title: "Low Space"; description: "On the pools of a TrueNAS, the storage of Proxmox and the drives of Ubuntu servers"; control-width: 120px; Switch { accessible-label: "Warn About Low Space"; checked <=> Watch.space; toggled => { Watch.edited(); } } }
-    if Watch.space: SettingCard { icon: Ic.info; title: "Warn From"; description: "Once, when it gets that full"; control-width: 120px; fill: true; ComboBox { accessible-label: "Warn From"; model: ["70%", "80%", "85%", "90%", "95%"]; current-index <=> Watch.limit; selected => { Watch.edited(); } } }
+    if Watch.space: SettingCard { icon: Ic.info; title: "Warn From"; description: "Once, when it gets that full"; control-width: 170px; fill: true; ComboBox { accessible-label: "Warn From"; model: ["70%", "80%", "85%", "90%", "95%"]; current-index <=> Watch.limit; selected => { Watch.edited(); } } }
     SettingCard { icon: Ic.share; title: "Lost Shares"; description: "When an Ubuntu server no longer has a share mounted that is in its fstab"; control-width: 120px; Switch { accessible-label: "Warn About Lost Shares"; checked <=> Watch.shares; toggled => { Watch.edited(); } } }
 }

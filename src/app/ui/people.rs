@@ -172,12 +172,19 @@ impl App {
         }
         let r = p.all.get(&p.open.0);
         let picked: Vec<(Who, Level)> = p.picked.iter().filter_map(|(w, _, l)| Some(((*w)?, *l))).collect();
+        g.set_strangers(r.and_then(|r| r.strangers(&p.open.1)).unwrap_or_default().into());
         g.set_levels_warning(r.and_then(|r| r.warning(&p.open.1, &picked)).unwrap_or_default().into());
         g.set_changed_levels(r.and_then(|r| r.acls.get(&p.open.1)).is_some_and(|a| picked.iter().any(|(w, l)| a.level(*w) != *l)));
     }
 
     fn given(&self) -> accounts::Given<'_> {
         accounts::Given { last_person: self.settings.last_number, last_group: self.settings.last_group, freed: &self.settings.freed }
+    }
+
+    /// The numbers that were set free and that no file has, as far as every TrueNAS said so.
+    fn unused(&self) -> Vec<i64> {
+        let none = |n: i64| self.people.all.keys().all(|on| matches!(self.people.files.get(on), Some(Ok(f)) if !f.iter().any(|f| f.number == n && f.files > 0)));
+        self.settings.freed.iter().copied().filter(|n| none(*n)).collect()
     }
 
     /// Asks every TrueNAS whose files it has.
@@ -366,7 +373,8 @@ impl App {
     }
 
     fn start_form(&mut self, form: i32, name: &str) {
-        if form == NUMBERS {
+        // (for a new one, to know which of the numbers that were set free nothing uses)
+        if form == NUMBERS || form != RESET && !self.settings.freed.is_empty() {
             self.count_files();
         }
         let Some(w) = &self.main else { return };
@@ -459,7 +467,8 @@ impl App {
         if problem.is_some() {
             return;
         }
-        let number = accounts::next_number(all, self.given(), form == 1 || form == 3);
+        let unused = self.unused();
+        let number = accounts::next_number(all, accounts::Given { freed: &unused, ..self.given() }, form == 1 || form == 3);
         let now = if form == 3 { &people } else { &groups }.iter().find(|a| a.name == name && !new);
         if !new && now.is_none() {
             return;

@@ -77,7 +77,7 @@ impl Dataset {
 
     /// Not a whole pool, and not one that TrueNAS made for itself.
     pub fn is_ours(&self) -> bool {
-        self.id.contains('/') && !self.id.split('/').any(|p| p.starts_with('.') || p == "ix-apps" || p == "ix-applications" || p == "ix-virt")
+        self.id.contains('/') && !self.id.split('/').any(|p| p.starts_with('.') || ["ix-apps", "ix-applications", "ix-virt", "iocage"].contains(&p))
     }
 }
 
