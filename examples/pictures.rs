@@ -110,8 +110,9 @@ fn people(g: &People, name: &str) {
         return g.set_name("alex".into());
     }
     let acl = &r.acls["/mnt/tank/videos"];
-    g.set_levels(ModelRc::new(VecModel::from(r.whom().into_iter().map(|(w, n)| LevelRow { name: n.into(), level: acl.level(w) as i32 }).collect::<Vec<_>>())));
+    g.set_levels(ModelRc::new(VecModel::from(r.whom("/mnt/tank/videos").into_iter().map(|(w, n)| LevelRow { name: n.into(), level: acl.level(w) as i32 }).collect::<Vec<_>>())));
     g.set_all_files(true);
+    g.set_levels_warning("Servers change files here by NFS as media. Without Read and Change, the apps on them can't.".into());
     g.set_changed_levels(true);
     g.set_opened("/mnt/tank/videos".into());
 }
@@ -132,8 +133,8 @@ fn truenas(g: &Shares, name: &str) {
     g.set_nfs(true);
     g.set_network(w.network.as_str().into());
     g.set_new_network(true);
-    g.set_owners(view::strings(["The User on the Server", "alex", "media"].into_iter()));
-    g.set_owner(2);
+    g.set_owners(view::strings(["Servers (Automatic)", "The User on the Server", "alex", "media"].into_iter()));
+    g.set_owner(3);
     let server = |n: &str, d: &str, how| MountRow { name: n.into(), details: d.into(), how };
     g.set_servers(ModelRc::new(VecModel::from(vec![server("media-server", "VM 101 on pve", 2), server("web", "Not checked, so Crawlspace does not know what it mounts", 0)])));
     g.set_opened("truenas.home.arpa/tank/audio".into());

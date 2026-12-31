@@ -23,8 +23,10 @@ export global People {
     // the opened dataset with its levels
     in property <string> opened;
     in property <[LevelRow]> levels;
-    in-out property <bool> all-files;
+    in-out property <bool> all-files: true;
     in property <bool> changed-levels;
+    // what these levels take away from servers
+    in property <string> levels-warning;
     // 0 nothing, 1 a new person, 2 a new group, 3 the person `member` is edited
     in-out property <int> form;
     in property <int> member;
@@ -87,16 +89,17 @@ component RightsCard inherits Card {
                 VerticalLayout {
                     horizontal-stretch: 1;
                     alignment: center;
-                    Text { text: "Also for the Files in It Now"; font-size: 14px; color: Look.text; }
-                    Text { text: People.all-files ? "All files and folders in it get the same permissions. Special ones that some of them have are lost" : "Off: only new files and folders get this. Turn it on if there are files in it already that they need"; font-size: 12px; color: Look.text-dim; wrap: word-wrap; }
+                    Text { text: "Apply to Existing Files"; font-size: 14px; color: Look.text; }
+                    Text { text: People.all-files ? "Files that are there now get these permissions too, whoever wrote them. Special ones that some of them have are lost" : "Off: files that are there now keep their old permissions, also for a group that gets No Access"; font-size: 12px; color: Look.text-dim; wrap: word-wrap; }
                 }
-                Mid { Switch { accessible-label: "Also for the Files in It Now"; checked <=> People.all-files; } }
+                Mid { Switch { accessible-label: "Apply to Existing Files"; checked <=> People.all-files; } }
             }
+            if People.levels-warning != "": Text { text: People.levels-warning; font-size: 12px; color: Look.bad; wrap: word-wrap; }
             HorizontalLayout {
                 spacing: 8px;
                 alignment: end;
                 Button { text: "Cancel"; clicked => { People.open(""); } }
-                Button { text: "Apply"; primary: true; enabled: People.changed-levels && !People.busy; clicked => { People.save-levels(); } }
+                Button { text: "Apply"; primary: true; enabled: (People.changed-levels || People.all-files) && !People.busy; clicked => { People.save-levels(); } }
             }
         }
     }

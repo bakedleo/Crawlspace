@@ -56,7 +56,6 @@ struct Plan {
 struct Apply {
     nas: String,
     path: String,
-    owner: Option<String>,
     /// The servers whose jobs still run.
     waiting: Vec<String>,
     changes: Vec<Change>,
@@ -73,8 +72,6 @@ pub enum Done {
     /// What was asked for is done or not, and what there is now. The last: whether it was the
     /// changes of the open dataset.
     Changed(String, Result<(), String>, Option<Box<Read>>, What),
-    /// The user that the files belong to can't write there.
-    NoRights(String),
 }
 
 pub enum What {
@@ -219,7 +216,7 @@ impl App {
         let mut wish = base.clone();
         if !base.nfs {
             // like the other shares on it
-            wish.owner = r.nfs.iter().rev().find_map(|s| Some((s.mapall_user.clone().filter(|u| !u.is_empty())?, s.mapall_group.clone().unwrap_or_default())));
+            wish.owner = r.nfs.iter().rev().find_map(|s| Some((s.mapall_user.clone().filter(|u| !u.is_empty())?, s.mapall_group.clone().unwrap_or_default()))).or_else(|| Some((shares::SERVERS.into(), shares::SERVERS.into())));
             wish.network = r.nfs.iter().flat_map(|s| &s.networks).next().cloned().or_else(|| self.own.values().next().map(|ip| shares::network_of(*ip))).unwrap_or_default();
         }
         self.nas.edit = Some(Edit { nas, id, base, wish, servers: BTreeMap::new(), plan: Plan::default() });
@@ -233,8 +230,8 @@ impl App {
         let (Some(w), Some(e)) = (&self.main, &self.nas.edit) else { return };
         let g = w.global::<Shares>();
         let owners = self.owners();
-        g.set_owner(e.wish.owner.as_ref().and_then(|(u, _)| owners.iter().position(|o| o.0 == *u)).map_or(0, |i| i as i32 + 1));
-        g.set_owners(view::strings(std::iter::once("The User on the Server".to_string()).chain(owners.into_iter().map(|o| o.0))));
+        g.set_owner(owners.iter().position(|(_, o)| o.as_ref().map(|o| &o.0) == e.wish.owner.as_ref().map(|o| &o.0)).unwrap_or(0) as i32);
+        g.set_owners(view::strings(owners.into_iter().map(|o| o.0)));
         g.set_network(e.wish.network.as_str().into());
         g.set_new_network(!e.base.nfs);
         g.set_all_write(e.wish.all_write as i32);
@@ -244,12 +241,14 @@ impl App {
         self.show_edit();
     }
 
-    /// The users that files can belong to, with their groups.
-    fn owners(&self) -> Vec<(String, String)> {
+    /// The users that files can belong to, with their groups. Nothing has to be picked: the first
+    /// is made when it is needed.
+    fn owners(&self) -> Vec<(String, Option<(String, String)>)> {
         let Some(e) = &self.nas.edit else { return vec![] };
-        let mut all: Vec<(String, String)> = self.nas.list.get(&e.nas).and_then(|o| o.reading.as_ref()).into_iter().flat_map(|r| &r.people).map(|p| (p.name.clone(), p.group.clone())).collect();
-        all.extend(e.base.owner.clone().filter(|(u, _)| !all.iter().any(|a| a.0 == *u)));
-        all
+        let mut all: Vec<(String, String)> = self.nas.list.get(&e.nas).and_then(|o| o.reading.as_ref()).into_iter().flat_map(|r| &r.people).map(|p| (p.name.clone(), p.group.clone())).filter(|p| p.0 != shares::SERVERS).collect();
+        all.extend(e.base.owner.clone().filter(|(u, _)| u != shares::SERVERS && !all.iter().any(|a| a.0 == *u)));
+        let first = [("Servers (Automatic)".to_string(), Some((shares::SERVERS.into(), shares::SERVERS.into()))), ("The User on the Server".to_string(), None)];
+        first.into_iter().chain(all.into_iter().map(|o| (o.0.clone(), Some(o)))).collect()
     }
 
     /// How a server has it now: 0 not mounted, 1 read only, 2 read and change.
@@ -366,7 +365,7 @@ impl App {
         let g = w.global::<Shares>();
         e.wish.network = g.get_network().trim().into();
         e.wish.all_write = g.get_all_write() == 1;
-        e.wish.owner = usize::try_from(g.get_owner() - 1).ok().and_then(|i| owners.get(i).cloned());
+        e.wish.owner = owners.get(g.get_owner().max(0) as usize).and_then(|o| o.1.clone());
         self.plan_edit();
         self.show_edit();
     }
@@ -380,8 +379,7 @@ impl App {
         let Some((_, d)) = self.dataset(&e.nas, &e.id) else { return };
         let path = d.path.clone();
         let e = self.nas.edit.take().unwrap();
-        let owner = e.wish.owner.map(|o| o.0).filter(|_| e.wish.nfs);
-        self.nas.apply = Some(Apply { nas: e.nas.clone(), path, owner, waiting: e.plan.off.iter().map(|o| o.0.clone()).collect(), changes: e.plan.changes, on: e.plan.on, mounting: false, problems: vec![] });
+        self.nas.apply = Some(Apply { nas: e.nas.clone(), path, waiting: e.plan.off.iter().map(|o| o.0.clone()).collect(), changes: e.plan.changes, on: e.plan.on, mounting: false, problems: vec![] });
         if let Some(o) = self.nas.list.get_mut(&e.nas) {
             o.busy = true;
         }
@@ -429,7 +427,9 @@ impl App {
         if a.changes.is_empty() {
             return self.apply_mounts();
         }
-        let (nas, changes, owner, path) = (a.nas.clone(), a.changes.clone(), a.owner.clone(), a.path.clone());
+        let (nas, mut changes) = (a.nas.clone(), a.changes.clone());
+        let number = shares::servers_number(self.nas.list.values().filter_map(|o| o.reading.as_ref()));
+        changes.iter_mut().for_each(|c| if let Change::MakeUser(n) = c { *n = number });
         let Some(one) = self.nas.list.get_mut(&nas) else { return };
         if self.demo {
             let mut r = one.reading.clone().unwrap_or_default();
@@ -439,15 +439,8 @@ impl App {
         }
         let client = one.client.clone();
         self.rt.spawn(async move {
-            let writes = changes.iter().any(|c| matches!(c, Change::MakeNfs(s) | Change::SetNfs(s) if !s.ro));
             let (done, r) = client.change(&changes).await;
-            let ok = done.is_ok();
             push(Cmd::Nas(Done::Changed(nas, done, r.map(Box::new), What::Shares)));
-            if let Some(user) = owner.filter(|_| ok && writes) {
-                if client.may_write(&user, &path).await == Some(false) {
-                    push(Cmd::Nas(Done::NoRights(format!("{user} may not change files in {path} yet, so the servers can't either. Give it that right on the web page of the TrueNAS: Datasets, then Permissions."))));
-                }
-            }
         });
     }
 
@@ -578,7 +571,6 @@ impl App {
                 }
                 self.show_nas();
             }
-            Done::NoRights(text) => self.say_nas(&text, true),
         }
     }
 

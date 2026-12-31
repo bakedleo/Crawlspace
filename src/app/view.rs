@@ -256,7 +256,7 @@ pub fn nas(g: &Shares, rows: Vec<NasRow>) {
 /// The datasets, people and groups on their page.
 pub fn people(g: &People, r: &Rights) {
     let names = |ids: &[i64]| r.groups.iter().filter(|x| ids.contains(&x.id)).map(|x| x.name.clone()).collect::<Vec<_>>().join(", ");
-    let datasets: Vec<RightsRow> = r.acls.iter().map(|(path, a)| RightsRow { path: path.as_str().into(), name: path.strip_prefix("/mnt/").unwrap_or(path).into(), summary: r.summary(a).into(), editable: a.problem().is_none() }).collect();
+    let datasets: Vec<RightsRow> = r.acls.iter().map(|(path, a)| RightsRow { path: path.as_str().into(), name: path.strip_prefix("/mnt/").unwrap_or(path).into(), summary: r.summary(path).into(), editable: a.problem().is_none() }).collect();
     let members: Vec<MemberRow> = r
         .members
         .iter()

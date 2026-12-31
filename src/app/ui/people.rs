@@ -114,15 +114,17 @@ impl App {
         if !g.get_levels().iter().eq(rows.iter().cloned()) {
             g.set_levels(ModelRc::new(VecModel::from(rows)));
         }
+        let picked: Vec<(Who, Level)> = self.people.picked.iter().map(|(w, _, l)| (*w, *l)).collect();
+        g.set_levels_warning(r.warning(&self.people.open, &picked).unwrap_or_default().into());
         g.set_changed_levels(acl.is_some_and(|a| self.people.picked.iter().any(|(w, _, l)| a.level(*w) != *l)));
     }
 
     fn open_rights(&mut self, path: String) {
         let Some(r) = &self.people.rights else { return };
-        self.people.picked = r.acls.get(&path).map(|a| r.whom().into_iter().map(|(w, n)| (w, n, a.level(w))).collect()).unwrap_or_default();
+        self.people.picked = r.acls.get(&path).map(|a| r.whom(&path).into_iter().map(|(w, n)| (w, n, a.level(w))).collect()).unwrap_or_default();
         self.people.open = path;
         if let Some(w) = &self.main {
-            w.global::<People>().set_all_files(false);
+            w.global::<People>().set_all_files(true);
         }
         self.show_people();
     }
@@ -208,10 +210,13 @@ impl App {
             }
             Click::SaveLevels => {
                 let Some(acl) = self.people.rights.as_ref().and_then(|r| r.acls.get(&self.people.open)) else { return };
-                let new: Vec<(Who, Level)> = self.people.picked.iter().filter(|(w, _, l)| acl.level(*w) != *l).map(|(w, _, l)| (*w, *l)).collect();
+                let changed = self.people.picked.iter().any(|(w, _, l)| acl.level(*w) != *l);
+                // (the servers always, so that they keep theirs when the groups change)
+                let new: Vec<(Who, Level)> = self.people.picked.iter().filter(|(w, _, l)| acl.level(*w) != *l || matches!(w, Who::Servers(..))).map(|(w, _, l)| (*w, *l)).collect();
                 let all = self.main.as_ref().is_some_and(|w| w.global::<People>().get_all_files());
                 let path = self.people.open.clone();
-                if !new.is_empty() {
+                // (also without a change: files from before may not have these permissions yet)
+                if changed || all {
                     self.do_deed(Deed::Rights(path.clone(), new, all), format!("The permissions of {path} are changed."));
                 }
             }

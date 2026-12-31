@@ -1,7 +1,7 @@
 //! TrueNAS Scale, through the API of its own web page: JSON-RPC in a web socket. It signs in anew
 //! for each job, so that nothing is asked twice when a connection is lost half way.
 
-use crate::core::nas::{changes, has_key, Change, Dataset, Nfs, Person, Reading, Smb, Wish};
+use crate::core::nas::{SERVERS, changes, has_key, Change, Dataset, Nfs, Person, Reading, Smb, Wish};
 use crate::core::rights::{Acl, Group, Level, Member, Rights, Who};
 use crate::net::tls::{pinned_config, PinState};
 use futures_util::{SinkExt, StreamExt};
@@ -206,11 +206,6 @@ impl Nas {
         (done, self.rights(paths).await.ok())
     }
 
-    /// Whether this user may write there. None: the TrueNAS does not say.
-    pub async fn may_write(&self, user: &str, path: &str) -> Option<bool> {
-        self.open().await.ok()?.call("filesystem.can_access_as_user", json!([user, path, { "read": true, "write": true, "execute": true }])).await.ok()?.as_bool()
-    }
-
     /// Puts the key of this PC on the user that this signs in as, beside the ones that are there,
     /// and turns SSH on. Its settings and sudo stay as they are.
     pub async fn set_up_ssh(&self, key: &str) -> (Said<()>, Option<Reading>) {
@@ -271,6 +266,7 @@ struct Row {
     immutable: bool,
     roles: Vec<String>,
     groups: Vec<i64>,
+    uid: i64,
     gid: i64,
     name: String,
 }
@@ -339,7 +335,7 @@ impl Session {
         let mut people: Vec<Person> = users
             .into_iter()
             .filter(|u| !u.builtin || u.username == "root" || u.username == "apps")
-            .filter_map(|u| Some(Person { id: u.id.as_i64()?, group: u.group["bsdgrp_group"].as_str().unwrap_or_default().into(), name: u.username }))
+            .filter_map(|u| Some(Person { id: u.id.as_i64()?, group: u.group["bsdgrp_group"].as_str().unwrap_or_default().into(), uid: u.uid, name: u.username }))
             .collect();
         people.sort_by_key(|p| p.name.to_lowercase());
         Ok(Reading { version, datasets, smb, nfs, on, people, pools, keys })
@@ -362,8 +358,71 @@ impl Session {
             Change::SetNfs(s) => self.call("sharing.nfs.update", json!([s.id, form(s, false)])).await,
             Change::DropNfs(id) => self.call("sharing.nfs.delete", json!([id])).await,
             Change::Run(service) => return self.run(service).await,
+            Change::MakeUser(number) => return self.make_servers(*number).await,
+            Change::Grant { path, user, group, write } => return self.grant(path, user, group, *write).await,
         }
         .map(|_| ())
+    }
+
+    /// The user for the servers and its group, both with this number, or else the next free one.
+    async fn make_servers(&mut self, number: i64) -> Said<()> {
+        let users = self.rows::<Row>("user.query", json!([])).await?;
+        let groups = self.rows::<Row>("group.query", json!([])).await?;
+        if users.iter().any(|u| u.username == SERVERS) {
+            return Ok(());
+        }
+        let mut n = number;
+        let group = match groups.iter().find(|g| g.name == SERVERS || g.group == SERVERS) {
+            // (a problem came between the two calls last time)
+            Some(g) => {
+                n = g.gid;
+                g.id.clone()
+            }
+            None => {
+                while users.iter().any(|u| u.uid == n) || groups.iter().any(|g| g.gid == n) {
+                    n += 1;
+                }
+                self.call("group.create", json!([{ "name": SERVERS, "gid": n, "smb": false }])).await?
+            }
+        };
+        while users.iter().any(|u| u.uid == n) {
+            n += 1;
+        }
+        self.call("user.create", json!([{ "username": SERVERS, "full_name": "Servers by NFS (Crawlspace)", "uid": n, "group": group, "password_disabled": true, "smb": false, "shell": "/usr/sbin/nologin" }])).await.map(|_| ())
+    }
+
+    /// Lets this user with this one group use the files, those that are there now too. Nothing
+    /// is changed if they can already.
+    async fn grant(&mut self, path: &str, user: &str, group: &str, write: bool) -> Said<()> {
+        let mut r = Rights { acls: [(path.to_string(), Acl::default())].into(), ..Default::default() };
+        let share = Nfs { path: path.into(), ro: !write, enabled: true, mapall_user: Some(user.into()), mapall_group: Some(group.into()), ..Default::default() };
+        self.servers(&mut r, vec![share]).await?;
+        let Some(s) = r.servers.first() else { return Ok(()) };
+        // (root may do everything)
+        let Some(who) = s.who().filter(|w| !matches!(w, Who::Servers(0, _))) else { return Ok(()) };
+        let acl = self.acl(path).await?;
+        if acl.level(who) >= s.need() {
+            return Ok(());
+        }
+        self.set_acl(path, &acl, &[(who, s.need())], true).await
+    }
+
+    async fn acl(&mut self, path: &str) -> Said<Acl> {
+        let v = self.call("filesystem.getacl", json!([path, true, false])).await?;
+        let acl: Acl = serde_json::from_value(v).map_err(|_| "The TrueNAS sent an access list that Crawlspace does not understand.")?;
+        acl.problem().map_or(Ok(acl), |p| Err(p.into()))
+    }
+
+    async fn set_acl(&mut self, path: &str, now: &Acl, new: &[(Who, Level)], all: bool) -> Said<()> {
+        // (datasets inside it keep theirs)
+        let mut form = json!({ "path": path, "dacl": now.with(new), "options": { "recursive": all, "traverse": false } });
+        if new.iter().all(|(w, _)| matches!(w, Who::Servers(..))) {
+            // (by NFS, they need no way through the folders above it, which TrueNAS asks for)
+            form["options"]["validate_effective_acl"] = json!(false);
+        }
+        let job = self.call("filesystem.setacl", json!([form])).await?;
+        // (a lot of files take a while)
+        self.wait(job, Duration::from_secs(1800)).await
     }
 
     async fn rights(&mut self, paths: &[String]) -> Said<Rights> {
@@ -374,6 +433,8 @@ impl Session {
             .into_iter()
             .filter_map(|u| Some(Member { id: u.id.as_i64()?, admin: u.immutable || !u.roles.is_empty() || u.username == self.user, full_name: u.full_name.unwrap_or_default(), smb: u.smb, groups: u.groups, name: u.username }))
             .collect();
+        // (servers are not people)
+        members.retain(|m| m.name != SERVERS);
         members.sort_by_key(|m| m.name.to_lowercase());
         let mut groups: Vec<Group> = self
             .rows::<Row>("group.query", json!([[["local", "=", true], ["builtin", "=", false]]]))
@@ -389,22 +450,42 @@ impl Session {
             let acl = v.ok().and_then(|v| serde_json::from_value::<Acl>(v).ok()).unwrap_or_default();
             acls.insert(p.clone(), acl);
         }
-        Ok(Rights { members, groups, acls })
+        let mut r = Rights { members, groups, acls, servers: vec![] };
+        let shares: Vec<Nfs> = self.rows::<Nfs>("sharing.nfs.query", json!([])).await?.into_iter().filter(|s| s.enabled).collect();
+        self.servers(&mut r, shares).await?;
+        Ok(r)
+    }
+
+    /// Adds whom the servers are in these shares.
+    async fn servers(&mut self, r: &mut Rights, shares: Vec<Nfs>) -> Said<()> {
+        let named = |n: &Option<String>| n.clone().filter(|n| !n.is_empty());
+        let (users, groups): (Vec<_>, Vec<_>) = shares.iter().map(|s| (named(&s.mapall_user), named(&s.mapall_group))).unzip();
+        let (users, groups): (Vec<String>, Vec<String>) = (users.into_iter().flatten().collect(), groups.into_iter().flatten().collect());
+        // (also those that TrueNAS made, which are left out above)
+        let users = if users.is_empty() { vec![] } else { self.rows::<Row>("user.query", json!([[["username", "in", users]]])).await? };
+        let groups = if groups.is_empty() { vec![] } else { self.rows::<Row>("group.query", json!([[["group", "in", groups]]])).await? };
+        // (a share for a user but no group acts as nobody's group)
+        const NOBODY: i64 = 65534;
+        for s in shares {
+            let user = named(&s.mapall_user).and_then(|n| {
+                let uid = users.iter().find(|u| u.username == n)?.uid;
+                let gid = match named(&s.mapall_group) {
+                    Some(g) => groups.iter().find(|x| x.group == g.as_str() || x.name == g)?.gid,
+                    None => NOBODY,
+                };
+                Some((n, uid, gid))
+            });
+            r.add_servers(&s.path, user, !s.ro);
+        }
+        Ok(())
     }
 
     async fn deed(&mut self, d: &Deed) -> Said<()> {
         match d {
             Deed::Rights(path, new, all) => {
                 // (from what there is now, so that a change made in TrueNAS meanwhile stays)
-                let v = self.call("filesystem.getacl", json!([path, true, false])).await?;
-                let acl: Acl = serde_json::from_value(v).map_err(|_| "The TrueNAS sent an access list that Crawlspace does not understand.")?;
-                if let Some(p) = acl.problem() {
-                    return Err(p.into());
-                }
-                let form = json!({ "path": path, "dacl": acl.with(new), "options": { "recursive": all, "traverse": false } });
-                let job = self.call("filesystem.setacl", json!([form])).await?;
-                // (a lot of files take a while)
-                return self.wait(job, Duration::from_secs(1800)).await;
+                let acl = self.acl(path).await?;
+                return self.set_acl(path, &acl, new, *all).await;
             }
             Deed::AddMember { name, full_name, password, groups } => {
                 let full = if full_name.is_empty() { name } else { full_name };
@@ -560,6 +641,14 @@ mod tests {
                     assert_eq!(p, &json!([[["id", "=", 33]]]));
                     json!([{ "id": 33, "state": "SUCCESS", "error": null }])
                 }
+                "group.create" | "user.create" | "filesystem.setacl" => {
+                    seen.lock().unwrap().push((method.into(), p.clone()));
+                    json!(33)
+                }
+                "user.query" if p[0][0][0] == "username" => json!([{ "id": 70, "uid": 3900, "username": p[0][0][2][0] }]),
+                "group.query" if p[0][0][0] == "group" => json!([{ "id": 90, "gid": 3900, "name": p[0][0][2][0], "group": p[0][0][2][0] }]),
+                "group.query" => json!([{ "id": 90, "gid": 3900, "name": "family", "group": "family" }]),
+                "filesystem.getacl" => json!({ "acltype": "NFS4", "gid": 0, "uid": 0, "acl": [{ "tag": "owner@", "type": "ALLOW", "perms": { "BASIC": "FULL_CONTROL" }, "flags": { "BASIC": "INHERIT" }, "id": null, "who": null }] }),
                 m => there(m),
             })
         })
@@ -568,16 +657,21 @@ mod tests {
         assert_eq!(r.version, "25.10.1");
         assert_eq!(r.datasets.iter().map(|d| (d.name(), d.used, d.locked)).collect::<Vec<_>>(), [("music", 5, false), ("secret", 7, true)]);
         assert_eq!((r.on.len(), r.people.len(), r.people[0].group.as_str()), (1, 1, "media"));
-        let w = Wish { smb: true, nfs: true, network: "192.168.1.0/24".into(), owner: Some(("media".into(), "media".into())), ..Default::default() };
+        let w = Wish { smb: true, nfs: true, network: "192.168.1.0/24".into(), owner: Some((SERVERS.into(), SERVERS.into())), ..Default::default() };
         let all = changes(&r, &r.datasets[0], &w).unwrap();
         let (ok, now) = nas.change(&all).await;
         assert_eq!(ok, Ok(()));
         assert!(now.is_some());
         let done = done.lock().unwrap();
+        // the number is taken by a group there, so user and group get the next one
+        assert_eq!((&done[0].1[0]["gid"], &done[1].1[0]["uid"], &done[1].1[0]["group"]), (&json!(3901), &json!(3901), &json!(33)));
+        let done = &done[2..];
         assert_eq!(done[0], ("sharing.smb.update".into(), json!([1, { "purpose": "MULTIPROTOCOL_SHARE", "options": { "purpose": "MULTIPROTOCOL_SHARE" } }])));
         assert_eq!(done[1].1[0]["networks"], json!(["192.168.1.0/24"]));
         assert_eq!(done[1].1[0]["path"], "/mnt/tank/music");
         assert_eq!(done[2], ("service.update".into(), json!(["nfs", { "enable": true }])));
+        let acl = &done[3].1[0];
+        assert_eq!((&acl["dacl"][1]["tag"], &acl["dacl"][1]["perms"]["BASIC"], &acl["options"]["recursive"]), (&json!("USER"), &json!("READ"), &json!(true)));
     }
 
     #[tokio::test]
@@ -623,8 +717,9 @@ mod tests {
                 "core.get_jobs" => json!([{ "id": 33, "state": "SUCCESS", "error": null }]),
                 "user.query" => json!([
                     { "id": 71, "username": "admin", "full_name": "x", "builtin": false, "roles": ["FULL_ADMIN"], "groups": [1], "group": { "id": 80, "bsdgrp_group": "admin" } },
-                    { "id": 72, "username": "alex", "full_name": "Alex", "builtin": false, "smb": true, "roles": [], "groups": [40, 90], "group": { "id": 81, "bsdgrp_group": "alex" } }]),
+                    { "id": 72, "uid": 3005, "username": "alex", "full_name": "Alex", "builtin": false, "smb": true, "roles": [], "groups": [40, 90], "group": { "id": 81, "bsdgrp_group": "alex" } }]),
                 "group.query" => json!([{ "id": 81, "gid": 3001, "name": "alex", "group": "alex" }, { "id": 90, "gid": 3002, "name": "family", "group": "family" }]),
+                "sharing.nfs.query" => json!([{ "id": 3, "path": "/mnt/tank/music", "enabled": true, "ro": true, "networks": [], "hosts": [], "mapall_user": "alex", "mapall_group": "alex" }]),
                 "filesystem.getacl" => json!({ "path": p[0], "acltype": "NFS4", "gid": 0, "uid": 0, "trivial": false, "acl": [{ "tag": "owner@", "type": "ALLOW", "perms": { "BASIC": "FULL_CONTROL" }, "flags": { "BASIC": "INHERIT" }, "id": null, "who": null }] }),
                 m => there(m),
             })
@@ -635,8 +730,10 @@ mod tests {
         assert_eq!(r.members.iter().map(|m| (m.name.as_str(), m.admin, m.smb)).collect::<Vec<_>>(), [("admin", true, false), ("alex", false, true)]);
         assert_eq!(r.groups, [Group { id: 90, gid: 3002, name: "family".into(), admin: false }]);
         assert_eq!(r.acls[&paths[0]].problem(), None);
+        let alex = Who::Servers(3005, 3001);
+        assert_eq!(r.short(&paths[0]).and_then(|s| s.who()), Some(alex));
         for d in [
-            Deed::Rights(paths[0].clone(), vec![(Who::Group(3002), Level::Change)], true),
+            Deed::Rights(paths[0].clone(), vec![(alex, Level::Read), (Who::Group(3002), Level::Change)], true),
             Deed::AddMember { name: "kim".into(), full_name: String::new(), password: "pw".into(), groups: vec![90] },
             Deed::EditMember { id: 72, join: vec![91], leave: vec![90], password: String::new() },
             Deed::DropMember(72),
@@ -646,6 +743,7 @@ mod tests {
         let done = done.lock().unwrap();
         assert_eq!(done[0].1[0]["options"], json!({ "recursive": true, "traverse": false }));
         assert_eq!(done[0].1[0]["dacl"][1], json!({ "tag": "GROUP", "type": "ALLOW", "perms": { "BASIC": "MODIFY" }, "flags": { "BASIC": "INHERIT" }, "id": 3002 }));
+        assert_eq!(done[0].1[0]["dacl"][2], json!({ "tag": "USER", "type": "ALLOW", "perms": { "BASIC": "READ" }, "flags": { "BASIC": "INHERIT" }, "id": 3005 }));
         assert_eq!((&done[1].1[0]["full_name"], &done[1].1[0]["group_create"]), (&json!("kim"), &json!(true)));
         assert_eq!(done[2].1, json!([72, { "groups": [40, 91] }]));
     }

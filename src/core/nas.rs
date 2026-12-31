@@ -38,6 +38,18 @@ pub struct Person {
     pub name: String,
     /// Its own group.
     pub group: String,
+    /// Its number on the system.
+    pub uid: i64,
+}
+
+/// The user that all servers are by NFS. Crawlspace makes it, so that nobody has to make users
+/// for servers.
+pub const SERVERS: &str = "servers";
+
+/// Its number, the same on every TrueNAS where that is free: the one that it has already, or one
+/// far above those that TrueNAS gives.
+pub fn servers_number<'a>(all: impl Iterator<Item = &'a Reading>) -> i64 {
+    all.flat_map(|r| &r.people).find(|p| p.name == SERVERS).map_or(3900, |p| p.uid)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -189,6 +201,10 @@ pub enum Change {
     DropNfs(i64),
     /// A service, now and at each start.
     Run(&'static str),
+    /// The user for the servers, with this number if it is free.
+    MakeUser(i64),
+    /// Access to the files for whom the servers are, if they don't have it yet.
+    Grant { path: String, user: String, group: String, write: bool },
 }
 
 const ALONE: &str = "DEFAULT_SHARE";
@@ -225,10 +241,17 @@ pub fn changes(r: &Reading, d: &Dataset, w: &Wish) -> Result<Vec<Change>, &'stat
         (_, false) => out.extend(r.nfs_of(d).iter().map(|s| Change::DropNfs(s.id))),
         (Some(a), true) => out.extend(nfs(d, a, w)?),
     }
+    let owner = w.owner.as_ref().filter(|_| out.iter().any(|c| matches!(c, Change::MakeNfs(_) | Change::SetNfs(_))));
+    if owner.is_some_and(|(u, _)| u == SERVERS) && !r.people.iter().any(|p| p.name == SERVERS) {
+        out.insert(0, Change::MakeUser(servers_number(std::iter::empty())));
+    }
     for (service, wanted) in [("cifs", w.smb), ("nfs", w.nfs)] {
         if wanted && !r.on.iter().any(|s| s == service) {
             out.push(Change::Run(service));
         }
+    }
+    if let Some((user, group)) = owner {
+        out.push(Change::Grant { path: d.path.clone(), user: user.clone(), group: group.clone(), write: w.all_write || !w.writers.is_empty() });
     }
     Ok(out)
 }
@@ -322,6 +345,8 @@ impl Change {
             Change::MakeNfs(s) => ("Share It by NFS".into(), who(s)),
             Change::SetNfs(s) => ("Change the NFS Share".into(), who(s)),
             Change::DropNfs(_) => ("Remove an NFS Share".into(), "The files stay. Servers that have it mounted lose it".into()),
+            Change::MakeUser(_) => ("Make a User for the Servers".into(), format!("Named {SERVERS}. All servers use it by NFS, and nobody can sign in with it")),
+            Change::Grant { write, .. } => (format!("Let the Servers {} the Files", if *write { "Read and Change" } else { "Read" }), "Where they can't yet. It counts for the files that are there now, too".into()),
             Change::Run(s) => (format!("Turn On {}", if *s == "nfs" { "NFS" } else { "SMB" }), "The service, now and at each start of the TrueNAS".into()),
         }
     }
@@ -340,7 +365,7 @@ pub fn demo() -> Reading {
         on: vec!["cifs".into(), "nfs".into()],
         pools: vec!["tank".into()],
         keys: String::new(),
-        people: vec![Person { id: 1, name: "alex".into(), group: "alex".into() }, Person { id: 2, name: "media".into(), group: "media".into() }],
+        people: vec![Person { id: 1, name: "alex".into(), group: "alex".into(), uid: 3101 }, Person { id: 2, name: "media".into(), group: "media".into(), uid: 3102 }],
     }
 }
 
@@ -356,6 +381,8 @@ pub fn made_up(r: &mut Reading, c: &Change) {
         Change::SetNfs(s) => r.nfs.iter_mut().filter(|o| o.id == s.id).for_each(|o| *o = s.clone()),
         Change::DropNfs(i) => r.nfs.retain(|s| s.id != i),
         Change::Run(s) => r.on.push(s.into()),
+        Change::MakeUser(uid) => r.people.push(Person { id: 9, name: SERVERS.into(), group: SERVERS.into(), uid }),
+        Change::Grant { .. } => {}
     }
 }
 
@@ -400,7 +427,7 @@ mod tests {
             w.writers = vec!["web.lan".into(), "a.lan".into()];
             w.owner = Some(("media".into(), "media".into()));
         });
-        assert_eq!(all.iter().map(|c| c.text().0).collect::<Vec<_>>(), ["Share It by SMB", "Share It by NFS", "Share It by NFS"]);
+        assert_eq!(all.iter().map(|c| c.text().0).collect::<Vec<_>>(), ["Share It by SMB", "Share It by NFS", "Share It by NFS", "Let the Servers Read and Change the Files"]);
         let ours: Vec<_> = new.nfs.iter().filter(|s| s.path.ends_with("/audio")).collect();
         assert!(ours[0].ro && ours[0].networks == ["192.168.1.0/24"] && ours[0].hosts.is_empty());
         assert!(!ours[1].ro && ours[1].networks.is_empty() && ours[1].hosts == ["a.lan", "web.lan"]);
@@ -415,14 +442,31 @@ mod tests {
     fn a_server_gets_and_loses_the_right_to_change() {
         let r = demo();
         let (all, _) = after(&r, "archive", |w| w.writers.push("web.lan".into()));
-        assert!(matches!(&all[..], [Change::MakeNfs(s)] if s.hosts == ["web.lan"] && s.mapall_user.as_deref() == Some("media")));
+        assert!(matches!(&all[..], [Change::MakeNfs(s), Change::Grant { write: true, .. }] if s.hosts == ["web.lan"] && s.mapall_user.as_deref() == Some("media")));
         let (all, _) = after(&r, "videos", |w| w.writers.push("web.lan".into()));
-        assert!(matches!(&all[..], [Change::SetNfs(s)] if s.id == 2 && s.hosts.len() == 2));
+        assert!(matches!(&all[..], [Change::SetNfs(s), Change::Grant { .. }] if s.id == 2 && s.hosts.len() == 2));
         let (all, _) = after(&r, "videos", |w| w.writers.clear());
         assert_eq!(all, [Change::DropNfs(2)]);
         // everybody may: the second share is not needed
         let (all, _) = after(&r, "videos", |w| w.all_write = true);
-        assert!(matches!(&all[..], [Change::DropNfs(2), Change::SetNfs(s)] if !s.ro));
+        assert!(matches!(&all[..], [Change::DropNfs(2), Change::SetNfs(s), Change::Grant { write: true, .. }] if !s.ro));
+    }
+
+    #[test]
+    fn makes_the_user_for_the_servers_once() {
+        let mut r = demo();
+        r.nfs.clear();
+        let want = |w: &mut Wish| {
+            (w.nfs, w.network) = (true, "192.168.1.0/24".into());
+            w.owner = Some((SERVERS.into(), SERVERS.into()));
+        };
+        let (all, new) = after(&r, "audio", want);
+        assert!(matches!(&all[..], [Change::MakeUser(3900), Change::MakeNfs(s), Change::Grant { write: false, .. }] if s.mapall_group.as_deref() == Some(SERVERS)));
+        let (all, _) = after(&new, "photos", want);
+        assert!(!all.iter().any(|c| matches!(c, Change::MakeUser(_))));
+        // another TrueNAS uses the number of the first
+        r.people.push(Person { id: 5, name: SERVERS.into(), group: SERVERS.into(), uid: 3950 });
+        assert_eq!((servers_number([&demo(), &r].into_iter()), servers_number([&demo()].into_iter())), (3950, 3900));
     }
 
     #[test]
