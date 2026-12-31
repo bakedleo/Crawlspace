@@ -2,7 +2,7 @@
 //! TrueNAS's own snapshot and replication tasks, so they go on without this PC.
 
 use crate::core::copies::{no_room, target, task, task_name, Copy, FOLDER, SCHEMA};
-use crate::net::nas::{number, Nas, Said, Session};
+use crate::net::nas::{number, Lent, Nas, Said, Session};
 use base64::Engine;
 use serde_json::{json, Value};
 
@@ -62,7 +62,7 @@ pub async fn start(from: &Nas, to: &Nas, o: &Order) -> Said<()> {
     Err(if left { format!("{why} Some of what was set up for it could not be taken back. Look at Data Protection on the web pages of both TrueNAS servers.") } else { format!("{why} Everything is as it was before.") })
 }
 
-async fn open(nas: &Nas) -> Said<Session> {
+async fn open(nas: &Nas) -> Said<Lent> {
     nas.open().await.map_err(|e| if e.contains(nas.host()) { e } else { format!("{}: {e}", nas.host()) })
 }
 
@@ -225,7 +225,8 @@ pub async fn run(from: &Nas, to: &Nas, c: &Copy) -> Said<()> {
     if t.went == crate::core::copies::Went::Running {
         return Err("It is being copied already.".into());
     }
-    snapshot(&mut open(from).await?, &t.source).await?;
+    let mut a = open(from).await?;
+    snapshot(&mut a, &t.source).await?;
     b.call("replication.run", json!([t.id])).await.map(|_| ())
 }
 
@@ -424,6 +425,7 @@ mod tests {
         let b = server(move |m, p| {
             Ok(match m {
                 "auth.login_ex" => json!({ "response_type": "SUCCESS" }),
+                "core.ping" => json!("pong"),
                 "sharing.smb.query" => json!([{ "id": 4, "path": "/mnt/pool/other" }]),
                 "core.get_jobs" => json!([{ "id": 5, "state": "SUCCESS" }]),
                 _ => {

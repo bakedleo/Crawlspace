@@ -1,5 +1,6 @@
-//! TrueNAS Scale, through the API of its own web page: JSON-RPC in a web socket. It signs in anew
-//! for each job, so that nothing is asked twice when a connection is lost half way.
+//! TrueNAS Scale, through the API of its own web page: JSON-RPC in a web socket. A
+//! connection stays signed in for the next job, as TrueNAS lets an address sign in 20 times a minute
+//! only, its own web page included. Nothing is asked twice when one is lost half way.
 
 use crate::core::accounts::Files;
 use crate::core::nas::{SERVERS, changes, has_key, Change, Dataset, Nfs, Person, Reading, Smb, Wish};
@@ -11,7 +12,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::WebSocketStream;
@@ -47,6 +48,43 @@ pub struct Nas {
     pins: Arc<Mutex<PinState>>,
     /// Without TLS, for the tests.
     plain: bool,
+    idle: Idle,
+}
+
+/// Connections that are signed in and that nobody uses now.
+type Idle = Arc<Mutex<Vec<(Instant, Session)>>>;
+
+/// How long one is kept for the next job.
+const KEEP: Duration = Duration::from_secs(300);
+
+/// A connection for one job. After that it is there for the next one, if nothing is left half way.
+pub struct Lent {
+    session: Option<Session>,
+    idle: Idle,
+}
+
+impl std::ops::Deref for Lent {
+    type Target = Session;
+    fn deref(&self) -> &Session {
+        self.session.as_ref().expect("lent")
+    }
+}
+
+impl std::ops::DerefMut for Lent {
+    fn deref_mut(&mut self) -> &mut Session {
+        self.session.as_mut().expect("lent")
+    }
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        if let Some(s) = self.session.take().filter(|s| !s.open_call) {
+            if let Ok(mut idle) = self.idle.lock() {
+                idle.retain(|(at, _)| at.elapsed() < KEEP);
+                idle.push((Instant::now(), s));
+            }
+        }
+    }
 }
 
 /// A connection that is signed in.
@@ -54,9 +92,13 @@ pub struct Session {
     user: String,
     socket: WebSocketStream<Box<dyn Line>>,
     last: u64,
+    /// A call was sent and has no answer, so nobody else gets this connection.
+    open_call: bool,
 }
 
 pub(super) type Said<T> = Result<T, String>;
+
+const TOO_OFTEN: &str = "The TrueNAS lets one PC sign in only 20 times a minute, its own web page included. Wait a minute, and try again.";
 
 /// For work on every file of a dataset.
 const LONG: Duration = Duration::from_secs(24 * 3600);
@@ -110,7 +152,7 @@ pub async fn is_there(address: &str) -> bool {
 
 impl Nas {
     pub fn new(address: &str, user: &str, secret: Secret, pins: Arc<Mutex<PinState>>) -> Nas {
-        Nas { address: address.into(), user: user.into(), secret, pins, plain: false }
+        Nas { address: address.into(), user: user.into(), secret, pins, plain: false, idle: Arc::default() }
     }
 
     async fn line(&self) -> Said<Box<dyn Line>> {
@@ -133,8 +175,29 @@ impl Nas {
         }
     }
 
-    /// Connects and signs in.
-    pub async fn open(&self) -> Said<Session> {
+    /// A connection that is signed in: one from before, or a new one.
+    pub async fn open(&self) -> Said<Lent> {
+        let lent = |s| Lent { session: Some(s), idle: self.idle.clone() };
+        loop {
+            let last = self.idle.lock().ok().and_then(|mut i| i.pop());
+            let Some((at, mut s)) = last else { break };
+            // (the TrueNAS may have been started again, or this PC slept)
+            if at.elapsed() < KEEP && tokio::time::timeout(Duration::from_secs(3), s.call("core.ping", json!([]))).await.is_ok_and(|a| a.is_ok()) {
+                return Ok(lent(s));
+            }
+        }
+        match self.sign_in().await {
+            // (with a password, somebody sits there and waits for an answer)
+            Err(e) if e == TOO_OFTEN && matches!(self.secret, Secret::Key(_)) => {
+                log::info!("TrueNAS: too many sign-ins, trying again in a minute");
+                tokio::time::sleep(if self.plain { Duration::from_millis(50) } else { Duration::from_secs(61) }).await;
+                self.sign_in().await.map(lent)
+            }
+            s => s.map(lent),
+        }
+    }
+
+    async fn sign_in(&self) -> Said<Session> {
         let line = self.line().await?;
         let host = &self.address;
         let url = format!("{}://{host}/api/current", if self.plain { "ws" } else { "wss" });
@@ -147,7 +210,7 @@ impl Nas {
             }
             _ => return Err(format!("{host} does not answer as a TrueNAS.")),
         };
-        let mut s = Session { user: self.user.clone(), socket, last: 0 };
+        let mut s = Session { user: self.user.clone(), socket, last: 0, open_call: false };
         let form = match &self.secret {
             Secret::Password(p) => json!({ "mechanism": "PASSWORD_PLAIN", "username": self.user, "password": p }),
             Secret::Key(k) => json!({ "mechanism": "API_KEY_PLAIN", "username": self.user, "api_key": k }),
@@ -416,6 +479,7 @@ impl Session {
         const LOST: &str = "The connection to the TrueNAS was lost.";
         self.last += 1;
         let ask = json!({ "jsonrpc": "2.0", "id": self.last, "method": method, "params": params }).to_string();
+        self.open_call = true;
         let work = async {
             self.socket.send(Message::text(ask)).await.map_err(|_| LOST.to_string())?;
             loop {
@@ -429,6 +493,7 @@ impl Session {
                 if v["id"].as_u64() != Some(self.last) {
                     continue;
                 }
+                self.open_call = false;
                 if v.get("error").is_some_and(|e| !e.is_null()) {
                     log::info!("TrueNAS: {method}: {} {}", v["error"]["code"], v["error"]["data"]["errname"]);
                     return Err(reason(&v["error"]));
@@ -1226,6 +1291,10 @@ fn plain(text: &str) -> String {
 
 /// Why the TrueNAS refused something, in its own words.
 fn reason(e: &Value) -> String {
+    let limit = |v: &Value| v.as_str().is_some_and(|r| r.to_lowercase().contains("rate limit exceeded"));
+    if limit(&e["data"]["reason"]) || limit(&e["message"]) {
+        return TOO_OFTEN.into();
+    }
     if e["code"].as_i64() == Some(-32000) {
         return "The TrueNAS is asked too much at once. Try again in a minute.".into();
     }
@@ -1269,7 +1338,7 @@ pub(super) mod tests {
                 });
             }
         });
-        Nas { address, user: "admin".into(), secret: Secret::Password("secret".into()), pins: Arc::default(), plain: true }
+        Nas { address, user: "admin".into(), secret: Secret::Password("secret".into()), pins: Arc::default(), plain: true, idle: Arc::default() }
     }
 
     fn there(method: &str) -> Value {
@@ -1278,6 +1347,7 @@ pub(super) mod tests {
             "replication.query" => json!([]),
             "nfs.get_nfs4_clients" => json!([{ "id": "4", "info": { "address": "192.168.1.9:790", "status": "confirmed" }, "states": [] }]),
             "auth.login_ex" => json!({ "response_type": "SUCCESS" }),
+            "core.ping" => json!("pong"),
             "system.info" => json!({ "version": "TrueNAS-25.10.1" }),
             "pool.dataset.query" => json!([
                 { "id": "tank", "type": "FILESYSTEM", "mountpoint": "/mnt/tank", "used": { "parsed": 9 }, "available": { "rawvalue": "11" }, "locked": false },
@@ -1290,6 +1360,44 @@ pub(super) mod tests {
             "user.query" => json!([{ "id": 70, "uid": 3002, "username": "media", "builtin": false, "group": { "bsdgrp_group": "media" } }, { "id": 2, "username": "daemon", "builtin": true, "group": {} }]),
             other => panic!("{other}"),
         }
+    }
+
+    #[tokio::test]
+    async fn signs_in_once_for_many_jobs() {
+        let times: Arc<Mutex<(u32, bool)>> = Arc::default();
+        let seen = times.clone();
+        let mut nas = server(move |method, p| match method {
+            "auth.login_ex" => {
+                let mut t = seen.lock().unwrap();
+                t.0 += 1;
+                // (as TrueNAS says it)
+                if t.1 { Err(json!({ "code": -32001, "message": "Method call error", "data": { "error": 16, "errname": "EBUSY", "reason": "[EBUSY] Rate Limit Exceeded" } })) } else { Ok(there(method)) }
+            }
+            "group.query" => Ok(json!([])),
+            "filesystem.getacl" => Ok(json!({ "path": p[0], "acltype": "NFS4", "acl": [] })),
+            m => Ok(there(m)),
+        })
+        .await;
+        nas.read().await.unwrap();
+        for _ in 0..22 {
+            nas.rights(&[]).await.unwrap();
+        }
+        assert_eq!(times.lock().unwrap().0, 1);
+        // two at the same time are two, and one that was left half way is not used again
+        {
+            let (mut a, b) = (nas.open().await.unwrap(), nas.open().await.unwrap());
+            a.open_call = true;
+            drop((a, b));
+        }
+        assert_eq!((times.lock().unwrap().0, nas.idle.lock().unwrap().len()), (2, 1));
+        nas.idle.lock().unwrap().clear();
+        times.lock().unwrap().1 = true;
+        assert_eq!(nas.read().await.unwrap_err(), TOO_OFTEN);
+        assert_eq!(times.lock().unwrap().0, 3);
+        // with its key, it waits and tries once more
+        nas.secret = Secret::Key("1-a".into());
+        assert_eq!(nas.read().await.unwrap_err(), TOO_OFTEN);
+        assert_eq!(times.lock().unwrap().0, 5);
     }
 
     #[tokio::test]
@@ -1593,7 +1701,7 @@ pub(super) mod tests {
         assert_eq!(nas.make_key("Crawlspace").await, Ok(key.clone()));
         assert!(matches!(Secret::typed(&format!(" {key}\n")), Secret::Key(k) if k == key));
         assert!(matches!(Secret::typed("7-short"), Secret::Password(_)));
-        let with = |p: &str| Nas { secret: Secret::Password(p.into()), address: nas.address.clone(), user: "admin".into(), pins: Arc::default(), plain: true };
+        let with = |p: &str| Nas { secret: Secret::Password(p.into()), address: nas.address.clone(), user: "admin".into(), pins: Arc::default(), plain: true, idle: Arc::default() };
         assert!(with("wrong").make_key("x").await.unwrap_err().contains("user name and password"));
         assert!(with("two").make_key("x").await.unwrap_err().contains("API key"));
         let away = Nas { address: "127.0.0.1:1".into(), ..with("x") };
