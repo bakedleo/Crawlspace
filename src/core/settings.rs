@@ -50,6 +50,19 @@ pub struct Server {
     pub address: String,
 }
 
+/// A TrueNAS that is connected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Truenas {
+    pub address: String,
+    pub user: String,
+    /// Its API key, encrypted, base64.
+    pub key_enc: String,
+    /// The app made the key, so it takes it back when the connection is removed.
+    pub key_ours: bool,
+    pub fingerprint: String,
+}
+
 /// A share of a NAS that some server mounts, to pick it for the next one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -101,6 +114,7 @@ pub struct Settings {
     pub first_ips: std::collections::BTreeMap<String, Option<std::net::Ipv4Addr>>,
     /// Optional, for the reservations and DNS names of new machines.
     pub unifi: Option<Unifi>,
+    pub truenas: Vec<Truenas>,
     /// What every new Ubuntu server gets.
     pub setup: Setup,
     pub appearance: Appearance,

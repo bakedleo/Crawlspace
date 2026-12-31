@@ -5,6 +5,8 @@ import { Machines, MachinesPage, PanelWindow } from "machines.slint";
 import { UbuntuPage, Servers } from "ubuntu.slint";
 import { UbuntuPage } from "ubuntu.slint";
 export { Servers, ServerRow, ShareRow, DifferenceRow } from "ubuntu.slint";
+import { Shares, SharesPage, NasRow, DatasetRow, MountRow, ChangeRow, FoundRow } from "shares.slint";
+export { Shares, NasRow, DatasetRow, MountRow, ChangeRow, FoundRow }
 import { GeneralPage, FirstIp } from "general.slint";
 export { FirstIp } from "general.slint";
 import { ConnectionsPage, ConnectionRow, LeftoverRow } from "connections.slint";
@@ -218,7 +220,7 @@ component AboutPage inherits Page {
                 alignment: center;
                 spacing: 2px;
                 Text { text: "Crawlspace " + root.version; color: Look.text; font-size: 16px; font-weight: 600; }
-                Text { text: "Looks after your Proxmox machines and Ubuntu servers. Talks only to your own servers. No cloud, no telemetry."; wrap: word-wrap; color: Look.text-dim; font-size: 12px; }
+                Text { text: "Looks after your Proxmox machines, Ubuntu servers and TrueNAS shares. Talks only to your own servers. No cloud, no telemetry."; wrap: word-wrap; color: Look.text-dim; font-size: 12px; }
                 Text { text: "Copyright © 2026 Zehner Software and contributors"; wrap: word-wrap; color: Look.text-dim; font-size: 12px; }
             }
             Mid { Button { text: "Source Code"; clicked => { root.open-link("https://github.com/bakedleo/Crawlspace"); } } }
@@ -231,7 +233,7 @@ component AboutPage inherits Page {
     SectionTitle { text: "Credits"; }
     CreditCard { slint-logo: true; title: "Slint"; description: "By its developers. Draws the windows of this app"; link: "https://slint.dev"; open(to) => { root.open-link(to); } }
     Rectangle { height: 2px; }
-    Hint { text: "Crawlspace is not made or endorsed by Proxmox Server Solutions or Canonical. Proxmox and Ubuntu are their trademarks."; }
+    Hint { text: "Crawlspace is not made or endorsed by Proxmox Server Solutions, Canonical or iXsystems. Proxmox, Ubuntu and TrueNAS are their trademarks."; }
 }
 
 export component MainWindow inherits Window {
@@ -243,7 +245,7 @@ export component MainWindow inherits Window {
     min-width: 780px;
     min-height: 480px;
     background: Look.page;
-    // 0 machines, 1 SSH keys, 2 connections, 3 general, 4 appearance, 5 about, 6 Ubuntu servers
+    // 0 machines, 1 SSH keys, 2 connections, 3 general, 4 appearance, 5 about, 6 Ubuntu servers, 7 shares
     in-out property <int> page;
     in property <bool> demo;
     // the machine that is open on the first page
@@ -363,6 +365,7 @@ export component MainWindow inherits Window {
                 }
                 NavItem { icon: Ic.desktop; text: "Virtual Machines"; selected: root.page == 0; clicked => { root.page = 0; } }
                 NavItem { icon: Ic.server; text: "Ubuntu Servers"; selected: root.page == 6; clicked => { root.page = 6; } }
+                NavItem { icon: Ic.share; text: "Shares"; selected: root.page == 7; clicked => { root.page = 7; } }
                 NavItem { icon: Ic.key; text: "SSH Keys"; selected: root.page == 1; clicked => { root.page = 1; } }
                 NavItem { icon: Ic.plug; text: "Connections"; selected: root.page == 2; clicked => { root.page = 2; } }
                 NavItem { icon: Ic.gear; text: "General"; selected: root.page == 3; clicked => { root.page = 3; } }
@@ -372,7 +375,7 @@ export component MainWindow inherits Window {
                 HorizontalLayout {
                     padding-left: 8px;
                     padding-right: 8px;
-                    Hint { text: root.demo ? "Demo with made-up servers. Nothing is saved." : root.page == 2 ? "A connection changes when you press Save." : "Changes are saved as you make them."; color: Look.text-faint; }
+                    Hint { text: root.demo ? "Demo with made-up servers. Nothing is saved." : root.page == 2 ? "A connection changes when you press Save." : root.page == 7 ? "Shares change when you press Apply." : "Changes are saved as you make them."; color: Look.text-faint; }
                 }
             }
         }
@@ -471,6 +474,7 @@ export component MainWindow inherits Window {
                 user-edited => { root.ssh-user-edited(); }
                 keys => { root.page = 1; }
             }
+            if root.page == 7: SharesPage { connections => { root.page = 2; } }
             if root.page == 5: AboutPage { version: root.version; open-link(to) => { root.open-link(to); } open-logs => { root.open-logs(); } }
         }
     }

@@ -27,6 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 mod care;
 mod entry;
 mod import;
+mod nas;
 mod tidy;
 
 /// Everything that can happen.
@@ -52,6 +53,7 @@ pub enum Cmd {
     Number(String, u32),
     NumberChecked(String, String, bool),
     Entry(entry::Done),
+    Nas(nas::Done),
     /// The addresses of hosts, by Place::key.
     Own(Vec<(String, std::net::Ipv4Addr)>),
     /// What an address that was typed for a new machine belongs to.
@@ -76,6 +78,7 @@ pub enum Cmd {
 pub enum Click {
     Act(String, u32, i32),
     Entry(entry::Click),
+    Nas(nas::Click),
     HostSsh(String),
     Ssh(String, u32),
     Desktop(String, u32),
@@ -208,6 +211,7 @@ struct App {
     /// The machine that the user is asked about, and its entry for UniFi.
     fix: Option<(String, u32, Option<entry::Before>)>,
     tidy: tidy::Tidy,
+    nas: nas::All,
     /// By connection: whether the server lets the app set processor affinity.
     affinity: HashMap<String, bool>,
     /// The connections whose token the server refuses.
@@ -271,6 +275,7 @@ impl App {
             own_asked: HashMap::new(),
             fix: None,
             tidy: Default::default(),
+            nas: Default::default(),
             affinity: HashMap::new(),
             bad_token: vec![],
             care: HashMap::new(),
@@ -301,6 +306,7 @@ impl App {
             }
             app.connect_unifi();
         }
+        app.connect_nas();
         app
     }
 
@@ -898,7 +904,8 @@ impl App {
         let Some(run) = self.runs.get(&self.making_on) else { return };
         let client = run.client.clone();
         let unifi = self.unifi.as_ref().map(|(_, u)| u.clone());
-        self.rt.spawn(make(m, client, Arc::new(sys::WindowsSsh), unifi, |m| push(Cmd::Making(Box::new(m)))));
+        let nas = self.nas.list.values().map(|o| o.client.clone()).collect();
+        self.rt.spawn(make(m, client, Arc::new(sys::WindowsSsh), unifi, nas, |m| push(Cmd::Making(Box::new(m)))));
     }
 
     fn show_making(&self) {
@@ -1172,6 +1179,9 @@ impl App {
             return ssh::target(&self.settings.ssh_user, &self.settings.servers.get(vmid as usize)?.address);
         }
         let m = self.hosts.iter().find(|h| h.id == id)?.machine(vmid)?;
+        if m.is_nas() {
+            return ssh::target(&self.nas_user(m.address()?), m.address()?);
+        }
         ssh::target(&self.settings.ssh_user, m.address()?)
     }
 
@@ -1430,6 +1440,7 @@ impl App {
                 }
             }
             Cmd::Entry(d) => self.on_entry(d),
+            Cmd::Nas(d) => self.on_nas(d),
             Cmd::IpChecked(ip, taken) => {
                 if let Some(w) = self.new.as_ref().filter(|w| w.get_ip().trim() == ip) {
                     w.set_ip_bad(taken.is_some());
@@ -1487,6 +1498,7 @@ impl App {
         match c {
             Click::Act(id, vmid, a) => self.act(id, vmid, a),
             Click::Entry(c) => self.on_entry_click(c),
+            Click::Nas(c) => self.on_nas_click(c),
             Click::HostSsh(name) => self.open_host(&name),
             Click::Ssh(id, vmid) => self.open_ssh(&id, vmid),
             Click::Desktop(id, vmid) => self.open_desktop(&id, vmid),
@@ -1521,7 +1533,12 @@ impl App {
             Click::PageShown(page) => {
                 match page {
                     1 => self.check_keys(),
+                    7 => {
+                        self.read_nas();
+                        self.check_servers(false);
+                    }
                     2 => {
+                        self.read_nas();
                         self.check_unifi();
                         for id in self.settings.connections.iter().map(|c| c.id.clone()).collect::<Vec<_>>() {
                             self.check_affinity(&id);
@@ -1856,6 +1873,7 @@ fn wire_main(w: &MainWindow) {
     w.on_copy_command(|token| click(Click::CopyCommand(token)));
     w.on_add_connection(|| click(Click::Add));
     care::wire(w);
+    nas::wire(w);
     tidy::wire_main(w);
     w.on_save_unifi(|| click(Click::SaveUnifi));
     w.on_remove_unifi(|| click(Click::RemoveUnifi));

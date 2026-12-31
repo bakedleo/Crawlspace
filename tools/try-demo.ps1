@@ -97,6 +97,10 @@ try {
   Start-Sleep 6
   if ([System.Windows.Forms.Clipboard]::ContainsText()) { throw "the private key is still in the clipboard" }
   Press "Connections"
+  Press "Connect Another TrueNAS"
+  [void](Find "Use nas-2.home.arpa")
+  Shot "6-connect-truenas"
+  Press "Cancel"
   Shot "6-connections"
   Press "Edit Attic"            # opens on the saved values
   Press "Replace Token"
@@ -124,6 +128,29 @@ try {
   Press "Mount"
   [void](Find "/mnt/photos" 40)
   Shot "6-ubuntu-server-open"
+  Press "Shares"
+  Press "SMB for archive"       # the switch only plans it
+  [void](Find "Share It by SMB")
+  Press "Apply"
+  [void](Find "The shares of /mnt/tank/archive are changed." 40)
+  Press "OK"
+  Press "NFS for videos"        # off: the server lets go of it first
+  [void](Find "Take It Off media-server")
+  Shot "6-shares-open"
+  Press "Apply"
+  [void](Find "The shares of /mnt/tank/videos are changed." 60)
+  Press "OK"
+  Press "NFS for videos"
+  [void](Find "Share It by NFS")
+  Press "Cancel"
+  Press "Set Up SSH to truenas.home.arpa"
+  [void](Find "Open SSH to truenas.home.arpa")
+  Press "OK"
+  Press "New Dataset on truenas.home.arpa"
+  Fill "Name of the Dataset" "music"
+  Press "Create the Dataset"
+  [void](Find "SMB for music")
+  Shot "6-shares"
   Press "Virtual Machines"
   Press "New Virtual Machine"
   Start-Sleep 1

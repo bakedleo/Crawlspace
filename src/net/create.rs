@@ -4,6 +4,7 @@
 use crate::core::create::{image_file, image_url, ranges, setup_script, Plan, Step, System, NO_PACKAGES, RESTART, WRONG_MACHINE};
 use crate::core::ubuntu::{add, fstab_script, why, Change, Share};
 use crate::core::ssh;
+use crate::net::nas::Nas;
 use crate::net::proxmox::{Client, Error};
 use crate::net::unifi::{Fault, How, Reservation, Unifi};
 use reqwest::Method;
@@ -62,7 +63,7 @@ impl Making {
 }
 
 /// Carries out the steps that are left, and reports after each change.
-pub async fn make(mut m: Making, client: Arc<Client>, shell: Arc<dyn Ssh>, unifi: Option<Arc<Unifi>>, report: impl Fn(Making)) {
+pub async fn make(mut m: Making, client: Arc<Client>, shell: Arc<dyn Ssh>, unifi: Option<Arc<Unifi>>, nas: Vec<Arc<Nas>>, report: impl Fn(Making)) {
     m.failed = None;
     report(m.clone());
     let steps = m.plan.steps();
@@ -73,7 +74,7 @@ pub async fn make(mut m: Making, client: Arc<Client>, shell: Arc<dyn Ssh>, unifi
     }
     while m.done < steps.len() {
         let step = steps[m.done];
-        match run(&mut m, step, &client, &shell, unifi.as_deref()).await {
+        match run(&mut m, step, &client, &shell, unifi.as_deref(), &nas).await {
             Ok(()) => m.done += 1,
             Err(why) => {
                 m.failed = Some(why);
@@ -103,7 +104,7 @@ fn told(step: Step, e: Error) -> String {
     }
 }
 
-async fn run(m: &mut Making, step: Step, client: &Client, shell: &Arc<dyn Ssh>, unifi: Option<&Unifi>) -> Result<(), String> {
+async fn run(m: &mut Making, step: Step, client: &Client, shell: &Arc<dyn Ssh>, unifi: Option<&Unifi>, nas: &[Arc<Nas>]) -> Result<(), String> {
     let plan = m.plan.clone();
     let node = plan.node.as_str();
     let proxmox = |e: Error| told(step, e);
@@ -210,6 +211,14 @@ async fn run(m: &mut Making, step: Step, client: &Client, shell: &Arc<dyn Ssh>, 
             let target = target(&plan)?;
             m.no_shares.clear();
             for s in &plan.shares {
+                // (of a TrueNAS that is connected here, the machine gets the right to change files)
+                let known = nas.iter().find(|n| n.host().eq_ignore_ascii_case(&s.server)).filter(|_| !s.read_only);
+                if let Some(Err(why)) = match known {
+                    Some(n) => Some(n.allow(&s.path, &plan.dns).await),
+                    None => None,
+                } {
+                    m.no_shares.push(format!("{}: This machine may only read it. {why}", s.name));
+                }
                 if let Err(why) = mount(shell, &target, s).await {
                     m.no_shares.push(format!("{}: {why}", s.name));
                 }
@@ -339,7 +348,7 @@ mod tests {
     /// Does one step, as `make` would.
     async fn step(m: &mut Making, s: Step, c: &Client, shell: &Arc<Shell>) -> Result<(), String> {
         let shell: Arc<dyn Ssh> = shell.clone();
-        run(m, s, c, &shell, None).await
+        run(m, s, c, &shell, None, &[]).await
     }
 
     #[tokio::test]
@@ -381,11 +390,11 @@ mod tests {
         *shell.code.lock().unwrap() = 1;
         m.done = m.plan.steps().iter().position(|s| *s == Step::SetUp).unwrap();
         let last = Mutex::new(m.clone());
-        make(m, c.clone(), shell.clone(), None, |m| *last.lock().unwrap() = m).await;
+        make(m, c.clone(), shell.clone(), None, vec![], |m| *last.lock().unwrap() = m).await;
         let m = last.lock().unwrap().clone();
         assert!(m.failed.as_ref().unwrap().contains("did not finish") && !m.finished());
         *shell.code.lock().unwrap() = 0;
-        make(m, c, shell, None, |m| *last.lock().unwrap() = m).await;
+        make(m, c, shell, None, vec![], |m| *last.lock().unwrap() = m).await;
         assert!(last.lock().unwrap().finished());
         // the machine was made once
         assert_eq!(asked.lock().unwrap().iter().filter(|a| a.starts_with("POST /nodes/pve/qemu vmid")).count(), 1);
@@ -398,7 +407,7 @@ mod tests {
         *shell.code.lock().unwrap() = 255;
         let iso = Making { plan: Plan { system: System::Iso("local:iso/x.iso".into()), ..plan() }, ..making() };
         let last = Mutex::new(iso.clone());
-        make(iso, c, shell.clone(), None, |m| *last.lock().unwrap() = m).await;
+        make(iso, c, shell.clone(), None, vec![], |m| *last.lock().unwrap() = m).await;
         let m = last.lock().unwrap().clone();
         assert!(m.finished() && m.no_affinity.as_ref().unwrap().contains("Copy the command"));
         *shell.code.lock().unwrap() = 0;
@@ -428,12 +437,12 @@ mod tests {
         m.plan = Plan { unifi: true, ip: "10.0.0.23".into(), ..plan() };
         assert_eq!(m.plan.steps()[1], Step::Reserve);
         let (u, asked) = crate::net::unifi::tests::gateway(99, true).await;
-        assert_eq!(run(&mut m, Step::Reserve, &c, &shell, Some(&u)).await, Ok(()));
+        assert_eq!(run(&mut m, Step::Reserve, &c, &shell, Some(&u), &[]).await, Ok(()));
         assert_eq!((&m.by_hand, asked.lock().unwrap().len()), (&None, 3));
         // the address of another device stops it before the machine is made
         m.plan = Plan { mac: "BC:24:11:00:00:0A".into(), ip: "10.0.0.20".into(), ..m.plan };
-        assert!(run(&mut m, Step::Reserve, &c, &shell, Some(&u)).await.unwrap_err().contains("belongs to"));
-        assert_eq!(run(&mut m, Step::Reserve, &c, &shell, None).await, Ok(()));
+        assert!(run(&mut m, Step::Reserve, &c, &shell, Some(&u), &[]).await.unwrap_err().contains("belongs to"));
+        assert_eq!(run(&mut m, Step::Reserve, &c, &shell, None, &[]).await, Ok(()));
         assert!(m.by_hand.is_some());
     }
 

@@ -96,6 +96,42 @@ fn servers(g: &Servers) {
     g.set_opened("attic/101".into());
 }
 
+/// A made-up TrueNAS, with a dataset that is about to be shared.
+fn truenas(g: &Shares, name: &str) {
+    use crawlspace::core::nas::{changes, demo, Wish};
+    let r = demo();
+    let row = view::nas_row("truenas.home.arpa", Some(&r), "", false, |d| if d.name() == "videos" { 2 } else { 0 });
+    view::nas(g, vec![NasRow { ssh: "Set Up SSH".into(), ..row }]);
+    let d = &r.datasets[2];
+    let w = Wish { smb: true, nfs: true, writers: vec!["media-server.home.arpa".into()], network: "192.168.1.0/24".into(), owner: Some(("media".into(), "media".into())), ..Default::default() };
+    let row = |(t, d): (String, String)| ChangeRow { title: t.into(), details: d.into() };
+    let mut rows: Vec<ChangeRow> = changes(&r, d, &w).unwrap().iter().map(|c| row(c.text())).collect();
+    rows.push(row(("Mount It on media-server".into(), "At /mnt/audio, read and change, now and at each start".into())));
+    g.set_changes(ModelRc::new(VecModel::from(rows)));
+    g.set_smb(true);
+    g.set_nfs(true);
+    g.set_network(w.network.as_str().into());
+    g.set_new_network(true);
+    g.set_owners(view::strings(["The User on the Server", "alex", "media"].into_iter()));
+    g.set_owner(2);
+    let server = |n: &str, d: &str, how| MountRow { name: n.into(), details: d.into(), how };
+    g.set_servers(ModelRc::new(VecModel::from(vec![server("media-server", "VM 101 on pve", 2), server("web", "Not checked, so Crawlspace does not know what it mounts", 0)])));
+    g.set_opened("truenas.home.arpa/tank/audio".into());
+    if name == "shares-small" {
+        g.set_new_on("truenas.home.arpa".into());
+        g.set_parents(view::strings(["tank"].into_iter()));
+        g.set_notice("The shares of /mnt/tank/videos are changed.".into());
+    }
+    if name == "connect-truenas" {
+        g.set_adding(true);
+        g.set_user("truenas_admin".into());
+        g.set_address("nas-2.home.arpa".into());
+        g.set_found_text("These look like a TrueNAS by their names. Nothing is sent to one before you press Save and Connect.".into());
+        let found = |a: &str, d: &str, good| FoundRow { address: a.into(), details: d.into(), good };
+        g.set_found(ModelRc::new(VecModel::from(vec![found("nas-2.home.arpa", "vm-truenas-2, VM 110 on pve", true), found("", "vm-truenas-1, VM 108 on pve. Give it one on the Virtual Machines page with Set IP and DNS Name", false)])));
+    }
+}
+
 fn main() {
     slint::platform::set_platform(Box::new(Paper(Instant::now()))).unwrap();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -133,6 +169,10 @@ fn main() {
             ("about", 5, &hosts, "", 0, 1040, 760),
             ("ubuntu-servers", 6, &hosts, "", 0, 1040, 1300),
             ("ubuntu-small", 6, &hosts, "", 0, 780, 1300),
+            ("shares", 7, &hosts, "", 0, 1040, 1250),
+            ("shares-small", 7, &hosts, "", 0, 780, 1100),
+            ("shares-none", 7, &hosts, "", 0, 1040, 500),
+            ("connect-truenas", 2, &hosts, "", 0, 1040, 1400),
             ("small", 0, &hosts, "attic/101", 0, 780, 480),
         ] {
             let w = MainWindow::new().unwrap();
@@ -157,6 +197,9 @@ fn main() {
             w.set_pattern_hint(view::pattern_hint(&pattern).into());
             view::unifi(&w, (name == "connections").then_some("unifi.home.arpa"), Some(&Ok(())));
             servers(&w.global::<Servers>());
+            if name != "shares-none" {
+                truenas(&w.global::<Shares>(), name);
+            }
             view::appearance_lists(&w);
             view::appearance(&w, &Default::default());
             w.set_demo(true);

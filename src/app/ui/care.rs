@@ -19,23 +19,33 @@ pub struct Care {
     problem: String,
 }
 
+impl Care {
+    pub fn report(&self) -> Option<&Report> {
+        self.report.as_ref()
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.busy.is_some()
+    }
+}
+
 pub enum News {
     Busy(String),
     Done(Job, Result<(), String>, Option<Box<Report>>),
 }
 
 /// A server on the page: where it comes from, its name, and user@host.
-struct One {
-    id: String,
-    vmid: u32,
-    name: String,
-    target: String,
+pub struct One {
+    pub id: String,
+    pub vmid: u32,
+    pub name: String,
+    pub target: String,
     /// Which machine it is, or empty.
-    place: String,
+    pub place: String,
 }
 
 impl App {
-    fn servers(&self) -> Vec<One> {
+    pub fn servers(&self) -> Vec<One> {
         let mut out = vec![];
         for h in machines::shown(&self.hosts) {
             for m in h.reading.machines.iter().filter(|m| m.can_ssh() && m.is_ubuntu() && !m.is_nas()) {
@@ -181,7 +191,7 @@ impl App {
     }
 
     pub fn on_care(&mut self, target: String, news: News) {
-        let c = self.care.entry(target).or_default();
+        let c = self.care.entry(target.clone()).or_default();
         match news {
             News::Busy(s) => c.busy = Some(s),
             News::Done(job, done, report) => {
@@ -206,6 +216,7 @@ impl App {
                 if job == Job::Update {
                     self.next_update(done.is_ok());
                 }
+                self.server_done(&target, &done);
             }
         }
         self.show_servers();
@@ -300,7 +311,12 @@ impl App {
 
     /// The shares to pick from: the ones used before, and those that the checked servers have.
     pub fn show_shares(&self, w: &NewWindow) {
-        let mut all = self.settings.shares.clone();
+        let mut all = self.nas_shares();
+        for s in &self.settings.shares {
+            if !all.iter().any(|o| o.server == s.server && o.path == s.path) {
+                all.push(s.clone());
+            }
+        }
         for m in self.care.values().filter_map(|c| c.report.as_ref()).flat_map(|r| &r.mounts).filter(|m| m.kind.starts_with("nfs")) {
             let (Some((server, path)), Some(name)) = (m.source.split_once(':'), m.target.strip_prefix("/mnt/")) else { continue };
             let s = Share { server: server.to_lowercase(), path: path.replace(r"\040", " ").trim_end_matches('/').into(), name: name.trim_end_matches('/').into(), read_only: true };

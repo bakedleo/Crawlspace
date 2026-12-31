@@ -1,10 +1,11 @@
 //! What the windows show, made from what the app knows. No Windows calls here: examples/pictures.rs
 //! draws the same windows into picture files.
 
-use crate::{ConnectionRow, FirstIp, HostRow, IconTile, Look, MachineRow, Machines, MainWindow, NewWindow, StepRow};
+use crate::{ConnectionRow, DatasetRow, NasRow, Shares, FirstIp, HostRow, IconTile, Look, MachineRow, Machines, MainWindow, NewWindow, StepRow};
 use crawlspace::core::appearance::{Appearance, Palette, ThemeMode};
 use crawlspace::core::icon::{icon_style, render_icon, IconStyle, ICONS};
 use crawlspace::core::create::{Place, Plan, Setup, Step, System};
+use crawlspace::core::nas::{Dataset, Reading};
 use crawlspace::core::pattern::Pattern;
 use crawlspace::core::machines::{overview, same_as, shown, size, Dot, Host, Link, Part, Progress};
 use crawlspace::net::create::Making;
@@ -165,6 +166,67 @@ pub fn unifi(w: &MainWindow, address: Option<&str>, state: Option<&Result<(), St
     };
     let details = address.map(|a| format!("Gateway {a}")).unwrap_or_default();
     w.set_unifi(ConnectionRow { problem: if address.is_some() { problem } else { "" }.into(), details: details.into(), state: dot as i32, state_text: text.into(), ..Default::default() });
+}
+
+/// A TrueNAS with its datasets. `mounted` says on how many servers one is.
+pub fn nas_row(address: &str, r: Option<&Reading>, problem: &str, busy: bool, mounted: impl Fn(&Dataset) -> usize) -> NasRow {
+    let (dot, text) = match r {
+        _ if !problem.is_empty() => (Dot::Problem, "Not connected"),
+        _ if busy => (Dot::Busy, if r.is_some() { "Working…" } else { "Connecting…" }),
+        None => (Dot::Busy, "Connecting…"),
+        Some(_) => (Dot::Good, "Connected"),
+    };
+    let row = |r: &Reading, d: &Dataset| {
+        let mut details = format!("{}, {}", d.id, size(d.used));
+        if d.locked {
+            details += ". Locked";
+        }
+        match mounted(d) {
+            0 => {}
+            1 => details += ". Mounted on 1 server",
+            n => details += &format!(". Mounted on {n} servers"),
+        }
+        if r.is_nfs(d) && r.access(d).is_none() {
+            details += ". Its NFS shares were made in another way, so they are changed in TrueNAS";
+        }
+        let inside = r.inside(d);
+        if !inside.is_empty() {
+            details += &format!(". Folders in it are shared too: {}", inside.join(", "));
+        }
+        DatasetRow { id: d.id.as_str().into(), name: d.name().into(), details: details.into(), smb: r.smb_of(d).is_some_and(|s| s.enabled), nfs: r.is_nfs(d), locked: d.locked || d.path.is_empty() }
+    };
+    let datasets: Vec<DatasetRow> = r.map(|r| r.datasets.iter().map(|d| row(r, d)).collect()).unwrap_or_default();
+    NasRow {
+        address: address.into(),
+        details: r.map_or("TrueNAS".into(), |r| format!("TrueNAS {}{}", r.version, if r.datasets.is_empty() { ". It has no dataset yet" } else { "" })).into(),
+        state: dot as i32,
+        state_text: text.into(),
+        problem: problem.into(),
+        busy,
+        ssh: SharedString::new(),
+        datasets: ModelRc::new(VecModel::from(datasets)),
+    }
+}
+
+/// The same rows stay in place, so that a switch or a text box is not lost.
+pub fn nas(g: &Shares, rows: Vec<NasRow>) {
+    let old = g.get_rows();
+    let same = old.row_count() == rows.len() && old.iter().zip(&rows).all(|(a, b)| a.address == b.address && a.datasets.iter().map(|d| d.id).eq(b.datasets.iter().map(|d| d.id)));
+    if !same {
+        return g.set_rows(ModelRc::new(VecModel::from(rows)));
+    }
+    for (i, new) in rows.into_iter().enumerate() {
+        let was = old.row_data(i).unwrap();
+        for (k, d) in new.datasets.iter().enumerate() {
+            if was.datasets.row_data(k).as_ref() != Some(&d) {
+                was.datasets.set_row_data(k, d);
+            }
+        }
+        let new = NasRow { datasets: was.datasets.clone(), ..new };
+        if new != was {
+            old.set_row_data(i, new);
+        }
+    }
 }
 
 /// Shows what the names look like.

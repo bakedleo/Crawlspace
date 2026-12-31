@@ -1,0 +1,293 @@
+// The page of the shares: the datasets of each TrueNAS with SMB and NFS, and the servers that
+// mount them. And the part of the Connections page where a TrueNAS is connected.
+import { Button, ComboBox, LineEdit, Switch } from "std-widgets.slint";
+import { Look, Icon, Ic, IconButton, Page, Gap, Mid, State, Card, Hint, SectionTitle, SettingCard, RowCard } from "shared.slint";
+
+export struct DatasetRow { id: string, name: string, details: string, smb: bool, nfs: bool, locked: bool }
+export struct NasRow {
+    address: string, details: string, state: int, state-text: string, problem: string, busy: bool,
+    // "Set Up SSH", "Open SSH" or ""
+    ssh: string,
+    datasets: [DatasetRow],
+}
+// how is 0 not at all, 1 read only, 2 read and change
+export struct MountRow { name: string, details: string, how: int }
+export struct ChangeRow { title: string, details: string }
+// a name in DNS that could be a TrueNAS. address is "" when it has none yet
+export struct FoundRow { address: string, details: string, good: bool }
+
+export global Shares {
+    in property <[NasRow]> rows;
+    // the opened dataset, as "address/id", and what the user picked for it
+    in property <string> opened;
+    in-out property <bool> smb;
+    in-out property <bool> nfs;
+    // 0 the network may read, 1 also change
+    in-out property <int> all-write;
+    in-out property <string> network;
+    in property <bool> new-network;
+    in-out property <int> owner;
+    in property <[string]> owners;
+    in property <[MountRow]> servers;
+    in property <[ChangeRow]> changes;
+    in property <string> message;
+    in property <string> notice;
+    in property <bool> notice-bad;
+    callback open(string, string);
+    callback switch-smb(string, string, bool);
+    callback switch-nfs(string, string, bool);
+    callback edited();
+    callback server-how(int, int);
+    callback apply();
+    callback cancel();
+    callback refresh();
+    callback ssh(string);
+    callback close-notice();
+    // a new dataset: the TrueNAS it is for, or ""
+    in-out property <string> new-on;
+    in property <[string]> parents;
+    in-out property <int> parent;
+    in-out property <string> new-name;
+    in-out property <int> kind;
+    in property <string> new-message;
+    callback new-dataset(string);
+    callback make-dataset();
+    // connecting one
+    in property <[FoundRow]> found;
+    in property <string> found-text;
+    in-out property <bool> adding;
+    in-out property <string> address;
+    in-out property <string> user;
+    in-out property <string> password;
+    in property <string> connect-message;
+    in property <bool> connecting;
+    callback look();
+    callback connect();
+    callback remove(string);
+}
+
+// A switch that follows what the app says.
+component Follow inherits Mid {
+    in property <bool> on;
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback switched(bool);
+    changed on => { s.checked = root.on; }
+    init => { s.checked = root.on; }
+    s := Switch { accessible-label: root.label; enabled: root.enabled; toggled => { root.switched(self.checked); } }
+}
+
+component DatasetCard inherits Card {
+    in property <string> nas;
+    in property <DatasetRow> d;
+    in property <bool> busy;
+    property <bool> open: Shares.opened == root.nas + "/" + root.d.id;
+    VerticalLayout {
+        HorizontalLayout {
+            padding: 12px;
+            padding-left: 18px;
+            padding-right: 18px;
+            spacing: 14px;
+            Mid { Icon { text: Ic.storage; width: 20px; font-size: 18px; } }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 2px;
+                Text { text: root.d.name; font-size: 14px; color: Look.text; overflow: elide; }
+                Text { text: root.d.details; font-size: 12px; color: Look.text-dim; wrap: word-wrap; }
+            }
+            Follow { width: 60px; label: "SMB for " + root.d.name; enabled: !root.d.locked && !root.busy; on: root.open ? Shares.smb : root.d.smb; switched(on) => { Shares.switch-smb(root.nas, root.d.id, on); } }
+            Follow { width: 60px; label: "NFS for " + root.d.name; enabled: !root.d.locked && !root.busy; on: root.open ? Shares.nfs : root.d.nfs; switched(on) => { Shares.switch-nfs(root.nas, root.d.id, on); } }
+            Mid { IconButton {
+                icon: root.open ? Ic.up : Ic.down;
+                label: (root.open ? "Fewer options for " : "More options for ") + root.d.name;
+                clicked => { if (root.open) { Shares.cancel(); } else { Shares.open(root.nas, root.d.id); } }
+            } }
+        }
+        if root.open: Rectangle { height: 1px; background: Look.card-border; }
+        if root.open: VerticalLayout {
+            padding: 14px;
+            padding-left: 52px;
+            padding-right: 18px;
+            spacing: 10px;
+            if Shares.nfs: SectionTitle { text: "NFS"; }
+            if Shares.nfs && Shares.new-network: HorizontalLayout {
+                spacing: 12px;
+                Text { text: "Only for the network"; horizontal-stretch: 1; font-size: 14px; color: Look.text; vertical-alignment: center; }
+                LineEdit { width: 240px; accessible-label: "Network"; placeholder-text: "192.168.1.0/24"; text <=> Shares.network; edited => { Shares.edited(); } }
+            }
+            if Shares.nfs: HorizontalLayout {
+                spacing: 12px;
+                Text { text: Shares.new-network || Shares.network == "" ? "Every server in the network" : "Every server in " + Shares.network; horizontal-stretch: 1; font-size: 14px; color: Look.text; vertical-alignment: center; }
+                ComboBox { width: 240px; accessible-label: "Every Server"; model: ["May Read", "May Read and Change"]; current-index <=> Shares.all-write; selected => { Shares.edited(); } }
+            }
+            if Shares.nfs: HorizontalLayout {
+                spacing: 12px;
+                Text { text: "Files written by NFS belong to"; horizontal-stretch: 1; font-size: 14px; color: Look.text; vertical-alignment: center; }
+                ComboBox { width: 240px; accessible-label: "Files Belong To"; model: Shares.owners; current-index <=> Shares.owner; selected => { Shares.edited(); } }
+            }
+            if Shares.nfs && Shares.servers.length > 0: SectionTitle { text: "Mount at /mnt/" + root.d.name + " On"; }
+            if Shares.nfs: VerticalLayout {
+                spacing: 8px;
+                for s[i] in Shares.servers: HorizontalLayout {
+                    spacing: 12px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        Text { text: s.name; font-size: 14px; color: Look.text; overflow: elide; }
+                        if s.details != "": Text { text: s.details; font-size: 12px; color: Look.text-dim; wrap: word-wrap; }
+                    }
+                    ComboBox { width: 240px; accessible-label: root.d.name + " on " + s.name; model: ["Not Mounted", "Read Only", "Read and Change"]; current-index: s.how; selected => { Shares.server-how(i, self.current-index); } }
+                }
+            }
+            if Shares.changes.length > 0: SectionTitle { text: "What Will Change"; }
+            if Shares.changes.length > 0: VerticalLayout {
+                spacing: 8px;
+                for c[i] in Shares.changes: HorizontalLayout {
+                    spacing: 12px;
+                    Mid { Rectangle { width: 24px; height: 24px; border-radius: 12px; background: Look.nav-hover; Text { text: i + 1; font-size: 12px; color: Look.text; } } }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        Text { text: c.title; font-size: 14px; color: Look.text; wrap: word-wrap; }
+                        if c.details != "": Text { text: c.details; font-size: 12px; color: Look.text-dim; wrap: word-wrap; }
+                    }
+                }
+            }
+            if Shares.changes.length == 0 && Shares.message == "": Hint { text: Shares.smb || Shares.nfs ? "Pick something else above to change it." : "Not shared. Switch on SMB for Windows PCs, NFS for Ubuntu servers, or both."; }
+            if Shares.message != "": Text { text: Shares.message; font-size: 12px; color: Look.bad; wrap: word-wrap; }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                Button { text: "Cancel"; clicked => { Shares.cancel(); } }
+                Button { text: "Apply"; primary: true; enabled: Shares.changes.length > 0 && Shares.message == "" && !root.busy; clicked => { Shares.apply(); } }
+            }
+        }
+    }
+}
+
+component NewDataset inherits Card {
+    VerticalLayout {
+        padding: 18px;
+        spacing: 10px;
+        SectionTitle { text: "New Dataset"; }
+        HorizontalLayout {
+            spacing: 8px;
+            ComboBox { width: 150px; accessible-label: "Inside"; model: Shares.parents; current-index <=> Shares.parent; }
+            LineEdit { horizontal-stretch: 1; accessible-label: "Name of the Dataset"; placeholder-text: "Name"; text <=> Shares.new-name; }
+            ComboBox { width: 130px; accessible-label: "Made For"; model: ["SMB and NFS", "SMB", "NFS"]; current-index <=> Shares.kind; }
+        }
+        Hint { text: "What it is made for sets its kind of permissions, and with SMB that upper and lower case count as the same. Share it with the switches afterwards."; }
+        if Shares.new-message != "": Text { text: Shares.new-message; font-size: 12px; color: Look.bad; wrap: word-wrap; }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Button { text: "Create"; accessible-label: "Create the Dataset"; primary: true; clicked => { Shares.make-dataset(); } }
+            Button { text: "Cancel"; clicked => { Shares.new-on = ""; } }
+        }
+    }
+}
+
+export component SharesPage inherits Page {
+    callback connections();
+    title: "Shares";
+    if Shares.rows.length == 0: Card {
+        HorizontalLayout {
+            padding: 18px;
+            spacing: 14px;
+            Icon { text: Ic.storage; width: 20px; font-size: 18px; }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 2px;
+                Text { text: "No TrueNAS Yet"; font-size: 14px; color: Look.text; }
+                Hint { text: "Connect one, and its datasets appear here to share by SMB and NFS."; }
+            }
+            Mid { Button { text: "Connect TrueNAS"; primary: true; clicked => { root.connections(); } } }
+        }
+    }
+    if Shares.notice != "": Card {
+        HorizontalLayout {
+            padding: 14px;
+            padding-left: 18px;
+            spacing: 14px;
+            Mid { Icon { text: Ic.info; width: 20px; font-size: 18px; } }
+            Text { horizontal-stretch: 1; text: Shares.notice; font-size: 14px; color: Shares.notice-bad ? Look.bad : Look.text; vertical-alignment: center; wrap: word-wrap; }
+            Mid { Button { text: "OK"; clicked => { Shares.close-notice(); } } }
+        }
+    }
+    for n[i] in Shares.rows: VerticalLayout {
+        spacing: 6px;
+        if i > 0: Gap { }
+        HorizontalLayout {
+            spacing: 8px;
+            SectionTitle { text: n.address; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+            if i == 0: Button { text: "Refresh"; clicked => { Shares.refresh(); } }
+            if n.ssh != "": Button { text: n.ssh; accessible-label: n.ssh + " to " + n.address; enabled: !n.busy; clicked => { Shares.ssh(n.address); } }
+            if n.datasets.length > 0 || n.state == 0: Button { text: "New Dataset"; accessible-label: "New Dataset on " + n.address; enabled: !n.busy; clicked => { Shares.new-dataset(n.address); } }
+        }
+        HorizontalLayout {
+            spacing: 14px;
+            padding-right: 18px;
+            Hint { horizontal-stretch: 1; text: n.problem != "" ? n.problem : n.details; color: n.problem != "" ? Look.bad : Look.text-dim; }
+            if n.datasets.length > 0: Text { width: 60px; text: "SMB"; font-size: 12px; color: Look.text-dim; }
+            if n.datasets.length > 0: Text { width: 60px; text: "NFS"; font-size: 12px; color: Look.text-dim; }
+            if n.datasets.length > 0: Rectangle { width: 34px; }
+        }
+        if Shares.new-on == n.address: NewDataset { }
+        for d in n.datasets: DatasetCard { nas: n.address; d: d; busy: n.busy; }
+    }
+}
+
+// On the Connections page.
+export component NasConnections inherits VerticalLayout {
+    property <string> removing;
+    spacing: 6px;
+    SectionTitle { text: "TrueNAS (Optional)"; }
+    Hint { text: "For SMB and NFS shares. It needs TrueNAS 25.04 or later."; }
+    for n in Shares.rows: VerticalLayout {
+        spacing: 6px;
+        RowCard {
+            icon: Ic.storage;
+            title: n.address;
+            sub: n.details;
+            state: n.state;
+            state-text: root.removing == n.address ? "" : n.state-text;
+            state-width: 116px;
+            if root.removing != n.address: Mid { Button { text: "Remove"; accessible-label: "Remove " + n.address; clicked => { root.removing = n.address; } } }
+            if root.removing == n.address: Text { text: "Take it off this list?"; color: Look.text; vertical-alignment: center; }
+            if root.removing == n.address: Mid { Button { text: "Yes, Remove"; clicked => { root.removing = ""; Shares.remove(n.address); } } }
+            if root.removing == n.address: Mid { Button { text: "Keep"; clicked => { root.removing = ""; } } }
+        }
+        if n.problem != "": Text { text: n.problem; font-size: 12px; color: Look.bad; wrap: word-wrap; }
+    }
+    if !Shares.adding: HorizontalLayout {
+        padding-top: 4px;
+        alignment: start;
+        Button { text: Shares.rows.length > 0 ? "Connect Another TrueNAS" : "Connect TrueNAS"; clicked => { Shares.adding = true; Shares.look(); } }
+    }
+    if Shares.adding && Shares.found-text != "": Hint { text: Shares.found-text; }
+    if Shares.adding: VerticalLayout {
+        spacing: 6px;
+        for f in Shares.found: RowCard {
+            icon: Ic.storage;
+            title: f.address != "" ? f.address : "No DNS Name";
+            sub: f.details;
+            state: f.good ? 0 : 3;
+            state-text: f.address == "" ? "" : f.good ? "TrueNAS" : "No answer";
+            state-width: 100px;
+            if f.address != "": Mid { Button { text: Shares.address == f.address ? "Picked" : "Use"; accessible-label: "Use " + f.address; primary: Shares.address == f.address; clicked => { Shares.address = f.address; } } }
+        }
+        SettingCard { icon: Ic.globe; title: "DNS Name"; description: "Pick one above, or type it"; control-width: 300px; fill: true; LineEdit { accessible-label: "DNS Name of the TrueNAS"; placeholder-text: "truenas.lan"; text <=> Shares.address; } }
+        SettingCard { icon: Ic.person; title: "User"; description: "The one you sign in with on its web page"; control-width: 300px; fill: true; LineEdit { accessible-label: "TrueNAS User"; placeholder-text: "truenas_admin"; text <=> Shares.user; } }
+        SettingCard { icon: Ic.key; title: "Password"; description: "Used once, to make an API key on the TrueNAS. The key is kept encrypted on this PC, the password is not. You can also paste an API key"; control-width: 300px; fill: true; LineEdit { accessible-label: "TrueNAS Password"; input-type: password; text <=> Shares.password; accepted => { Shares.connect(); } } }
+        if Shares.connect-message != "": Text { text: Shares.connect-message; color: Look.bad; wrap: word-wrap; }
+        HorizontalLayout {
+            padding-top: 4px;
+            spacing: 8px;
+            alignment: start;
+            Button { text: Shares.connecting ? "Connecting…" : "Save and Connect"; accessible-label: "Connect This TrueNAS"; primary: true; enabled: !Shares.connecting; clicked => { Shares.connect(); } }
+            Button { text: "Cancel"; clicked => { Shares.password = ""; Shares.adding = false; } }
+        }
+    }
+}

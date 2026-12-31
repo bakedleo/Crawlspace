@@ -6,6 +6,7 @@ pub mod core {
     pub mod icon;
     pub mod keys;
     pub mod machines;
+    pub mod nas;
     pub mod pattern;
     pub mod settings;
     pub mod ssh;
@@ -15,6 +16,7 @@ pub mod core {
 pub mod net {
     pub mod create;
     pub mod names;
+    pub mod nas;
     pub mod proxmox;
     pub mod remove;
     pub mod tls;

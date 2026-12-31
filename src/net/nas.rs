@@ -1,0 +1,544 @@
+//! TrueNAS Scale, through the API of its own web page: JSON-RPC in a web socket. It signs in anew
+//! for each job, so that nothing is asked twice when a connection is lost half way.
+
+use crate::core::nas::{changes, has_key, Change, Dataset, Nfs, Person, Reading, Smb, Wish};
+use crate::net::tls::{pinned_config, PinState};
+use futures_util::{SinkExt, StreamExt};
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_tungstenite::tungstenite::{self, Message};
+use tokio_tungstenite::WebSocketStream;
+
+trait Line: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Line for T {}
+
+/// How to sign in.
+#[derive(Clone)]
+pub enum Secret {
+    Password(String),
+    Key(String),
+}
+
+impl Secret {
+    /// A key of TrueNAS is a number, a dash and 64 letters and digits.
+    pub fn typed(t: &str) -> Secret {
+        let t = t.trim();
+        let key = t.split_once('-').is_some_and(|(n, k)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) && k.len() == 64 && k.chars().all(|c| c.is_ascii_alphanumeric()));
+        if key {
+            Secret::Key(t.into())
+        } else {
+            Secret::Password(t.into())
+        }
+    }
+}
+
+pub struct Nas {
+    /// Host or host:port.
+    address: String,
+    user: String,
+    secret: Secret,
+    pins: Arc<Mutex<PinState>>,
+    /// Without TLS, for the tests.
+    plain: bool,
+}
+
+/// A connection that is signed in.
+pub struct Session {
+    socket: WebSocketStream<Box<dyn Line>>,
+    last: u64,
+}
+
+type Said<T> = Result<T, String>;
+
+/// Asks without signing in whether a TrueNAS answers at this name. Nothing is sent to it but the
+/// request.
+pub async fn is_there(address: &str) -> bool {
+    let http = reqwest::Client::builder().use_preconfigured_tls((*pinned_config(Arc::default())).clone()).no_proxy().timeout(Duration::from_secs(6)).redirect(reqwest::redirect::Policy::none()).build().expect("http client");
+    match http.get(format!("https://{address}/api/versions")).send().await {
+        Ok(a) if a.status().is_success() => a.json::<Vec<String>>().await.is_ok_and(|v| v.iter().any(|v| v.starts_with('v'))),
+        _ => false,
+    }
+}
+
+impl Nas {
+    pub fn new(address: &str, user: &str, secret: Secret, pins: Arc<Mutex<PinState>>) -> Nas {
+        Nas { address: address.into(), user: user.into(), secret, pins, plain: false }
+    }
+
+    async fn line(&self) -> Said<Box<dyn Line>> {
+        let (host, port) = self.address.split_once(':').map_or((self.address.as_str(), 443), |(h, p)| (h, p.parse().unwrap_or(443)));
+        let tcp = tokio::time::timeout(Duration::from_secs(6), tokio::net::TcpStream::connect((host, port))).await;
+        let Ok(Ok(tcp)) = tcp else { return Err(format!("{host} does not answer.")) };
+        if self.plain {
+            return Ok(Box::new(tcp));
+        }
+        self.pins.lock().unwrap().changed = false;
+        let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|_| "This DNS name does not look right.".to_string())?;
+        let tls = tokio_rustls::TlsConnector::from(pinned_config(self.pins.clone())).connect(name, tcp);
+        match tokio::time::timeout(Duration::from_secs(10), tls).await {
+            Ok(Ok(t)) => Ok(Box::new(t)),
+            _ if self.pins.lock().unwrap().changed => Err("The certificate of the TrueNAS has changed. If you expected that, remove the connection and add it again.".into()),
+            other => {
+                log::info!("TrueNAS: no TLS: {:?}", other.map(|r| r.err().map(|e| e.to_string())));
+                Err(format!("{host} does not answer as a TrueNAS."))
+            }
+        }
+    }
+
+    /// Connects and signs in.
+    pub async fn open(&self) -> Said<Session> {
+        let line = self.line().await?;
+        let host = &self.address;
+        let url = format!("{}://{host}/api/current", if self.plain { "ws" } else { "wss" });
+        let joined = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::client_async(url, line)).await;
+        let socket = match joined {
+            Ok(Ok((s, _))) => s,
+            Ok(Err(tungstenite::Error::Http(a))) => {
+                log::info!("TrueNAS: {} for the web socket", a.status());
+                return Err("This is not a TrueNAS that Crawlspace can use. It needs TrueNAS 25.04 or later.".into());
+            }
+            _ => return Err(format!("{host} does not answer as a TrueNAS.")),
+        };
+        let mut s = Session { socket, last: 0 };
+        let form = match &self.secret {
+            Secret::Password(p) => json!({ "mechanism": "PASSWORD_PLAIN", "username": self.user, "password": p }),
+            Secret::Key(k) => json!({ "mechanism": "API_KEY_PLAIN", "username": self.user, "api_key": k }),
+        };
+        let said = s.call("auth.login_ex", json!([form])).await?;
+        match (said["response_type"].as_str().unwrap_or_default(), &self.secret) {
+            ("SUCCESS", _) => Ok(s),
+            ("OTP_REQUIRED", _) => Err("This user signs in with a second factor. Make an API key for it on the web page of the TrueNAS, and paste that here in place of the password.".into()),
+            ("AUTH_ERR" | "EXPIRED", Secret::Password(_)) => Err("The TrueNAS does not take this user name and password.".into()),
+            ("AUTH_ERR" | "EXPIRED", Secret::Key(_)) => Err("The TrueNAS does not take the key of Crawlspace any more. Remove the connection and add it again.".into()),
+            (other, _) => {
+                log::warn!("TrueNAS: sign-in: {other}");
+                Err("The TrueNAS wants to sign in in a way that Crawlspace does not know.".into())
+            }
+        }
+    }
+
+    /// Makes a key for the app, so that the password need not be kept.
+    pub async fn make_key(&self, name: &str) -> Said<String> {
+        if let Secret::Key(k) = &self.secret {
+            self.open().await?;
+            return Ok(k.clone());
+        }
+        let mut s = self.open().await?;
+        let made = s.call("api_key.create", json!([{ "name": name, "username": self.user }])).await?;
+        made["key"].as_str().map(String::from).ok_or_else(|| "The TrueNAS did not give a key.".into())
+    }
+
+    pub async fn read(&self) -> Said<Reading> {
+        self.open().await?.read(&self.user).await
+    }
+
+    /// Host, without a port.
+    pub fn host(&self) -> &str {
+        self.address.split(':').next().unwrap_or_default()
+    }
+
+    /// Takes back the key that the app made for itself.
+    pub async fn drop_key(&self) {
+        let Secret::Key(k) = &self.secret else { return };
+        let Some(id) = k.split('-').next().and_then(|n| n.parse::<i64>().ok()) else { return };
+        if let Ok(mut s) = self.open().await {
+            // (the connection ends with the key, so the answer may not come)
+            let _ = s.call("api_key.delete", json!([id])).await;
+        }
+    }
+
+    pub async fn make_dataset(&self, id: &str, kind: &str) -> (Said<()>, Option<Reading>) {
+        let made = async {
+            let mut s = self.open().await?;
+            s.call("pool.dataset.create", json!([{ "name": id, "type": "FILESYSTEM", "share_type": kind }])).await
+        };
+        (made.await.map(|_| ()), self.read().await.ok())
+    }
+
+    /// Lets one more server change the files of a dataset that is shared by NFS.
+    pub async fn allow(&self, path: &str, server: &str) -> Said<()> {
+        let r = self.read().await?;
+        let path = path.trim_end_matches('/');
+        let Some(d) = r.datasets.iter().find(|d| d.path == path) else { return Err("The TrueNAS has no dataset there.".into()) };
+        let mut w = Wish::of(&r, d);
+        if !w.nfs {
+            return Err("The TrueNAS does not share it by NFS any more.".into());
+        }
+        if w.all_write || w.writers.iter().any(|h| h.eq_ignore_ascii_case(server)) {
+            return Ok(());
+        }
+        w.writers.push(server.to_lowercase());
+        // (what else could be put right there is not what was asked for)
+        let all: Vec<Change> = changes(&r, d, &w)?.into_iter().filter(|c| matches!(c, Change::MakeNfs(_) | Change::SetNfs(_))).collect();
+        self.change(&all).await.0
+    }
+
+    /// Whether this user may write there. None: the TrueNAS does not say.
+    pub async fn may_write(&self, user: &str, path: &str) -> Option<bool> {
+        self.open().await.ok()?.call("filesystem.can_access_as_user", json!([user, path, { "read": true, "write": true, "execute": true }])).await.ok()?.as_bool()
+    }
+
+    /// Puts the key of this PC on the user that this signs in as, beside the ones that are there,
+    /// and turns SSH on. Its settings and sudo stay as they are.
+    pub async fn set_up_ssh(&self, key: &str) -> (Said<()>, Option<Reading>) {
+        let work = async {
+            let mut s = self.open().await?;
+            let user = s.rows::<Row>("user.query", json!([[["username", "=", self.user]]])).await?.into_iter().next().ok_or("The TrueNAS does not know this user.")?;
+            let old = user.sshpubkey.unwrap_or_default();
+            if !has_key(&old, key) {
+                let all = format!("{}\n{}", old.trim_end(), key.trim());
+                s.call("user.update", json!([user.id, { "sshpubkey": all.trim() }])).await?;
+            }
+            s.run("ssh").await
+        };
+        (work.await, self.read().await.ok())
+    }
+
+    /// Does the changes one after another and reads what there is then. Says why it stopped, if
+    /// it did.
+    pub async fn change(&self, all: &[Change]) -> (Said<()>, Option<Reading>) {
+        let mut s = match self.open().await {
+            Ok(s) => s,
+            Err(e) => return (Err(e), None),
+        };
+        let mut done = Ok(());
+        for c in all {
+            if let Err(e) = s.change(c).await {
+                log::warn!("TrueNAS: {}: {e}", c.text().0);
+                done = Err(format!("{}: {e}", c.text().0));
+                break;
+            }
+        }
+        // (after a problem, too: some of it may be done)
+        let now = match s.read(&self.user).await {
+            Ok(r) => Some(r),
+            Err(_) => self.read().await.ok(),
+        };
+        (done, now)
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Row {
+    id: Value,
+    r#type: String,
+    mountpoint: Option<String>,
+    locked: Option<bool>,
+    used: Value,
+    service: String,
+    state: String,
+    username: String,
+    group: Value,
+    builtin: bool,
+    error: Option<String>,
+    sshpubkey: Option<String>,
+}
+
+impl Session {
+    async fn call(&mut self, method: &str, params: Value) -> Said<Value> {
+        const LOST: &str = "The connection to the TrueNAS was lost.";
+        self.last += 1;
+        let ask = json!({ "jsonrpc": "2.0", "id": self.last, "method": method, "params": params }).to_string();
+        let work = async {
+            self.socket.send(Message::text(ask)).await.map_err(|_| LOST.to_string())?;
+            loop {
+                let text = match self.socket.next().await {
+                    Some(Ok(Message::Text(t))) => t,
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => return Err(LOST.to_string()),
+                    Some(Ok(_)) => continue,
+                };
+                let mut v: Value = serde_json::from_str(&text).map_err(|_| "The TrueNAS sent an answer that Crawlspace does not understand.".to_string())?;
+                // (it also tells about jobs and changes on its own)
+                if v["id"].as_u64() != Some(self.last) {
+                    continue;
+                }
+                if v.get("error").is_some_and(|e| !e.is_null()) {
+                    log::info!("TrueNAS: {method}: {} {}", v["error"]["code"], v["error"]["data"]["errname"]);
+                    return Err(reason(&v["error"]));
+                }
+                return Ok(v["result"].take());
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), work).await.map_err(|_| format!("The TrueNAS did not finish {method} in time."))?
+    }
+
+    async fn rows<T: DeserializeOwned>(&mut self, method: &str, params: Value) -> Said<Vec<T>> {
+        let v = self.call(method, params).await?;
+        serde_json::from_value(v).map_err(|e| {
+            log::warn!("TrueNAS: {method}: {e}");
+            "The TrueNAS sent an answer that Crawlspace does not understand.".into()
+        })
+    }
+
+    async fn read(&mut self, user: &str) -> Said<Reading> {
+        let info = self.call("system.info", json!([])).await?;
+        let version = info["version"].as_str().unwrap_or_default().trim_start_matches("TrueNAS-").trim_start_matches("SCALE-").to_string();
+        let all: Vec<Dataset> = self
+            .rows::<Row>("pool.dataset.query", json!([[["type", "=", "FILESYSTEM"]], { "extra": { "flat": true, "retrieve_user_props": false } }]))
+            .await?
+            .into_iter()
+            .map(|r| Dataset {
+                id: r.id.as_str().unwrap_or_default().into(),
+                path: r.mountpoint.filter(|m| m.starts_with("/mnt/")).unwrap_or_default().trim_end_matches('/').into(),
+                used: r.used["parsed"].as_u64().or_else(|| r.used["rawvalue"].as_str()?.parse().ok()).unwrap_or(0),
+                locked: r.locked == Some(true),
+            })
+            .collect();
+        let mut pools: Vec<String> = all.iter().filter(|d| !d.id.contains('/') && d.id != "boot-pool" && !d.locked).map(|d| d.id.clone()).collect();
+        pools.sort();
+        pools.dedup();
+        let mut datasets: Vec<Dataset> = all.into_iter().filter(Dataset::is_ours).collect();
+        datasets.sort_by(|a, b| a.id.cmp(&b.id));
+        datasets.dedup_by(|a, b| a.id == b.id);
+        let smb = self.rows::<Smb>("sharing.smb.query", json!([])).await?;
+        let nfs = self.rows::<Nfs>("sharing.nfs.query", json!([])).await?;
+        let on = self.rows::<Row>("service.query", json!([])).await?.into_iter().filter(|s| s.state == "RUNNING").map(|s| s.service).collect();
+        let users = self.rows::<Row>("user.query", json!([[["local", "=", true]]])).await?;
+        let keys = users.iter().find(|u| u.username == user).and_then(|u| u.sshpubkey.clone()).unwrap_or_default();
+        let mut people: Vec<Person> = users
+            .into_iter()
+            .filter(|u| !u.builtin || u.username == "root" || u.username == "apps")
+            .filter_map(|u| Some(Person { id: u.id.as_i64()?, group: u.group["bsdgrp_group"].as_str().unwrap_or_default().into(), name: u.username }))
+            .collect();
+        people.sort_by_key(|p| p.name.to_lowercase());
+        Ok(Reading { version, datasets, smb, nfs, on, people, pools, keys })
+    }
+
+    async fn change(&mut self, c: &Change) -> Said<()> {
+        // (the kind of an SMB share is written down in its options once more)
+        let kind = |p: &str| json!({ "purpose": p, "options": { "purpose": p } });
+        match c {
+            Change::MakeSmb { name, path, purpose } => {
+                let mut form = kind(purpose);
+                form["name"] = json!(name);
+                form["path"] = json!(path);
+                self.call("sharing.smb.create", json!([form])).await
+            }
+            Change::EnableSmb(id) => self.call("sharing.smb.update", json!([id, { "enabled": true }])).await,
+            Change::Purpose(id, p) => self.call("sharing.smb.update", json!([id, kind(p)])).await,
+            Change::DropSmb(id) => self.call("sharing.smb.delete", json!([id])).await,
+            Change::MakeNfs(s) => self.call("sharing.nfs.create", json!([form(s, true)])).await,
+            Change::SetNfs(s) => self.call("sharing.nfs.update", json!([s.id, form(s, false)])).await,
+            Change::DropNfs(id) => self.call("sharing.nfs.delete", json!([id])).await,
+            Change::Run(service) => return self.run(service).await,
+        }
+        .map(|_| ())
+    }
+
+    /// Starts a service, now and at each start.
+    async fn run(&mut self, service: &str) -> Said<()> {
+        self.call("service.update", json!([service, { "enable": true }])).await?;
+        let job = self.call("service.control", json!(["START", service, { "silent": false }])).await?;
+        self.wait(job).await
+    }
+
+    async fn wait(&mut self, job: Value) -> Said<()> {
+        for _ in 0..120 {
+            let row = self.rows::<Row>("core.get_jobs", json!([[["id", "=", job]]])).await?.into_iter().next();
+            match row.as_ref().map(|r| r.state.as_str()) {
+                Some("SUCCESS") => return Ok(()),
+                Some("FAILED" | "ABORTED") => return Err(row.and_then(|r| r.error).map(|e| plain(&e)).unwrap_or_else(|| "The TrueNAS could not do it.".into())),
+                _ => tokio::time::sleep(Duration::from_millis(500)).await,
+            }
+        }
+        Err("The TrueNAS did not finish in time.".into())
+    }
+}
+
+/// What an NFS share is made of. The path of one that is there stays.
+fn form(s: &Nfs, new: bool) -> Value {
+    let name = |n: &Option<String>| n.clone().filter(|n| !n.is_empty());
+    let mut v = json!({ "ro": s.ro, "networks": s.networks, "hosts": s.hosts, "mapall_user": name(&s.mapall_user), "mapall_group": name(&s.mapall_group), "maproot_user": name(&s.maproot_user) });
+    if s.maproot_user.is_none() {
+        v["maproot_group"] = Value::Null;
+    }
+    if new {
+        v["path"] = json!(s.path);
+        v["enabled"] = json!(true);
+    }
+    v
+}
+
+/// "[EINVAL] sharingnfs_create.hosts: Unable to resolve" without the names of the fields.
+fn plain(text: &str) -> String {
+    let t = text.trim();
+    let t = if t.starts_with('[') { t.split_once("] ").map_or(t, |(_, r)| r) } else { t };
+    let t = t.split_once(": ").filter(|(f, _)| !f.contains(' ') && f.contains(['.', '_'])).map_or(t, |(_, r)| r);
+    let t = t.trim_start_matches("ERROR - ").trim();
+    if t.is_empty() || t.ends_with(['.', '!', '?']) {
+        t.into()
+    } else {
+        format!("{t}.")
+    }
+}
+
+/// Why the TrueNAS refused something, in its own words.
+fn reason(e: &Value) -> String {
+    if e["code"].as_i64() == Some(-32000) {
+        return "The TrueNAS is asked too much at once. Try again in a minute.".into();
+    }
+    let d = &e["data"];
+    if d["errname"] == "EACCES" || d["errname"] == "EPERM" {
+        return "This user may not do that on the TrueNAS. Use one with full rights, such as truenas_admin.".into();
+    }
+    let all: Vec<String> = d["extra"].as_array().into_iter().flatten().filter_map(|x| x.get(1)?.as_str()).map(plain).collect();
+    if !all.is_empty() {
+        return all.join(" ");
+    }
+    let r = [&d["reason"], &e["message"]].into_iter().filter_map(|r| r.as_str()).find(|r| !r.trim().is_empty());
+    r.map(|r| plain(r.lines().next().unwrap_or(r))).unwrap_or_else(|| "The TrueNAS refused it.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::nas::{changes, Wish};
+
+    /// A made-up TrueNAS. It answers calls with `answer`: a result, or an error.
+    async fn server(answer: impl Fn(&str, &Value) -> Result<Value, Value> + Send + Sync + 'static) -> Nas {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = l.local_addr().unwrap().to_string();
+        let answer = Arc::new(answer);
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = l.accept().await {
+                let answer = answer.clone();
+                tokio::spawn(async move {
+                    let mut s = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                    while let Some(Ok(Message::Text(t))) = s.next().await {
+                        let v: Value = serde_json::from_str(&t).unwrap();
+                        let _ = s.send(Message::text(r#"{"jsonrpc":"2.0","method":"collection_update","params":{}}"#)).await;
+                        let mut a = json!({ "jsonrpc": "2.0", "id": v["id"] });
+                        match answer(v["method"].as_str().unwrap(), &v["params"]) {
+                            Ok(r) => a["result"] = r,
+                            Err(e) => a["error"] = e,
+                        }
+                        let _ = s.send(Message::text(a.to_string())).await;
+                    }
+                });
+            }
+        });
+        Nas { address, user: "admin".into(), secret: Secret::Password("secret".into()), pins: Arc::default(), plain: true }
+    }
+
+    fn there(method: &str) -> Value {
+        match method {
+            "auth.login_ex" => json!({ "response_type": "SUCCESS" }),
+            "system.info" => json!({ "version": "TrueNAS-25.10.1" }),
+            "pool.dataset.query" => json!([
+                { "id": "tank", "type": "FILESYSTEM", "mountpoint": "/mnt/tank", "used": { "parsed": 9 }, "locked": false },
+                { "id": "tank/music", "type": "FILESYSTEM", "mountpoint": "/mnt/tank/music", "used": { "parsed": 5, "rawvalue": "5" }, "locked": false },
+                { "id": "tank/secret", "type": "FILESYSTEM", "mountpoint": null, "used": { "rawvalue": "7" }, "locked": true },
+                { "id": "tank/.system", "type": "FILESYSTEM", "mountpoint": "legacy", "used": {}, "locked": false }]),
+            "sharing.smb.query" => json!([{ "id": 1, "name": "music", "path": "/mnt/tank/music", "purpose": "DEFAULT_SHARE", "enabled": true, "options": {} }]),
+            "sharing.nfs.query" => json!([]),
+            "service.query" => json!([{ "id": 4, "service": "cifs", "state": "RUNNING", "enable": true }, { "id": 9, "service": "nfs", "state": "STOPPED", "enable": false }]),
+            "user.query" => json!([{ "id": 70, "username": "media", "builtin": false, "group": { "bsdgrp_group": "media" } }, { "id": 2, "username": "daemon", "builtin": true, "group": {} }]),
+            other => panic!("{other}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_and_changes() {
+        let done: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+        let seen = done.clone();
+        let nas = server(move |method, p| {
+            Ok(match method {
+                "sharing.smb.update" | "sharing.nfs.create" | "service.update" => {
+                    seen.lock().unwrap().push((method.into(), p.clone()));
+                    json!({ "id": 5 })
+                }
+                "service.control" => json!(33),
+                "core.get_jobs" => {
+                    assert_eq!(p, &json!([[["id", "=", 33]]]));
+                    json!([{ "id": 33, "state": "SUCCESS", "error": null }])
+                }
+                m => there(m),
+            })
+        })
+        .await;
+        let r = nas.read().await.unwrap();
+        assert_eq!(r.version, "25.10.1");
+        assert_eq!(r.datasets.iter().map(|d| (d.name(), d.used, d.locked)).collect::<Vec<_>>(), [("music", 5, false), ("secret", 7, true)]);
+        assert_eq!((r.on.len(), r.people.len(), r.people[0].group.as_str()), (1, 1, "media"));
+        let w = Wish { smb: true, nfs: true, network: "192.168.1.0/24".into(), owner: Some(("media".into(), "media".into())), ..Default::default() };
+        let all = changes(&r, &r.datasets[0], &w).unwrap();
+        let (ok, now) = nas.change(&all).await;
+        assert_eq!(ok, Ok(()));
+        assert!(now.is_some());
+        let done = done.lock().unwrap();
+        assert_eq!(done[0], ("sharing.smb.update".into(), json!([1, { "purpose": "MULTIPROTOCOL_SHARE", "options": { "purpose": "MULTIPROTOCOL_SHARE" } }])));
+        assert_eq!(done[1].1[0]["networks"], json!(["192.168.1.0/24"]));
+        assert_eq!(done[1].1[0]["path"], "/mnt/tank/music");
+        assert_eq!(done[2], ("service.update".into(), json!(["nfs", { "enable": true }])));
+    }
+
+    #[tokio::test]
+    async fn sets_up_ssh_and_lets_a_server_write() {
+        let done: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+        let seen = done.clone();
+        let nas = server(move |method, p| {
+            Ok(match method {
+                "user.update" | "service.update" | "sharing.nfs.create" | "pool.dataset.create" => {
+                    seen.lock().unwrap().push((method.into(), p.clone()));
+                    json!({ "id": 5 })
+                }
+                "user.query" => json!([{ "id": 71, "username": "admin", "builtin": false, "sshpubkey": "ssh-rsa BBB other\n", "group": { "bsdgrp_group": "admin" } }]),
+                "service.control" => json!(33),
+                "core.get_jobs" => json!([{ "id": 33, "state": "SUCCESS", "error": null }]),
+                "sharing.nfs.query" => json!([{ "id": 3, "path": "/mnt/tank/music", "enabled": true, "ro": true, "networks": ["192.168.1.0/24"], "hosts": [], "maproot_user": null, "mapall_user": "media", "mapall_group": "media" }]),
+                m => there(m),
+            })
+        })
+        .await;
+        let (ok, r) = nas.set_up_ssh("ssh-ed25519 AAA me\n").await;
+        assert_eq!((ok, r.unwrap().pools), (Ok(()), vec!["tank".to_string()]));
+        assert_eq!(nas.set_up_ssh("ssh-rsa BBB me").await.0, Ok(()));
+        assert_eq!(nas.allow("/mnt/tank/music/", "Web.lan").await, Ok(()));
+        assert!(nas.allow("/mnt/tank/none", "web.lan").await.is_err());
+        assert_eq!(nas.make_dataset("tank/new", "SMB").await.0, Ok(()));
+        let done = done.lock().unwrap();
+        assert_eq!(done.iter().map(|d| d.0.as_str()).collect::<Vec<_>>(), ["user.update", "service.update", "service.update", "sharing.nfs.create", "pool.dataset.create"]);
+        assert_eq!(done[0].1, json!([71, { "sshpubkey": "ssh-rsa BBB other\nssh-ed25519 AAA me" }]));
+        assert_eq!((&done[3].1[0]["hosts"], &done[3].1[0]["ro"], &done[3].1[0]["mapall_user"]), (&json!(["web.lan"]), &json!(false), &json!("media")));
+    }
+
+    #[tokio::test]
+    async fn makes_its_own_key_and_tells_why_not() {
+        let key = format!("7-{}", "aB3d".repeat(16));
+        let k = key.clone();
+        let nas = server(move |method, p| match method {
+            "api_key.create" => {
+                assert_eq!(p[0], json!({ "name": "Crawlspace", "username": "admin" }));
+                Ok(json!({ "id": 7, "key": k }))
+            }
+            "auth.login_ex" if p[0]["password"] == "wrong" => Ok(json!({ "response_type": "AUTH_ERR" })),
+            "auth.login_ex" if p[0]["password"] == "two" => Ok(json!({ "response_type": "OTP_REQUIRED" })),
+            m => Ok(there(m)),
+        })
+        .await;
+        assert_eq!(nas.make_key("Crawlspace").await, Ok(key.clone()));
+        assert!(matches!(Secret::typed(&format!(" {key}\n")), Secret::Key(k) if k == key));
+        assert!(matches!(Secret::typed("7-short"), Secret::Password(_)));
+        let with = |p: &str| Nas { secret: Secret::Password(p.into()), address: nas.address.clone(), user: "admin".into(), pins: Arc::default(), plain: true };
+        assert!(with("wrong").make_key("x").await.unwrap_err().contains("user name and password"));
+        assert!(with("two").make_key("x").await.unwrap_err().contains("API key"));
+        let away = Nas { address: "127.0.0.1:1".into(), ..with("x") };
+        assert!(away.read().await.unwrap_err().contains("does not answer"));
+    }
+
+    #[test]
+    fn refusals_in_its_own_words() {
+        let e = json!({ "code": -32001, "message": "Method call error", "data": { "errname": "EINVAL", "reason": "[EINVAL] sharingnfs_create.hosts: Unable to resolve host 'x'\n",
+            "extra": [["sharingnfs_create.hosts", "Unable to resolve host 'x'", 22], ["sharingnfs_create.path", "ERROR - Export conflict.", 22]] } });
+        assert_eq!(reason(&e), "Unable to resolve host 'x'. Export conflict.");
+        assert_eq!(plain("[EFAULT] nfs_x.path: No such thing"), "No such thing.");
+        assert_eq!(plain("Share: this one"), "Share: this one.");
+        assert!(reason(&json!({ "code": -32001, "data": { "errname": "EACCES" } })).contains("may not"));
+        assert_eq!(reason(&json!({ "code": -1, "message": "Odd" })), "Odd.");
+    }
+}

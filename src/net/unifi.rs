@@ -428,6 +428,12 @@ impl Unifi {
         Ok(all.iter().flat_map(|a| &a.entries).filter(|e| macs.iter().any(|m| m.eq_ignore_ascii_case(&e.mac))).map(Entry::found).collect())
     }
 
+    /// The entries that have a DNS name.
+    pub async fn named(&self) -> Result<Vec<Found>, Fault> {
+        let all = self.read_all().await?;
+        Ok(all.iter().flat_map(|a| &a.entries).map(Entry::found).filter(|f| !f.dns.is_empty()).collect())
+    }
+
     /// The entries of devices that are not connected.
     pub async fn idle(&self) -> Result<Vec<Found>, Fault> {
         let all = self.read_all().await?;

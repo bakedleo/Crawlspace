@@ -6,6 +6,8 @@ A Windows tray app that looks after the virtual machines on your Proxmox servers
 
 - See the machines of one or more Proxmox servers, and start, shut down, restart or force them to stop
 - Open an SSH session in PowerShell with one click
+- Share the datasets of a TrueNAS (25.04 or later) by SMB and NFS, and mount them on the Ubuntu servers you pick
+- Set up SSH on the TrueNAS and open it with one click
 - Open Remote Desktop to a Windows machine with one click
 - Create an SSH key for the PC and put it on a server, where your user can then also use sudo without a password
 - Create a machine: pick its disk, memory, processors and the ones it runs on. Ubuntu gets your user, your key and the same standard setup every time; other systems start from an installer on the server
@@ -30,6 +32,8 @@ Creating Ubuntu machines also needs a storage that may hold system images: on th
 - You can import a private key of your own. It is kept in your `.ssh` folder under a new name, readable only by your Windows account, and nothing that is there is overwritten. With a passphrase it is kept without it, because Crawlspace signs in by itself.
 - Copy Private Key keeps the key out of the clipboard history and the cloud clipboard, and takes it out of the clipboard after a minute.
 - A server's certificate is remembered at first contact. If it changes, the app stops and says so.
+- Your TrueNAS password is used once, to make an API key on the TrueNAS. Crawlspace keeps only the key, encrypted for your Windows account, and deletes it on the TrueNAS when you remove the connection.
+- An NFS share gets two entries when some servers may change files and the others only read: one for the network, and one for those servers by their DNS names. TrueNAS looks up these names when a share changes.
 - Remote Desktop is Windows' own program. It asks for the password and can remember it; Crawlspace never sees it.
 - The app never sees the password of a server. When it puts a key there, you type the password into `ssh` and `sudo` themselves.
 

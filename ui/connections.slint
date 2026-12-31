@@ -1,6 +1,7 @@
 // The Connections page: the list, and a view of its own for adding a server and for editing one.
 import { Button, LineEdit } from "std-widgets.slint";
 import { Look, Icon, Ic, Page, Gap, Mid, Card, Hint, SectionTitle, SettingCard, RowCard } from "shared.slint";
+import { NasConnections } from "shares.slint";
 
 // todo: what the token or the server still lacks, or ""
 export struct ConnectionRow { id: string, name: string, details: string, state: int, state-text: string, problem: string, new-certificate: bool, todo: string, token-id: string, bad-token: bool }
@@ -155,6 +156,10 @@ export component ConnectionsPage inherits Page {
         if root.form == 2: Button { text: root.removing ? "Yes, Remove" : "Remove"; clicked => { if (root.removing) { root.remove(root.current.id); } else { root.removing = true; } } }
         if root.form == 2 && root.removing: Button { text: "Keep"; clicked => { root.removing = false; } }
     }
+
+    // ---- TrueNAS
+    if root.form == 0: Gap { }
+    if root.form == 0: NasConnections { }
 
     // ---- UniFi
     if root.form == 0: Gap { }
