@@ -53,7 +53,10 @@ function Press($name) {
   foreach ($w in $auto::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, $of)) {
     foreach ($e in $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $is)) {
       $pattern = $null
-      if ($e.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) { $pattern.Invoke() }
+      if ($e.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+        if (-not $e.Current.IsEnabled) { throw "cannot be pressed now: $name" }
+        $pattern.Invoke()
+      }
       elseif ($e.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) { $pattern.Toggle() }
       elseif ($e.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern)) { $pattern.Select() }
       else { continue }
@@ -218,10 +221,17 @@ try {
   Press "Open photos"
   Scroll "Crawlspace" -40 264
   Press "Back Up photos"
+  [void](Find "The dataset has 640 GB, and only 615 GB are free there.")
+  Press "Cancel"                # back to the dataset
+  Press "Back"
+  Scroll "Crawlspace" 40 264
+  Press "Open audio"
+  Scroll "Crawlspace" -40 264
+  Press "Back Up audio"
   Choose "Every Night At" "{DOWN}{ENTER}"
   Shot "6-backup-start"
   Press "Start the Backup"
-  [void](Find "photos is being copied to truenas-2.home.arpa now, and each night at 03:00 from now on. The first time takes a while.")
+  [void](Find "audio is being copied to truenas-2.home.arpa now, and each night at 03:00 from now on. The first time takes a while.")
   Press "OK"
   Scroll "Crawlspace" -40 264
   Shot "6-backup-copies"
