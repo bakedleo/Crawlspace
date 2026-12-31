@@ -100,6 +100,14 @@ function Scroll($title, $notches, $right = 14) {
   for ($n = 0; $n -lt [Math]::Abs($notches); $n++) { [W]::mouse_event(0x0800, 0, 0, 120 * [Math]::Sign($notches), [UIntPtr]::Zero); Start-Sleep -Milliseconds 50 }
   Start-Sleep -Milliseconds 500
 }
+# From the top of the page down to where something is in view, and a little further.
+function Reach($name) {
+  Scroll "Crawlspace" 40 264
+  for ($n = 0; $n -lt 30; $n++) {
+    try { [void](Find $name 1); Scroll "Crawlspace" -1 264; return } catch { Scroll "Crawlspace" -1 264 }
+  }
+  throw "nowhere on the page: $name"
+}
 try {
   Start-Sleep 3
   Shot "1-start"
@@ -169,12 +177,14 @@ try {
   Fill "Path on the NAS" "/mnt/tank/photos"
   Fill "Name on the Server" "photos"
   Press "Mount"
-  [void](Find "/mnt/photos" 40)
+  [void](Find "Mount a Share" 40)
+  Reach "/mnt/photos"
   Shot "6-ubuntu-server-share"
+  Reach "Change /mnt/old-nas"
   Press "Change /mnt/old-nas"
   Shot "6-ubuntu-server-change"
   Press "Cancel"
-  Scroll "Crawlspace" -40 264
+  Reach "Remove /mnt/old-nas"
   Press "Remove /mnt/old-nas"   # Crawlspace did not add it, so the question says that
   Shot "6-ubuntu-server-remove"
   Press "Remove"
@@ -184,7 +194,7 @@ try {
   Press "Upgrade"               # asked once more
   Gone "Upgrade media-server"
   [void](Find "Open Last Upgrade")
-  Scroll "Crawlspace" -40 264
+  Reach "Turn On packages.example.com/apt"
   Press "Turn On packages.example.com/apt"
   Gone "Turn On packages.example.com/apt"
   Shot "6-ubuntu-server-sources"
