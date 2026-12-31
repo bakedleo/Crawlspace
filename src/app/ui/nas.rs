@@ -225,6 +225,7 @@ pub enum Click {
     StartAdd(i32),
     PickAdd(i32, bool),
     Add,
+    UseUsual,
     StartReset(bool),
     Reset,
     PickAll(String, bool),
@@ -264,6 +265,7 @@ pub fn wire(w: &MainWindow) {
     g.on_start_add(move |what| send(Click::StartAdd(what)));
     g.on_pick_add(move |i, on| send(Click::PickAdd(i, on)));
     g.on_add(move || send(Click::Add));
+    g.on_use_usual(move || send(Click::UseUsual));
     g.on_start_reset(move |on| send(Click::StartReset(on)));
     g.on_reset(move || send(Click::Reset));
     g.on_pick_all(move |n, on| send(Click::PickAll(n.into(), on)));
@@ -548,13 +550,31 @@ impl App {
         let mut wish = base.clone();
         if !base.nfs {
             // like the other shares on it
-            wish.owner = r.nfs.iter().rev().find_map(|s| Some((s.mapall_user.clone().filter(|u| !u.is_empty())?, s.mapall_group.clone().unwrap_or_default()))).or_else(|| Some((shares::SERVERS.into(), shares::SERVERS.into())));
+            wish.owner = r.usual_owner();
         }
         // (for when it is opened to all)
         if base.all == Level::None && (!base.nfs || r.access(d).is_some()) {
             wish.network = self.usual_network(r);
         }
         Some(Edit { nas, id, read: base.clone(), base, start: wish.clone(), wish, servers: BTreeMap::new(), people: BTreeMap::new(), mend: false, plan: Plan::default() })
+    }
+
+    /// The open datasets that no person can open after a reset. With their names, in this order.
+    fn closed_after(&self, names: &[String]) -> Vec<String> {
+        self.nas.edits.iter().zip(names).filter(|(e, _)| self.dataset(&e.nas, &e.id).is_some_and(|(_, d)| self.levels(e, &d.path).iter().all(|l| l.2 == Level::None))).map(|(_, n)| n.clone()).collect()
+    }
+
+    /// Whom the last reset was for, if they are still there.
+    fn usual(&self) -> Vec<(String, Level)> {
+        let is_there = |name: &str| self.nas.edits.iter().any(|e| self.dataset(&e.nas, &e.id).is_some_and(|(_, d)| self.levels(e, &d.path).iter().any(|l| l.1 == name)));
+        self.settings.usual.iter().filter(|(n, _)| is_there(n)).map(|(n, l)| (n.clone(), Level::from_index(*l))).collect()
+    }
+
+    fn use_usual(&mut self) {
+        let many = self.nas.many.is_some();
+        for (name, level) in self.usual() {
+            self.person_how(name, level as i32 + many as i32);
+        }
     }
 
     /// Every dataset that can be picked.
@@ -859,7 +879,6 @@ impl App {
                     p.changes.extend(wish.grant(d));
                 }
             }
-            Err(why) if self.nas.many.is_some() && why.starts_with("Add the servers") => p.problem = format!("NFS would be on for {}, and no server has access to it. Add one, or pick Off for NFS.", d.name()),
             Err(why) => p.problem = why.into(),
         }
         match self.rights_of(e, d) {
@@ -1137,8 +1156,14 @@ impl App {
         g.set_message(self.nas.edits.iter().map(|e| e.plan.problem.as_str()).find(|p| !p.is_empty()).unwrap_or_default().into());
         // the reset
         g.set_reset_title(if many.is_some() { listed(&names) } else { d.name().into() }.into());
-        let closed: Vec<&str> = self.nas.edits.iter().zip(&names).filter(|(e, _)| self.dataset(&e.nas, &e.id).is_some_and(|(_, d)| self.levels(e, &d.path).iter().all(|l| l.2 == Level::None))).map(|(_, n)| n.as_str()).collect();
-        g.set_reset_nobody(accounts::nobody(&closed, total).into());
+        let closed = self.closed_after(&names);
+        g.set_reset_nobody(accounts::nobody(&closed.iter().map(String::as_str).collect::<Vec<_>>(), total).into());
+        let usual = self.usual();
+        let differs = usual.iter().any(|(n, l)| match many {
+            Some(m) => m.people.get(n) != Some(l),
+            None => self.levels(e, &d.path).iter().any(|k| k.1 == *n && k.2 != *l),
+        });
+        g.set_usual(if differs { accounts::who_can_open(&usual, if many.is_some() { "them" } else { "it" }) } else { String::new() }.into());
         g.set_reset_servers(if !self.nas.edits.iter().any(|e| e.wish.nfs) {
             String::new()
         } else if many.is_some() {
@@ -1304,10 +1329,31 @@ impl App {
         if !lost.is_empty() {
             return say(format!("Servers would lose {} by NFS, as the TrueNAS does not know their users. Open its page first, and press Take Over, or pick Automatic (servers) for Files Belong To under NFS Options.", listed(&lost)));
         }
+        // what comes of it, and whom it is for: that is offered the next time
         let names: Vec<String> = self.nas.edits.iter().map(|e| self.called(&e.nas, &e.id)).collect();
-        let names = listed(&names);
+        let closed = self.closed_after(&names);
+        let whom: Vec<(String, Level)> = match (&self.nas.many, self.nas.edits.first()) {
+            (Some(m), _) => m.people.iter().map(|(n, l)| (n.clone(), *l)).collect(),
+            (None, Some(e)) => self.dataset(&e.nas, &e.id).map(|(_, d)| self.levels(e, &d.path)).unwrap_or_default().into_iter().map(|(_, n, l)| (n, l)).collect(),
+            _ => vec![],
+        };
+        let whom: Vec<(String, Level)> = whom.into_iter().filter(|w| w.1 != Level::None).collect();
+        let what = if names.len() == 1 { "it" } else { "them" };
+        let mut said = format!("The permissions of {} are reset.", listed(&names));
+        if !whom.is_empty() {
+            said += &format!(" {}.", accounts::who_can_open(&whom, what));
+        }
+        if !closed.is_empty() {
+            said += &format!(" Nobody can open {} from Windows yet. Add people on the page of each.", if closed.len() == names.len() { what.to_string() } else { listed(&closed) });
+        }
+        said += " A snapshot from before is on the TrueNAS.";
+        if !whom.is_empty() {
+            self.settings.usual = whom.into_iter().map(|(n, l)| (n, l as i32)).collect();
+            self.save();
+        }
         self.nas.close();
-        self.do_deeds(each.into_iter().map(|(on, all)| (on, Deed::Several(all))).collect(), format!("The permissions of {names} are reset. TrueNAS has a snapshot from before, with crawlspace-before in its name."), paths);
+        self.do_deeds(each.into_iter().map(|(on, all)| (on, Deed::Several(all))).collect(), said, paths);
+        self.say_nas(&format!("Resetting the permissions of {}. Many files take a while. You can go on working here.", listed(&names)), false);
         self.show_nas();
     }
 
@@ -1706,6 +1752,7 @@ impl App {
                 }
             }
             Click::Add => self.add(),
+            Click::UseUsual => self.use_usual(),
             Click::StartReset(on) => self.start_reset(on),
             Click::Reset => self.reset(),
             Click::Select(on) => {
@@ -1968,9 +2015,9 @@ impl App {
         self.nas_shares().into_iter().filter(|s| self.mount_of(mounts, &s.server, &s.path).is_none()).map(|s| { let ro = reads(&s); (s, ro) }).collect()
     }
 
-    /// The datasets that are shared by NFS, for the list of a new machine.
+    /// The datasets that a server can mount. One without NFS gets it then, for that server.
     pub fn nas_shares(&self) -> Vec<crawlspace::core::settings::NasShare> {
-        let one = |a: &String, r: &Read| r.datasets.iter().filter(|d| r.is_nfs(d)).map(|d| crawlspace::core::settings::NasShare { server: host_of(a).to_lowercase(), path: d.path.clone(), name: d.name().into() }).collect::<Vec<_>>();
+        let one = |a: &String, r: &Read| r.datasets.iter().filter(|d| !d.locked && !d.path.is_empty()).map(|d| crawlspace::core::settings::NasShare { server: host_of(a).to_lowercase(), path: d.path.clone(), name: d.name().into() }).collect::<Vec<_>>();
         self.nas.list.iter().filter_map(|(a, o)| Some(one(a, o.reading.as_ref()?))).flatten().collect()
     }
 }

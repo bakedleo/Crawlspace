@@ -320,9 +320,10 @@ fn truenas(g: &Shares, name: &str) {
             g.set_opened("many".into());
             g.set_title("19 Datasets".into());
             g.set_reset_title("archive, audio, books and 16 more".into());
+            g.set_usual("alex can change them, sam can read them".into());
             g.set_reset_nobody(crawlspace::core::accounts::nobody(&["archive", "books", "music"], 19).into());
             g.set_reset_servers("They keep what they can do now".into());
-            g.set_people(list(vec![row_of(crawlspace::core::accounts::EVERYBODY, "Could open it until now. Left out, unless you pick something else", 1, 1), row_of("family", "Read and change in audio, photos, videos and 5 more", 1, 0), row_of("sam", "Added now. Gets it in all of them when you press Reset", 0, 2)]));
+            g.set_people(list(vec![row_of(crawlspace::core::accounts::EVERYBODY, "Could open it until now. Left out, unless you pick something else", 1, 1), row_of("family", "Read and change in audio, photos, videos and 5 more", 1, 0), row_of("sam", "Read only in photos", 0, 0)]));
         }
         "shares-select" => {
             g.set_selecting(true);

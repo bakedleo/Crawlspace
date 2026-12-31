@@ -205,7 +205,7 @@ component MountPage inherits Page {
     message: Servers.share-message;
     dirty: Servers.path != "" || Servers.name != "";
     note: "It is mounted now and at each start.";
-    SettingCard { icon: Ic.storage; title: "Share"; description: Servers.new-shares.length > 2 ? "What your TrueNAS servers share by NFS and this server does not have yet" : "No connected TrueNAS shares anything else by NFS. Turn it on for a dataset on the Shares page"; control-width: 340px; fill: true; ComboBox { accessible-label: "Share"; model: Servers.new-shares; current-index <=> Servers.new-share; selected => { Servers.picked-share(root.r.host, root.r.vmid); } } }
+    SettingCard { icon: Ic.storage; title: "Share"; description: Servers.new-shares.length > 2 ? "The datasets that this server does not have yet. If NFS is off for one, it is turned on for this server" : "No connected TrueNAS has a dataset that this server does not have yet"; control-width: 340px; fill: true; ComboBox { accessible-label: "Share"; model: Servers.new-shares; current-index <=> Servers.new-share; selected => { Servers.picked-share(root.r.host, root.r.vmid); } } }
     if Servers.typed: SettingCard { icon: Ic.server; title: "NAS"; description: "Its DNS name"; control-width: 300px; fill: true; LineEdit { accessible-label: "NAS"; placeholder-text: "truenas.home.arpa"; text <=> Servers.nas; } }
     if Servers.typed: SettingCard { icon: Ic.share; title: "Path on the NAS"; description: "Of its NFS share"; control-width: 300px; fill: true; LineEdit { accessible-label: "Path on the NAS"; placeholder-text: "/mnt/tank/videos"; text <=> Servers.path; } }
     SettingCard { icon: Ic.tag; title: "Name on the Server"; description: "Its folder in /mnt"; control-width: 300px; fill: true; LineEdit { accessible-label: "Name on the Server"; placeholder-text: "videos"; text <=> Servers.name; } }
@@ -228,7 +228,7 @@ component ChangePage inherits Page {
     Gap { }
     Heading { text: "Another Share for This Folder"; }
     Hint { text: "The folder on the server stays the same and shows the new share. No files are copied, and the old share stays as it is on its NAS. Restart the programs that use the folder afterwards."; }
-    SettingCard { icon: Ic.storage; title: "New Share"; description: Servers.choices.length > 1 ? "The datasets that your TrueNAS servers share by NFS" : "No connected TrueNAS shares anything else by NFS. Turn it on for a dataset on the Shares page"; control-width: 340px; fill: true; ComboBox { accessible-label: "New Share"; model: Servers.choices; current-index <=> Servers.choice; selected => { Servers.compare(root.r.host, root.r.vmid); } } }
+    SettingCard { icon: Ic.storage; title: "New Share"; description: Servers.choices.length > 1 ? "The datasets of your TrueNAS servers. If NFS is off for one, it is turned on for this server" : "No connected TrueNAS has another dataset"; control-width: 340px; fill: true; ComboBox { accessible-label: "New Share"; model: Servers.choices; current-index <=> Servers.choice; selected => { Servers.compare(root.r.host, root.r.vmid); } } }
     SettingCard { icon: Ic.lock; title: "Read Only"; description: "Off: Crawlspace also lets this server change files on the TrueNAS"; control-width: 80px; Switch { accessible-label: "Read Only"; checked <=> Servers.change-read-only; } }
     if Servers.compared != "": RowCard { icon: Servers.compared-bad ? Ic.info : Ic.check; title: "Old and New"; sub: Servers.compared; bad: Servers.compared-bad; }
     Gap { }

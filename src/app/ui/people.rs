@@ -371,8 +371,8 @@ impl App {
         if work.bad.is_empty() {
             self.say_nas(&work.said, false);
         } else {
-            let more = if work.good > 0 || work.resets.len() > 1 { " What is not named here is done." } else { "" };
-            self.say_nas(&format!("{}{more}", work.bad.join(" ")), true);
+            let more = if work.good > 0 || work.resets.len() > 1 { "\nAll others are reset." } else { "" };
+            self.say_nas(&format!("Not reset:\n{}{more}", work.bad.join("\n")), true);
         }
     }
 

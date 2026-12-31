@@ -486,6 +486,10 @@ impl App {
         let g = w.global::<Servers>();
         g.set_compared_bad(false);
         let Some((at, share)) = self.new_share() else { return g.set_compared(SharedString::new()) };
+        let off = self.nas.readings().find(|(a, _)| super::nas::host_of(a).eq_ignore_ascii_case(&share.server)).is_some_and(|(_, r)| r.datasets.iter().any(|d| d.path == share.path && !r.is_nfs(d)));
+        if off {
+            return g.set_compared("NFS is off for it now. Save turns it on, for this server only. The two can't be compared before that.".into());
+        }
         g.set_compared("Comparing the two…".into());
         let key = format!("{target} {at} {}:{}", share.server, share.path);
         if self.demo {
@@ -568,6 +572,10 @@ impl App {
                     self.warn(&target);
                 }
                 self.server_done(&target, &done);
+                if matches!(job, Job::Add(_) | Job::Replace(..)) && !self.demo {
+                    // (the TrueNAS let it in, or got NFS turned on)
+                    self.read_nas();
+                }
                 match &job {
                     Job::Update if self.updating.is_empty() || done.is_err() => self.tell(&target, &job, &done),
                     Job::Upgrade(_) => self.tell(&target, &job, &done),

@@ -231,14 +231,19 @@ pub fn nobody(closed: &[&str], total: usize) -> String {
 
 /// Who may do what, such as "family can change it, guests can read it". Empty for nobody.
 pub fn who_can(who: &[(String, Level)]) -> String {
+    who_can_open(who, "it")
+}
+
+/// The same about several datasets, with "them" for `what`.
+pub fn who_can_open(who: &[(String, Level)], what: &str) -> String {
     let named = |n: &String| match n.as_str() {
         EVERY_SMB => "everybody who signs in".to_string(),
         EVERYBODY => "everybody".into(),
         _ => n.clone(),
     };
-    let part = |l: Level, what: &str| {
+    let part = |l: Level, can: &str| {
         let all: Vec<String> = who.iter().filter(|w| w.1 == l).map(|w| named(&w.0)).collect();
-        (!all.is_empty()).then(|| format!("{} can {what} it", listed(&all)))
+        (!all.is_empty()).then(|| format!("{} can {can} {what}", listed(&all)))
     };
     [part(Level::Change, "change"), part(Level::Read, "read")].into_iter().flatten().collect::<Vec<_>>().join(", ")
 }

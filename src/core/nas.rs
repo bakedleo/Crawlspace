@@ -39,6 +39,12 @@ pub struct Nfs {
     pub expose_snapshots: bool,
 }
 
+impl Nfs {
+    fn is_for_nobody(&self) -> bool {
+        self.networks.is_empty() && !self.hosts.is_empty() && self.hosts.iter().all(|h| h == NOBODY)
+    }
+}
+
 /// A user of the NAS that files can belong to.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Person {
@@ -175,6 +181,11 @@ impl Reading {
         self.datasets.iter().filter(|x| !x.path.is_empty() && (p == x.path || p.starts_with(&format!("{}/", x.path)))).max_by_key(|x| x.path.len())
     }
 
+    /// Whom servers are on a dataset that gets NFS now: like the other shares on it.
+    pub fn usual_owner(&self) -> Option<(String, String)> {
+        self.nfs.iter().rev().find_map(|s| Some((s.mapall_user.clone().filter(|u| !u.is_empty())?, s.mapall_group.clone().unwrap_or_default()))).or_else(|| Some((SERVERS.into(), SERVERS.into())))
+    }
+
     pub fn is_nfs(&self, d: &Dataset) -> bool {
         self.nfs_of(d).iter().any(|s| s.enabled)
     }
@@ -244,7 +255,7 @@ pub fn take_over(r: &Reading, d: &Dataset, network: &str, name_of: impl Fn(&str)
         return no("Some may only read it while a whole network may change files, and Crawlspace can't keep that apart.");
     }
     let hosts = |ro: bool| {
-        let mut h: Vec<String> = all.iter().filter(|s| s.ro == ro).flat_map(|s| &s.hosts).map(|h| named(h).unwrap_or(h.clone()).to_lowercase()).collect();
+        let mut h: Vec<String> = all.iter().filter(|s| s.ro == ro).flat_map(|s| &s.hosts).filter(|h| *h != NOBODY).map(|h| named(h).unwrap_or(h.clone()).to_lowercase()).collect();
         h.sort();
         h.dedup();
         h
@@ -267,6 +278,9 @@ pub fn take_over(r: &Reading, d: &Dataset, network: &str, name_of: impl Fn(&str)
 /// Who may do what by these shares now, such as "a.lan may change files".
 pub fn who_now(r: &Reading, d: &Dataset) -> String {
     let one = |s: &Nfs| {
+        if s.is_for_nobody() {
+            return "No server may use it yet".to_string();
+        }
         let whom: Vec<&str> = s.networks.iter().chain(&s.hosts).map(String::as_str).collect();
         format!("{} may {}", if whom.is_empty() { "Everybody".into() } else { whom.join(", ") }, if s.ro { "read" } else { "read and change" })
     };
@@ -282,7 +296,7 @@ impl Wish {
             smb: r.smb_of(d).is_some_and(|s| s.enabled),
             nfs: r.is_nfs(d),
             all: a.wide.as_ref().filter(|w| !w.networks.is_empty() || w.hosts.is_empty()).map_or(Level::None, |w| if w.ro { Level::Read } else { Level::Change }),
-            readers: a.wide.as_ref().map(|w| w.hosts.clone()).unwrap_or_default(),
+            readers: a.wide.iter().flat_map(|w| &w.hosts).filter(|h| *h != NOBODY).cloned().collect(),
             writers: a.named.as_ref().map(|n| n.hosts.clone()).unwrap_or_default(),
             network: a.wide.as_ref().and_then(|w| w.networks.first().cloned()).unwrap_or_default(),
             owner: any.and_then(|n| Some((n.mapall_user.clone().filter(|u| !u.is_empty())?, n.mapall_group.clone().unwrap_or_default()))),
@@ -322,6 +336,10 @@ pub enum Change {
     /// servers keep theirs, and get what their shares need. With the names, for the user.
     Rights { path: String, new: Vec<(Who, String, Level)> },
 }
+
+/// A share that no server may use yet names the TrueNAS itself, which never mounts it: without any
+/// name in it, everybody could.
+const NOBODY: &str = "127.0.0.1";
 
 const ALONE: &str = "DEFAULT_SHARE";
 const TOGETHER: &str = "MULTIPROTOCOL_SHARE";
@@ -404,9 +422,7 @@ fn wanted(d: &Dataset, a: &Access, w: &Wish) -> Result<Access, &'static str> {
         network(&w.network).ok_or("Type the network of the servers first, such as 192.168.1.0/24.")?;
         vec![w.network.clone()]
     };
-    if !everybody && networks.is_empty() && readers.is_empty() && writers.is_empty() {
-        return Err("Add the servers that may use it, or switch NFS off.");
-    }
+    let readers = if !everybody && networks.is_empty() && readers.is_empty() && writers.is_empty() { vec![NOBODY.to_string()] } else { readers };
     let one = |old: &Option<Nfs>, s: Nfs| owned(w, Nfs { ro: s.ro, networks: s.networks, hosts: s.hosts, ..old.clone().unwrap_or(Nfs { path: d.path.clone(), enabled: true, ..Default::default() }) });
     Ok(Access {
         // (never one without a name in it: that would be open to everybody)
@@ -512,6 +528,7 @@ impl Change {
         let who = |s: &Nfs| {
             let whom = match (&s.networks[..], &s.hosts[..]) {
                 ([], []) => "everybody".to_string(),
+                _ if s.is_for_nobody() => return "No server can use it until you add one".into(),
                 (n, h) => n.iter().chain(h).cloned().collect::<Vec<_>>().join(", "),
             };
             let files = match s.mapall_user.as_deref() {
@@ -685,7 +702,17 @@ mod tests {
         let d = r.datasets.iter().find(|d| d.name() == "archive").unwrap();
         let mut w = Wish::of(&r, d);
         set(&[], &[])(&mut w);
-        assert!(changes(&r, d, &w).unwrap_err().starts_with("Add the servers"));
+        let all = changes(&r, d, &w).unwrap();
+        assert!(matches!(&all[..], [Change::SetNfs(s), Change::Grant { .. }] if s.hosts == [NOBODY] && s.networks.is_empty()), "{all:?}");
+        let (_, shut) = after(&r, "archive", set(&[], &[]));
+        assert!(Wish::of(&shut, d).nfs && Wish::of(&shut, d).readers.is_empty() && who_now(&shut, d) == "No server may use it yet");
+        assert_eq!(changes(&shut, d, &Wish::of(&shut, d)).unwrap(), []);
+        // and the first server takes its place, whatever it may do
+        let hosts = |r: &Reading| r.nfs_of(d).iter().flat_map(|s| s.hosts.clone()).collect::<Vec<_>>();
+        assert_eq!(hosts(&after(&shut, "archive", set(&["a.lan"], &[])).1), ["a.lan"]);
+        let (_, one) = after(&shut, "archive", set(&[], &["a.lan"]));
+        assert_eq!(hosts(&one), ["a.lan"]);
+        assert_eq!(hosts(&after(&one, "archive", set(&[], &[])).1), [NOBODY]);
         // one that somebody left open to everybody in TrueNAS stays until it is changed
         let mut open = r.clone();
         open.nfs.iter_mut().for_each(|s| s.networks.clear());
@@ -736,7 +763,9 @@ mod tests {
         assert_eq!(r.inside(&r.datasets[1]), Vec::<String>::new());
         let all = changes(&r, &d, &Wish { smb: true, ..Default::default() }).unwrap();
         assert!(matches!(&all[..], [Change::MakeSmb { name, .. }, Change::Run("cifs")] if name == "apps-2"));
-        assert!(changes(&r, &d, &Wish { nfs: true, ..Default::default() }).is_err());
+        // (on without a server is for nobody, never for everybody)
+        let all = changes(&r, &d, &Wish { nfs: true, ..Default::default() }).unwrap();
+        assert!(matches!(&all[..], [Change::MakeNfs(s), Change::Run("nfs")] if s.is_for_nobody() && s.ro), "{all:?}");
         assert!(changes(&r, &Dataset { locked: true, ..d }, &Wish::default()).is_err());
         let ours = |id: &str| Dataset { id: id.into(), ..Default::default() }.is_ours();
         assert!(ours("tank/a/b") && !ours("tank") && !ours("tank/.system/x") && !ours("tank/ix-apps/y"));
