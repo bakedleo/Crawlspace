@@ -214,6 +214,9 @@ struct OsInfo {
     pretty: String,
 }
 
+/// The system of a machine whose settings in Proxmox say that it is one.
+const WINDOWS: &str = "Windows";
+
 struct Known {
     /// The guest agent answered this for the machine that is up since then.
     guest: Guest,
@@ -539,16 +542,21 @@ impl Client {
         let guest = match self.get::<AgentResult<Vec<Interface>>>(&format!("{agent}/network-get-interfaces")).await {
             Ok(i) => {
                 let mut g = Guest { address: address_of(&i.result), ..before };
-                if g.system.is_none() {
+                if g.system.is_none() || g.system.as_deref() == Some(WINDOWS) {
                     if let Ok(os) = self.get::<AgentResult<OsInfo>>(&format!("{agent}/get-osinfo")).await {
                         let os = os.result;
-                        g.linux = !os.id.is_empty() && os.id != "mswindows";
+                        g.windows = os.id == "mswindows";
+                        g.linux = !os.id.is_empty() && !g.windows;
                         g.system = [os.pretty, os.name].into_iter().find(|s| !s.is_empty());
                     }
                 }
                 g
             }
-            // no agent in it, or not up yet
+            // no agent in it, or not up yet: at least its settings tell a Windows
+            Err(_) if before.system.is_none() => match self.get::<HashMap<String, serde_json::Value>>(&format!("/nodes/{node}/qemu/{vmid}/config")).await {
+                Ok(c) if c.get("ostype").and_then(|t| t.as_str()).is_some_and(|t| t.starts_with('w')) => Guest { system: Some(WINDOWS.into()), windows: true, ..before },
+                _ => before,
+            },
             Err(_) => before,
         };
         self.guests.lock().unwrap().insert(key, Known { guest: guest.clone(), uptime, asked: std::time::Instant::now() });
@@ -842,6 +850,7 @@ pub(crate) mod tests {
                     r#"{"data":[
                     {"vmid":102,"name":"web","status":"stopped","cpus":2,"maxmem":2048,"uptime":0},
                     {"vmid":"101","name":"Files","status":"running","cpus":4,"maxmem":4096,"uptime":50},
+                    {"vmid":103,"name":"desk","status":"running","cpus":2,"maxmem":2048,"uptime":9},
                     {"vmid":900,"name":"base","status":"stopped","template":1}]}"#
                 }
                 "GET /nodes/a/qemu/101/agent/network-get-interfaces" => {
@@ -852,6 +861,8 @@ pub(crate) mod tests {
                     {"name":"eth0","ip-addresses":[{"ip-address":"fe80::1","ip-address-type":"ipv6","prefix":64},{"ip-address":"192.168.1.31","ip-address-type":"ipv4","prefix":24}]}]}}"#
                 }
                 "GET /nodes/a/qemu/101/agent/get-osinfo" => r#"{"data":{"result":{"id":"ubuntu","name":"Ubuntu","pretty-name":"Ubuntu 26.04 LTS"}}}"#,
+                "GET /nodes/a/qemu/103/agent/network-get-interfaces" => return (500, r#"{"data":null}"#.into()),
+                "GET /nodes/a/qemu/103/config" => r#"{"data":{"ostype":"win11"}}"#,
                 other => panic!("{other}"),
             };
             (200, body.into())
@@ -864,11 +875,12 @@ pub(crate) mod tests {
         assert!(!r.nodes[1].online);
         // DNS does not know the hosts of this cluster
         assert_eq!(r.peers, []);
-        assert_eq!(r.machines.iter().map(|m| (m.name.as_str(), m.away)).collect::<Vec<_>>(), [("Files", false), ("old", true), ("web", false)]);
-        let m = &r.machines[0];
+        assert_eq!(r.machines.iter().map(|m| (m.name.as_str(), m.away)).collect::<Vec<_>>(), [("desk", false), ("Files", false), ("old", true), ("web", false)]);
+        assert_eq!(r.machines[0].guest, Guest { system: Some("Windows".into()), windows: true, ..Default::default() });
+        let m = &r.machines[1];
         assert_eq!((m.vmid, m.running, m.cpus), (101, true, 4));
-        assert_eq!(m.guest, Guest { address: Some("192.168.1.31".into()), system: Some("Ubuntu 26.04 LTS".into()), linux: true });
-        assert!(!r.machines[2].running);
+        assert_eq!(m.guest, Guest { address: Some("192.168.1.31".into()), system: Some("Ubuntu 26.04 LTS".into()), linux: true, windows: false });
+        assert!(!r.machines[3].running);
     }
 
     #[tokio::test]

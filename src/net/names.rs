@@ -93,7 +93,7 @@ impl Names {
             };
             m.dns = found.name;
             m.unnamed = found.unnamed;
-            m.guest.linux |= found.ssh;
+            m.guest.linux |= found.ssh && !m.guest.windows;
         }
         one_name_each(r);
     }
@@ -114,7 +114,7 @@ impl Located {
         for m in r.machines.iter_mut().filter(|m| m.running && m.guest.address.is_none()) {
             if let Some((ip, ssh)) = self.known.get(&m.vmid) {
                 m.guest.address = Some(ip.to_string());
-                m.guest.linux |= ssh;
+                m.guest.linux |= *ssh && !m.guest.windows;
             }
         }
     }

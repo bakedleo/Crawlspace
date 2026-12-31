@@ -269,7 +269,7 @@ impl App {
         g.set_remove_name(r.map(|r| r.name.as_str()).unwrap_or_default().into());
     }
 
-    fn notice(&self, text: &str, bad: bool) {
+    pub(super) fn notice(&self, text: &str, bad: bool) {
         if let Some(w) = &self.main {
             w.global::<Machines>().set_notice(text.into());
             w.global::<Machines>().set_notice_bad(bad);
@@ -315,7 +315,12 @@ impl App {
                 busy: self.tidy.cleaning.as_ref() == Some(&u.mac),
             })
             .collect();
-        w.global::<Machines>().set_unfinished(ModelRc::new(slint::VecModel::from(rows)));
+        use slint::Model;
+        // (the same rows stay, so that a click is not lost)
+        let g = w.global::<Machines>();
+        if !g.get_unfinished().iter().eq(rows.iter().cloned()) {
+            g.set_unfinished(ModelRc::new(slint::VecModel::from(rows)));
+        }
     }
 
     fn clean_up(&mut self, mac: String) {

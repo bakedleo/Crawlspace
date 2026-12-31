@@ -2,7 +2,7 @@
 import { Button, LineEdit, ScrollView, Palette } from "std-widgets.slint";
 import { Look, Icon, Ic, IconButton, Page, Gap, Mid, State, Card, Hint, SectionTitle, StatusDot, RowCard } from "shared.slint";
 
-export struct MachineRow { vmid: int, name: string, details: string, state: int, state-text: string, running: bool, usable: bool, ssh: bool, problem: string, typed: string, about-address: string }
+export struct MachineRow { vmid: int, name: string, details: string, state: int, state-text: string, running: bool, usable: bool, ssh: bool, desktop: bool, problem: string, typed: string, about-address: string }
 // a new machine that was not finished
 export struct UnfinishedRow { mac: string, name: string, details: string, busy: bool }
 export struct HostRow { id: string, name: string, summary: string, memory: string, failed: bool, ssh: string, machines: [MachineRow] }
@@ -15,6 +15,8 @@ export global Machines {
     // action: 0 start, 1 shut down, 2 restart, 3 force stop (Action::from_index)
     callback act(string, int, int);
     callback ssh(string, int);
+    // Remote Desktop of a Windows
+    callback desktop(string, int);
     // a Proxmox host itself, by its name in DNS
     callback host-ssh(string);
     callback console(string, int);
@@ -207,6 +209,7 @@ component MachineCard inherits Rectangle {
                 alignment: end;
                 spacing: 8px;
                 if root.m.ssh: Mid { Button { text: "Open SSH"; clicked => { Machines.ssh(root.host, root.m.vmid); } } }
+                if root.m.desktop: Mid { Button { text: "Open Desktop"; accessible-label: "Open Remote Desktop to " + root.m.name; clicked => { Machines.desktop(root.host, root.m.vmid); } } }
                 Mid {
                     IconButton {
                         icon: root.open ? Ic.up : Ic.down;

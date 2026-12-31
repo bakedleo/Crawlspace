@@ -160,6 +160,10 @@ try {
   Press "Delete"
   [void](Find "test-old and its disks are deleted.")
   Press "OK"
+  Press "Open Remote Desktop to desk"      # the demo's Windows does not answer
+  [void](Find "Remote Desktop does not answer at desk.home.arpa. Turn it on in that Windows: Settings > System > Remote Desktop. Windows Home does not have it.")
+  Shot "9-remote-desktop"
+  Press "OK"
   Press "More options for test-bench"
   Press "Remove test-bench"
   Fill "Name to Confirm" "test-bench"

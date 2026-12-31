@@ -333,6 +333,15 @@ pub fn powershell(script: &str) -> Result<()> {
     Ok(())
 }
 
+/// Windows' own program for it. It asks for the user and the password, and keeps them if told to.
+pub fn remote_desktop(name: &str) -> Result<()> {
+    if !crawlspace::core::ssh::valid_host(name) {
+        return Err(anyhow!("not a name"));
+    }
+    Command::new(system32().join("mstsc.exe")).arg(format!("/v:{name}")).spawn()?;
+    Ok(())
+}
+
 /// Runs ssh without a window; whether it went well, and its messages.
 pub fn ssh_quiet(args: &[String]) -> Result<(Option<i32>, String)> {
     let out = Command::new(openssh("ssh.exe")).args(args).stdin(std::process::Stdio::null()).creation_flags(CREATE_NO_WINDOW).output()?;

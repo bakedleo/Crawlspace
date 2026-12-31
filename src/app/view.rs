@@ -60,6 +60,7 @@ fn host_row(h: &Host, p: Part) -> HostRow {
             running: m.running,
             usable: h.usable(m),
             ssh: m.can_ssh(),
+            desktop: m.can_desktop(),
             problem: match h.note(m.vmid) {
                 Some(Progress::Failed(a)) => a.failed_text().into(),
                 _ => SharedString::new(),

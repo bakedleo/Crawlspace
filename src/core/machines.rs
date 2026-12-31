@@ -57,6 +57,8 @@ pub struct Guest {
     pub system: Option<String>,
     /// Linux, so SSH can be expected.
     pub linux: bool,
+    /// So Remote Desktop can be expected.
+    pub windows: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -308,15 +310,16 @@ impl Machine {
 
     /// The line about that, when the machine is opened in the list.
     pub fn about_address(&self) -> String {
+        let way = if self.guest.windows { "Remote Desktop" } else { "SSH" };
         match (&self.typed, self.address(), &self.unnamed) {
             (Some((t, false)), ..) if t.parse::<std::net::IpAddr>().is_ok() => "Type a DNS name. Crawlspace does not use IP addresses.".into(),
-            (Some((t, false)), Some(a), _) => format!("DNS does not know {t}, so SSH goes to {a}."),
+            (Some((t, false)), Some(a), _) => format!("DNS does not know {t}, so {way} goes to {a}."),
             (Some((t, false)), None, _) => format!("DNS does not know {t}."),
-            (_, Some(a), _) => format!("SSH goes to {a}."),
+            (_, Some(a), _) => format!("{way} goes to {a}."),
             (_, None, Some((n, Unnamed::Unknown))) => format!("DNS does not know {n}. Add it there, or type the name that this machine has."),
             (_, None, Some((n, Unnamed::Elsewhere))) => format!("DNS sends {n} to another machine. Correct it there, or type the name that this machine has."),
             (_, None, Some((n, Unnamed::Shared))) => format!("Several machines would have the name {n}, and nothing says which one has it. Type the DNS name of this one."),
-            (_, None, None) if self.running => "Type the DNS name of this machine for SSH.".into(),
+            (_, None, None) if self.running => format!("Type the DNS name of this machine for {way}."),
             _ => String::new(),
         }
     }
@@ -337,7 +340,7 @@ impl Machine {
 
     /// Why a machine that is on is not among the servers for SSH.
     pub fn left_out(&self) -> Option<String> {
-        if !self.running {
+        if !self.running || self.guest.windows {
             return None;
         }
         let why = if self.is_nas() {
@@ -352,9 +355,14 @@ impl Machine {
         Some(format!("{} ({}): {why}", self.name, self.place()))
     }
 
+    /// A Windows, which is reached by Remote Desktop.
+    pub fn can_desktop(&self) -> bool {
+        self.running && self.guest.windows && self.address().is_some()
+    }
+
     pub fn can_ssh(&self) -> bool {
         let typed = self.typed.as_ref().is_some_and(|(_, known)| *known);
-        self.running && (typed || self.guest.linux && self.dns.is_some())
+        self.running && !self.guest.windows && (typed || self.guest.linux && self.dns.is_some())
     }
 }
 
@@ -432,7 +440,7 @@ pub fn demo() -> Vec<Host> {
         away: false,
         cpus,
         memory: gb(memory),
-        guest: Guest { address: (running && last > 0).then(|| format!("192.168.1.{last}")), system: system.map(String::from), linux: system.is_some_and(|s| s.starts_with("Ubuntu")) },
+        guest: Guest { address: (running && last > 0).then(|| format!("192.168.1.{last}")), system: system.map(String::from), linux: system.is_some_and(|s| s.starts_with("Ubuntu")), windows: system.is_some_and(|s| s.starts_with("Windows")) },
         dns: (running && last > 0).then(|| format!("{name}.home.arpa")),
         unnamed: None,
         typed: None,
@@ -459,6 +467,7 @@ pub fn demo() -> Vec<Host> {
                 m(101, "media-server", Some("Ubuntu 26.04 LTS"), 21, true, 4, 8),
                 m(102, "home-assistant", Some("Home Assistant OS"), 22, true, 2, 4),
                 m(103, "test-bench", None, 0, false, 2, 4),
+                m(104, "desk", Some("Windows 11 Pro"), 24, true, 4, 8),
             ],
         ),
         host("basement", "Basement", 11, (9, 32), (120, 900), vec![m(101, "files", Some("Ubuntu 26.04 LTS"), 31, true, 2, 4), m(102, "web", Some("Ubuntu 24.04.3 LTS"), 32, true, 2, 2)]),
@@ -472,7 +481,7 @@ pub fn demo_done(host: &mut Host, vmid: u32, a: Action) {
         m.running = matches!(a, Action::Start | Action::Restart);
         if m.running && m.guest.address.is_none() {
             m.dns = Some(format!("{}.home.arpa", m.name));
-            m.guest = Guest { address: Some(format!("192.168.1.{}", 40 + vmid % 100)), system: Some("Ubuntu 26.04 LTS".into()), linux: true };
+            m.guest = Guest { address: Some(format!("192.168.1.{}", 40 + vmid % 100)), system: Some("Ubuntu 26.04 LTS".into()), linux: true, windows: false };
         }
     }
 }
@@ -488,7 +497,7 @@ pub fn demo_made(host: &mut Host, p: &crate::core::create::Plan) {
         away: false,
         cpus: p.cpus,
         memory: p.memory_gb as u64 * GB as u64,
-        guest: Guest { address: None, system: ubuntu.then(|| p.system.label()), linux: ubuntu },
+        guest: Guest { address: None, system: ubuntu.then(|| p.system.label()), linux: ubuntu, windows: false },
         dns: ubuntu.then(|| p.dns.clone()),
         unnamed: None,
         typed: None,
@@ -546,7 +555,7 @@ mod tests {
     #[test]
     fn overview_shows_the_worst() {
         let mut hosts = demo();
-        assert_eq!(overview(&hosts), (Dot::Good, "4 of 5 machines running".into()));
+        assert_eq!(overview(&hosts), (Dot::Good, "5 of 6 machines running".into()));
         hosts[0].set_note(101, Some(Progress::Busy(Action::Restart)));
         assert_eq!(overview(&hosts).0, Dot::Busy);
         hosts[1].set_note(102, Some(Progress::Failed(Action::Start)));
@@ -575,9 +584,9 @@ mod tests {
         let mut hosts = cluster();
         assert_eq!(shown(&hosts).map(|h| h.id.as_str()).collect::<Vec<_>>(), ["attic"]);
         assert_eq!(same_as(&hosts, &hosts[1]).unwrap().name, "Attic");
-        assert_eq!(overview(&hosts).1, "3 of 4 machines running");
+        assert_eq!(overview(&hosts).1, "4 of 5 machines running");
         let parts = hosts[0].parts();
-        assert_eq!(parts.iter().map(|p| (p.title.as_str(), p.machines.len())).collect::<Vec<_>>(), [("pve1", 3), ("pve2", 1)]);
+        assert_eq!(parts.iter().map(|p| (p.title.as_str(), p.machines.len())).collect::<Vec<_>>(), [("pve1", 4), ("pve2", 1)]);
         assert!(parts[1].summary.starts_with("Proxmox 9.3. Using"));
         // the first way is lost: the second one stands for the cluster
         hosts[0].link = Link::Failed("No answer.".into());
@@ -592,9 +601,9 @@ mod tests {
     fn a_host_that_is_off_and_a_lost_majority() {
         let mut h = cluster().remove(0);
         h.reading.nodes[1].online = false;
-        h.reading.machines[3].away = true;
-        assert_eq!(h.state(&h.reading.machines[3]), (Dot::Idle, "Not known"));
-        assert!(!h.usable(&h.reading.machines[3]) && h.usable(&h.reading.machines[0]));
+        h.reading.machines[4].away = true;
+        assert_eq!(h.state(&h.reading.machines[4]), (Dot::Idle, "Not known"));
+        assert!(!h.usable(&h.reading.machines[4]) && h.usable(&h.reading.machines[0]));
         assert!(h.parts()[1].failed && !h.parts()[0].failed);
         assert_eq!(overview(&[h.clone()]), (Dot::Problem, "pve2 does not answer".into()));
         h.reading.no_majority = true;
@@ -621,6 +630,13 @@ mod tests {
         m.unnamed = Some(("media".into(), Unnamed::Unknown));
         assert_eq!((m.address(), m.can_ssh()), (None, false));
         assert!(m.about_address().starts_with("DNS does not know media. Add it"));
+        let mut w = demo()[0].reading.machines[0].clone();
+        assert!(!w.can_desktop());
+        w.guest = Guest { windows: true, ..Default::default() };
+        assert!(w.can_desktop() && !w.can_ssh() && w.left_out().is_none());
+        assert_eq!(w.about_address(), "Remote Desktop goes to media-server.home.arpa.");
+        w.dns = None;
+        assert!(!w.can_desktop());
         // a typed name makes up for a guest agent that is not there
         let mut m = demo()[0].reading.machines[1].clone();
         assert!(!m.can_ssh());

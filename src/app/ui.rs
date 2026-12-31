@@ -61,6 +61,8 @@ pub enum Cmd {
     /// Whether DNS knows an address that was typed.
     Known(String, bool),
     Import(import::Done),
+    /// Whether Remote Desktop answers at this name.
+    Desktop(String, bool),
     KeyMade(Result<(), String>),
     /// What the servers offer for a new machine, or why there is nothing.
     Places(Result<Vec<Place>, String>),
@@ -76,6 +78,7 @@ pub enum Click {
     Entry(entry::Click),
     HostSsh(String),
     Ssh(String, u32),
+    Desktop(String, u32),
     Console(String, u32),
     Address(String, u32, String),
     Server(care::ServerClick),
@@ -542,6 +545,7 @@ impl App {
         }
         self.show_keys();
         self.show_servers();
+        self.show_unfinished();
     }
 
     fn restyle(&self) {
@@ -1185,6 +1189,34 @@ impl App {
         }
     }
 
+    /// Remote Desktop, once something answers there: else Windows would only say that it can't
+    /// connect, after a while.
+    fn open_desktop(&mut self, id: &str, vmid: u32) {
+        self.hide_panel();
+        let Some(m) = self.hosts.iter().find(|h| h.id == id).and_then(|h| h.machine(vmid)).filter(|m| m.can_desktop()) else { return };
+        let name = m.address().unwrap_or_default().to_string();
+        if self.demo {
+            return push(Cmd::Desktop(name, false));
+        }
+        self.rt.spawn(async move {
+            let answers = tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect((name.as_str(), 3389))).await.is_ok_and(|c| c.is_ok());
+            push(Cmd::Desktop(name, answers));
+        });
+    }
+
+    fn on_desktop(&mut self, name: String, answers: bool) {
+        if !answers {
+            self.open_main(0);
+            return self.notice(&format!("Remote Desktop does not answer at {name}. Turn it on in that Windows: Settings > System > Remote Desktop. Windows Home does not have it."), true);
+        }
+        self.notice("", false);
+        if let Err(e) = sys::remote_desktop(&name) {
+            log::error!("Remote Desktop: {e}");
+            self.open_main(0);
+            self.notice("Remote Desktop did not start on this PC. The log says why.", true);
+        }
+    }
+
     /// A Proxmox host, as root. The PC's own key counts there if it was put there, else ssh asks
     /// for the password.
     fn open_host(&mut self, name: &str) {
@@ -1424,6 +1456,7 @@ impl App {
                 self.show_keys();
             }
             Cmd::Import(d) => self.on_import(d),
+            Cmd::Desktop(name, answers) => self.on_desktop(name, answers),
             Cmd::KeyMade(r) => {
                 self.key_error = match r {
                     Ok(()) => String::new(),
@@ -1456,6 +1489,7 @@ impl App {
             Click::Entry(c) => self.on_entry_click(c),
             Click::HostSsh(name) => self.open_host(&name),
             Click::Ssh(id, vmid) => self.open_ssh(&id, vmid),
+            Click::Desktop(id, vmid) => self.open_desktop(&id, vmid),
             Click::Console(id, vmid) => {
                 if let Some(h) = self.hosts.iter().find(|h| h.id == id) {
                     if let Some(m) = h.machine(vmid).filter(|_| !self.demo) {
@@ -1808,6 +1842,7 @@ fn wire_machines(m: &Machines) {
     m.on_act(|id, vmid, a| click(Click::Act(id.into(), vmid as u32, a)));
     entry::wire(m);
     m.on_host_ssh(|name| click(Click::HostSsh(name.into())));
+    m.on_desktop(|id, vmid| click(Click::Desktop(id.into(), vmid as u32)));
     m.on_ssh(|id, vmid| click(Click::Ssh(id.into(), vmid as u32)));
     m.on_address(|id, vmid, t| click(Click::Address(id.into(), vmid as u32, t.into())));
     m.on_console(|id, vmid| click(Click::Console(id.into(), vmid as u32)));
