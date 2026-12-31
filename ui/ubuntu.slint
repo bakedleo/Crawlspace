@@ -1,5 +1,5 @@
 // The page of the Ubuntu servers: their updates, their shares, and the setup that all of them get.
-import { Button, LineEdit, Switch } from "std-widgets.slint";
+import { Button, ComboBox, LineEdit, Switch } from "std-widgets.slint";
 import { Look, Ic, Page, Gap, Mid, Hint, SectionTitle, SettingCard, RowCard, AskRow, EndCard, EmptyCard, Heading } from "shared.slint";
 
 // action: what its button does: "Mount", "Remove", "Take Over" or ""
@@ -27,10 +27,22 @@ export global Servers {
     in property <bool> can-update-all;
     in-out property <bool> snapshot;
     in property <string> add-message;
-    // the opened server, and what is open in it: 0 nothing, 1 the form for a share, 2 fstab.
+    // the opened server, and what is open in it: 0 nothing, 1 the form for a share, 2 fstab,
+    // 3 another share for a folder.
     // opened is also "add" for a new server, and "setup" for the standard setup
     in-out property <string> opened;
     in-out property <int> inside;
+    // the folder that gets another share, what is there now, and the shares to pick from
+    in property <string> changing;
+    in property <string> change-now;
+    in property <[string]> choices;
+    in-out property <int> choice;
+    in-out property <bool> change-read-only;
+    in property <string> compared;
+    in property <bool> compared-bad;
+    callback open-change(string, int, string);
+    callback compare(string, int);
+    callback change(string, int);
     callback check(string, int);
     callback check-all();
     callback update-all();
@@ -94,7 +106,9 @@ component ServerPage inherits Page {
             about: s.source;
             state: s.state;
             state-text: s.state-text;
-            buttons: 82px;
+            buttons: 170px;
+            other: "Change";
+            other-act => { Servers.open-change(root.r.host, root.r.vmid, s.target); }
             action: s.action;
             question: s.action == "Remove" ? "Take it off this server? The files stay on the NAS." : s.action == "Take Over" ? "Crawlspace marks this line as its own, so that you can remove it here. The line stays the same." : "";
             ready: !root.r.busy;
@@ -129,6 +143,25 @@ component MountPage inherits Page {
     SettingCard { icon: Ic.share; title: "Path on the NAS"; description: "Of its NFS share"; control-width: 300px; fill: true; LineEdit { accessible-label: "Path on the NAS"; placeholder-text: "/mnt/tank/videos"; text <=> Servers.path; } }
     SettingCard { icon: Ic.tag; title: "Name on the Server"; description: "Its folder in /mnt"; control-width: 300px; fill: true; LineEdit { accessible-label: "Name on the Server"; placeholder-text: "videos"; text <=> Servers.name; } }
     SettingCard { icon: Ic.lock; title: "Read Only"; description: "Off: this server may change files, if the NAS allows it"; control-width: 80px; Switch { accessible-label: "Read Only"; checked <=> Servers.read-only; } }
+}
+
+component ChangePage inherits Page {
+    in property <ServerRow> r;
+    of: root.r.name;
+    title: "Change Share";
+    save: "Save";
+    save-label: "Save the Change";
+    save-ready: !root.r.busy && Servers.choice > 0;
+    saved => { Servers.change(root.r.host, root.r.vmid); }
+    back => { Servers.inside = 0; }
+    message: Servers.share-message;
+    dirty: Servers.choice > 0;
+    note: root.r.busy ? root.r.state-text : "If the new share can't be mounted, the old one comes back.";
+    Hint { text: "The folder on the server stays the same and shows the new share. No files are copied, and the old share stays as it is on its NAS. Restart the programs that use the folder afterwards."; }
+    RowCard { icon: Ic.share; title: Servers.changing; sub: "Now " + Servers.change-now; }
+    SettingCard { icon: Ic.storage; title: "New Share"; description: Servers.choices.length > 1 ? "The datasets that your TrueNAS servers share by NFS" : "No connected TrueNAS shares anything else by NFS. Turn it on for a dataset on the Shares page"; control-width: 340px; fill: true; ComboBox { accessible-label: "New Share"; model: Servers.choices; current-index <=> Servers.choice; selected => { Servers.compare(root.r.host, root.r.vmid); } } }
+    SettingCard { icon: Ic.lock; title: "Read Only"; description: "Off: Crawlspace also lets this server change files on the TrueNAS"; control-width: 80px; Switch { accessible-label: "Read Only"; checked <=> Servers.change-read-only; } }
+    if Servers.compared != "": RowCard { icon: Servers.compared-bad ? Ic.info : Ic.check; title: "Old and New"; sub: Servers.compared; bad: Servers.compared-bad; }
 }
 
 component AddServer inherits Page {
@@ -209,6 +242,7 @@ export component UbuntuPage inherits Rectangle {
         property <bool> open: Servers.opened == r.whole + "/" + r.vmid;
         if self.open && (Servers.inside == 0 || !r.checked): ServerPage { r: r; }
         if self.open && Servers.inside == 1 && r.checked: MountPage { r: r; }
+        if self.open && Servers.inside == 3 && r.checked: ChangePage { r: r; }
         if self.open && Servers.inside == 2 && r.checked: Page {
             of: r.name;
             title: "fstab";

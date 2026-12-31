@@ -1,6 +1,6 @@
 //! Prints a script that Crawlspace runs on an Ubuntu server, to try it on a test machine:
 //!   cargo run --example server_script -- check | ssh test-machine sudo -n bash -s
-//! With an answer of "check" in a file: add, remove, take-over, apply.
+//! With an answer of "check" in a file: add, remove, take-over, replace, apply.
 use crawlspace::core::create::Setup;
 use crawlspace::core::ubuntu::*;
 
@@ -21,6 +21,11 @@ fn main() {
         }
         ["remove", file, target] => fstab_script(&report(file).fstab, &remove(&report(file).fstab, target).unwrap(), Change::Remove, target),
         ["take-over", file, target] => fstab_script(&report(file).fstab, &take_over(&report(file).fstab, target).unwrap(), Change::TakeOver, target),
+        ["replace", file, target, server, path] => {
+            let s = Share { server: server.into(), path: path.into(), name: "x".into(), read_only: false };
+            fstab_script(&report(file).fstab, &replace(&report(file).fstab, target, &s).unwrap(), Change::Replace, target)
+        }
+        ["compare", target, server, path] => compare_script(target, &Share { server: server.into(), path: path.into(), name: "x".into(), read_only: false }),
         _ => panic!("see the top of this file"),
     };
     print!("{script}");

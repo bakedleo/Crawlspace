@@ -4,6 +4,7 @@ use crate::core::create::Setup;
 use crate::core::ssh::{self, KeyState};
 use crate::core::ubuntu::*;
 use crate::net::create::{talk, Ssh};
+use crate::net::nas::Nas;
 use crate::net::proxmox::{Client, Error};
 use reqwest::Method;
 use std::sync::Arc;
@@ -25,6 +26,8 @@ pub enum Job {
     Mount(String),
     Remove(String),
     TakeOver(String),
+    /// This folder shows another share from now on.
+    Replace(String, Share),
 }
 
 impl Job {
@@ -39,6 +42,7 @@ impl Job {
             Job::Mount(t) => format!("Mounting {t}…"),
             Job::Remove(t) => format!("Removing {t}…"),
             Job::TakeOver(t) => format!("Taking over {t}…"),
+            Job::Replace(t, _) => format!("Changing {t}…"),
         }
     }
 }
@@ -61,7 +65,14 @@ pub struct Around {
     pub snapshot: bool,
     /// The shares that were mounted at the last check.
     pub mounted: Vec<String>,
+    /// The TrueNAS of a new share, if it is connected here.
+    pub nas: Option<Arc<Nas>>,
     pub ssh: Arc<dyn Ssh>,
+}
+
+/// Whether a share has what is mounted at a folder now, in words.
+pub async fn compare(a: &Around, target: &str, s: &Share) -> Result<(String, bool), String> {
+    compared(&root(a, compare_script(target, s)).await?).ok_or("The server gave an answer that Crawlspace does not understand.".into())
 }
 
 /// Does the job and checks the server afterwards. The second is what the check found, if it did.
@@ -107,6 +118,14 @@ async fn act(job: &Job, a: &Around, say: &(impl Fn(String) + Send + Sync)) -> Re
         Job::Mount(t) => mount_script(t),
         Job::Remove(t) => edit(remove(&a.fstab, t), Change::Remove, t)?,
         Job::TakeOver(t) => edit(take_over(&a.fstab, t), Change::TakeOver, t)?,
+        Job::Replace(t, s) => {
+            let script = edit(replace(&a.fstab, t, s), Change::Replace, t)?;
+            if let (Some(nas), false) = (&a.nas, s.read_only) {
+                say("Asking the TrueNAS to let it change files…".into());
+                nas.allow(&s.path, a.target.split('@').nth(1).unwrap_or_default()).await.map_err(|e| format!("Nothing was changed on the server. {e}"))?;
+            }
+            script
+        }
     };
     say(job.busy());
     root(a, script).await.map(drop)
@@ -283,18 +302,19 @@ pub fn made_up(r: &mut Report, job: &Job, setup: &Setup) {
         Job::Apply(Difference::Packages(_)) => r.missing.clear(),
         Job::Apply(Difference::DiskSpace(_)) => r.unused = 0,
         Job::Mount(t) => r.mounts.iter_mut().filter(|m| m.target == *t).for_each(|m| m.state = MountState::Mounted),
-        Job::Add(_) | Job::Remove(_) | Job::TakeOver(_) => {
+        Job::Add(_) | Job::Remove(_) | Job::TakeOver(_) | Job::Replace(..) => {
             let new = match job {
                 Job::Add(s) => add(&r.fstab, s).ok(),
                 Job::Remove(t) => remove(&r.fstab, t),
                 Job::TakeOver(t) => take_over(&r.fstab, t),
+                Job::Replace(t, s) => replace(&r.fstab, t, s),
                 _ => None,
             };
             let before = std::mem::take(&mut r.mounts);
             r.fstab = new.unwrap_or(std::mem::take(&mut r.fstab));
             r.mounts = mounts(&r.fstab);
             for m in &mut r.mounts {
-                m.state = before.iter().find(|b| b.target == m.target).map_or(MountState::Mounted, |b| b.state);
+                m.state = if matches!(job, Job::Replace(t, _) if *t == m.target) { MountState::Mounted } else { before.iter().find(|b| b.target == m.target).map_or(MountState::Mounted, |b| b.state) };
             }
         }
     }
@@ -346,7 +366,7 @@ mod tests {
     }
 
     fn around(shell: &Arc<Shell>, machine: Option<Machine>) -> Around {
-        Around { target: "alex@x".into(), setup: Setup::default(), fstab: "a:/b /mnt/b nfs ro 0 0\n".into(), machine, snapshot: true, mounted: vec![], ssh: shell.clone() }
+        Around { target: "alex@x".into(), setup: Setup::default(), fstab: "a:/b /mnt/b nfs ro 0 0\n".into(), machine, snapshot: true, mounted: vec![], nas: None, ssh: shell.clone() }
     }
 
     #[tokio::test]
@@ -431,7 +451,7 @@ mod tests {
 
     async fn upgraded(end: &'static str) -> (String, Vec<&'static str>) {
         let shell = Arc::new(Upgrading { end, asked: Mutex::new(0), boots: Mutex::new(0), ran: Mutex::default() });
-        let a = Around { target: "alex@x".into(), setup: Setup::default(), fstab: String::new(), machine: None, snapshot: true, mounted: vec!["/mnt/b".into()], ssh: shell.clone() };
+        let a = Around { target: "alex@x".into(), setup: Setup::default(), fstab: String::new(), machine: None, snapshot: true, mounted: vec!["/mnt/b".into()], nas: None, ssh: shell.clone() };
         let (done, _) = run(Job::Upgrade("26.04.1 LTS".into()), &a, |_| {}).await;
         let ran = shell.ran.lock().unwrap().clone();
         (done.err().unwrap_or_default(), ran)

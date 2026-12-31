@@ -200,7 +200,7 @@ impl Nas {
         }
         w.writers.push(server.to_lowercase());
         // (what else could be put right there is not what was asked for)
-        let all: Vec<Change> = changes(&r, d, &w)?.into_iter().filter(|c| matches!(c, Change::MakeNfs(_) | Change::SetNfs(_))).collect();
+        let all: Vec<Change> = changes(&r, d, &w)?.into_iter().filter(|c| matches!(c, Change::MakeNfs(_) | Change::SetNfs(_) | Change::Grant { .. })).collect();
         self.change(&all).await.0
     }
 
@@ -840,7 +840,7 @@ mod tests {
             "sharing.smb.query" => json!([{ "id": 1, "name": "music", "path": "/mnt/tank/music", "purpose": "DEFAULT_SHARE", "enabled": true, "options": {} }]),
             "sharing.nfs.query" => json!([]),
             "service.query" => json!([{ "id": 4, "service": "cifs", "state": "RUNNING", "enable": true }, { "id": 9, "service": "nfs", "state": "STOPPED", "enable": false }]),
-            "user.query" => json!([{ "id": 70, "username": "media", "builtin": false, "group": { "bsdgrp_group": "media" } }, { "id": 2, "username": "daemon", "builtin": true, "group": {} }]),
+            "user.query" => json!([{ "id": 70, "uid": 3002, "username": "media", "builtin": false, "group": { "bsdgrp_group": "media" } }, { "id": 2, "username": "daemon", "builtin": true, "group": {} }]),
             other => panic!("{other}"),
         }
     }
@@ -903,10 +903,16 @@ mod tests {
                     seen.lock().unwrap().push((method.into(), p.clone()));
                     json!({ "id": 5 })
                 }
-                "user.query" => json!([{ "id": 71, "username": "admin", "builtin": false, "sshpubkey": "ssh-rsa BBB other\n", "group": { "bsdgrp_group": "admin" } }]),
+                "user.query" => json!([{ "id": 71, "username": "admin", "builtin": false, "sshpubkey": "ssh-rsa BBB other\n", "group": { "bsdgrp_group": "admin" } }, { "id": 70, "uid": 3002, "username": "media", "group": { "bsdgrp_group": "media" } }]),
                 "service.control" => json!(33),
                 "core.get_jobs" => json!([{ "id": 33, "state": "SUCCESS", "error": null }]),
                 "sharing.nfs.query" => json!([{ "id": 3, "path": "/mnt/tank/music", "enabled": true, "ro": true, "networks": ["192.168.1.0/24"], "hosts": [], "maproot_user": null, "mapall_user": "media", "mapall_group": "media" }]),
+                "group.query" => json!([{ "id": 40, "gid": 3002, "group": "media", "name": "media" }]),
+                "filesystem.getacl" => json!({ "path": p[0], "acltype": "NFS4", "acl": [] }),
+                "filesystem.setacl" => {
+                    seen.lock().unwrap().push((method.into(), p.clone()));
+                    json!(33)
+                }
                 m => there(m),
             })
         })
@@ -918,7 +924,7 @@ mod tests {
         assert!(nas.allow("/mnt/tank/none", "web.lan").await.is_err());
         assert_eq!(nas.make_dataset("tank/new", "SMB").await.0, Ok(()));
         let done = done.lock().unwrap();
-        assert_eq!(done.iter().map(|d| d.0.as_str()).collect::<Vec<_>>(), ["user.update", "service.update", "service.update", "sharing.nfs.create", "pool.dataset.create"]);
+        assert_eq!(done.iter().map(|d| d.0.as_str()).collect::<Vec<_>>(), ["user.update", "service.update", "service.update", "sharing.nfs.create", "filesystem.setacl", "pool.dataset.create"]);
         assert_eq!(done[0].1, json!([71, { "sshpubkey": "ssh-rsa BBB other\nssh-ed25519 AAA me" }]));
         assert_eq!((&done[3].1[0]["hosts"], &done[3].1[0]["ro"], &done[3].1[0]["mapall_user"]), (&json!(["web.lan"]), &json!(false), &json!("media")));
     }

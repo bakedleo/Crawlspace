@@ -304,6 +304,7 @@ fn main() {
             ("about", 5, &hosts, "", 0, 1040, 760),
             ("ubuntu-servers", 6, &hosts, "", 0, 1040, 760),
             ("ubuntu-server", 6, &hosts, "", 0, 1040, 760),
+            ("ubuntu-change", 6, &hosts, "", 0, 1040, 600),
             ("ubuntu-mount", 6, &hosts, "", 0, 1040, 600),
             ("ubuntu-add", 6, &hosts, "", 0, 1040, 480),
             ("ubuntu-setup", 6, &hosts, "", 0, 1040, 760),
@@ -356,8 +357,17 @@ fn main() {
             w.set_pattern_hint(view::pattern_hint(&pattern).into());
             view::unifi(&w, ["connections", "connections-problem", "connections-small", "edit-unifi", "machine-unifi", "machine-name-held"].contains(&name).then_some("unifi.home.arpa"), Some(&Ok(())));
             servers(&w.global::<Servers>());
-            w.global::<Servers>().set_opened(match name { "ubuntu-server" | "ubuntu-mount" => "attic/101", "ubuntu-add" => "add", "ubuntu-setup" => "setup", _ => "" }.into());
-            w.global::<Servers>().set_inside((name == "ubuntu-mount") as i32);
+            w.global::<Servers>().set_opened(match name { "ubuntu-server" | "ubuntu-mount" | "ubuntu-change" => "attic/101", "ubuntu-add" => "add", "ubuntu-setup" => "setup", _ => "" }.into());
+            w.global::<Servers>().set_inside(match name { "ubuntu-mount" => 1, "ubuntu-change" => 3, _ => 0 });
+            if name == "ubuntu-change" {
+                let g = w.global::<Servers>();
+                g.set_changing("/mnt/old-nas".into());
+                g.set_change_now("old-nas.home.arpa:/volume1/video".into());
+                g.set_choices(view::strings(["Pick a share", "truenas.home.arpa:/mnt/tank/videos"].into_iter()));
+                g.set_choice(1);
+                g.set_compared("1 of the 12 files and folders at the top are missing in the new share: Holidays.".into());
+                g.set_compared_bad(true);
+            }
             w.global::<Servers>().set_nas("truenas.home.arpa".into());
             w.set_key_open(name == "ssh-key");
             if name.starts_with("new-machine") || name.starts_with("making") {

@@ -32,6 +32,8 @@ impl Care {
 pub enum News {
     Busy(String),
     Done(Job, Result<(), String>, Option<Box<Report>>),
+    /// What a comparison of the open share with this one found.
+    Compared(String, Result<(String, bool), String>),
 }
 
 /// A server on the page: where it comes from, its name, and user@host.
@@ -173,17 +175,7 @@ impl App {
             });
             return self.show_servers();
         }
-        let node = self.hosts.iter().find(|h| h.id == id).and_then(|h| Some(h.machine(vmid)?.node.clone()));
-        let machine = node.and_then(|node| Some(Machine { client: self.runs.get(id)?.client.clone(), node, vmid }));
-        let around = Around {
-            target: target.clone(),
-            setup: self.settings.setup.clone(),
-            fstab: care.report.as_ref().map(|r| r.fstab.clone()).unwrap_or_default(),
-            machine,
-            snapshot: !self.settings.no_snapshots,
-            mounted: care.report.iter().flat_map(|r| &r.mounts).filter(|m| m.state == MountState::Mounted).map(|m| m.target.clone()).collect(),
-            ssh: Arc::new(sys::WindowsSsh),
-        };
+        let around = self.around(id, vmid, &target, &job);
         self.rt.spawn(async move {
             let say = |s: String| push(Cmd::Care(target.clone(), News::Busy(s)));
             let (done, report) = ubuntu::run(job.clone(), &around, say).await;
@@ -192,9 +184,86 @@ impl App {
         self.show_servers();
     }
 
+    fn around(&self, id: &str, vmid: u32, target: &str, job: &Job) -> Around {
+        let report = self.care.get(target).and_then(|c| c.report.as_ref());
+        let nas = match job {
+            Job::Replace(_, s) => self.nas.list.values().map(|o| &o.client).find(|n| n.host().eq_ignore_ascii_case(&s.server)).cloned(),
+            _ => None,
+        };
+        let node = self.hosts.iter().find(|h| h.id == id).and_then(|h| Some(h.machine(vmid)?.node.clone()));
+        let machine = node.and_then(|node| Some(Machine { client: self.runs.get(id)?.client.clone(), node, vmid }));
+        Around {
+            target: target.into(),
+            setup: self.settings.setup.clone(),
+            fstab: report.map(|r| r.fstab.clone()).unwrap_or_default(),
+            machine,
+            snapshot: !self.settings.no_snapshots,
+            mounted: report.iter().flat_map(|r| &r.mounts).filter(|m| m.state == MountState::Mounted).map(|m| m.target.clone()).collect(),
+            nas,
+            ssh: Arc::new(sys::WindowsSsh),
+        }
+    }
+
+    // ---- another share at the same folder
+
+    fn open_change(&mut self, id: &str, vmid: u32, at: &str) {
+        let (Some(target), Some(w)) = (self.target(id, vmid), &self.main) else { return };
+        let Some(m) = self.care.get(&target).and_then(|c| c.report.as_ref()).and_then(|r| r.mounts.iter().find(|m| m.target == at)) else { return };
+        let g = w.global::<Servers>();
+        let now = m.source.replace(r"\040", " ");
+        let all: Vec<String> = self.nas_shares().iter().map(|s| format!("{}:{}", s.server, s.path)).filter(|s| !s.eq_ignore_ascii_case(&now)).collect();
+        g.set_choices(view::strings(["Pick a share".to_string()].into_iter().chain(all)));
+        g.set_choice(0);
+        g.set_changing(at.into());
+        g.set_change_now(now.into());
+        g.set_change_read_only(m.read_only);
+        g.set_compared(SharedString::new());
+        g.set_share_message(SharedString::new());
+        g.set_inside(3);
+    }
+
+    /// The share that is picked on that page.
+    fn new_share(&self) -> Option<(String, Share)> {
+        use slint::Model;
+        let g = self.main.as_ref()?.global::<Servers>();
+        let picked = g.get_choices().row_data(g.get_choice().max(0) as usize).filter(|_| g.get_choice() > 0)?;
+        let (server, path) = picked.split_once(':')?;
+        Some((g.get_changing().into(), Share { server: server.into(), path: path.into(), name: "x".into(), read_only: g.get_change_read_only() }))
+    }
+
+    fn compare(&mut self, id: &str, vmid: u32) {
+        let (Some(target), Some(w)) = (self.target(id, vmid), &self.main) else { return };
+        let g = w.global::<Servers>();
+        g.set_compared_bad(false);
+        let Some((at, share)) = self.new_share() else { return g.set_compared(SharedString::new()) };
+        g.set_compared("Comparing the two…".into());
+        let key = format!("{target} {at} {}:{}", share.server, share.path);
+        if self.demo {
+            let found = "Everything at the top of the old share is in the new one, too. What is inside its folders was not compared.".to_string();
+            return push(Cmd::Care(target, News::Compared(key, Ok((found, false)))));
+        }
+        let around = self.around(id, vmid, &target, &Job::Check);
+        self.rt.spawn(async move {
+            let r = ubuntu::compare(&around, &at, &share).await;
+            push(Cmd::Care(target, News::Compared(key, r)));
+        });
+    }
+
     pub fn on_care(&mut self, target: String, news: News) {
+        if let News::Compared(key, r) = news {
+            // (another one may be picked by now)
+            if let (Some((at, s)), Some(w)) = (self.new_share(), &self.main) {
+                if key == format!("{target} {at} {}:{}", s.server, s.path) {
+                    let (text, bad) = r.unwrap_or_else(|why| (why, true));
+                    w.global::<Servers>().set_compared(text.into());
+                    w.global::<Servers>().set_compared_bad(bad);
+                }
+            }
+            return;
+        }
         let c = self.care.entry(target.clone()).or_default();
         match news {
+            News::Compared(..) => {}
             News::Busy(s) => c.busy = Some(s),
             News::Done(job, done, report) => {
                 c.busy = None;
@@ -203,6 +272,13 @@ impl App {
                     c.at = chrono::Local::now().format("%H:%M").to_string();
                 }
                 c.problem = done.as_ref().err().cloned().unwrap_or_default();
+                if let (Job::Replace(..), Some(w)) = (&job, &self.main) {
+                    let g = w.global::<Servers>();
+                    g.set_share_message(done.as_ref().err().cloned().unwrap_or_default().into());
+                    if done.is_ok() && g.get_inside() == 3 {
+                        g.set_inside(0);
+                    }
+                }
                 if let (Job::Add(s), Some(w)) = (&job, &self.main) {
                     let g = w.global::<Servers>();
                     g.set_share_message(done.as_ref().err().cloned().unwrap_or_default().into());
@@ -271,6 +347,16 @@ impl App {
                     _ => return,
                 };
                 self.start_job(&id, vmid, job);
+            }
+            ServerClick::OpenChange(id, vmid, at) => self.open_change(&id, vmid, &at),
+            ServerClick::Compare(id, vmid) => self.compare(&id, vmid),
+            ServerClick::Change(id, vmid) => {
+                let (Some((at, share)), Some(w)) = (self.new_share(), &self.main) else { return };
+                let why = share.problem().unwrap_or_default();
+                w.global::<Servers>().set_share_message(why.into());
+                if why.is_empty() {
+                    self.start_job(&id, vmid, Job::Replace(at, share));
+                }
             }
             ServerClick::Apply(id, vmid, i) => {
                 let d = self.target(&id, vmid).and_then(|t| self.care.get(&t)?.report.as_ref()?.differences(&self.settings.setup).into_iter().nth(i as usize));
@@ -398,6 +484,9 @@ pub enum ServerClick {
     UpdateAll,
     Act(String, u32),
     Upgrade(String, u32),
+    OpenChange(String, u32, String),
+    Compare(String, u32),
+    Change(String, u32),
     Share(String, u32, String, String),
     Apply(String, u32, i32),
     Mount(String, u32),
@@ -415,6 +504,9 @@ pub fn wire(w: &MainWindow) {
     g.on_update_all(move || send(ServerClick::UpdateAll));
     g.on_act(move |id, vmid| send(ServerClick::Act(id.into(), vmid as u32)));
     g.on_upgrade(move |id, vmid| send(ServerClick::Upgrade(id.into(), vmid as u32)));
+    g.on_open_change(move |id, vmid, t| send(ServerClick::OpenChange(id.into(), vmid as u32, t.into())));
+    g.on_compare(move |id, vmid| send(ServerClick::Compare(id.into(), vmid as u32)));
+    g.on_change(move |id, vmid| send(ServerClick::Change(id.into(), vmid as u32)));
     g.on_share(move |id, vmid, t, a| send(ServerClick::Share(id.into(), vmid as u32, t.into(), a.into())));
     g.on_apply(move |id, vmid, i| send(ServerClick::Apply(id.into(), vmid as u32, i)));
     g.on_mount(move |id, vmid| send(ServerClick::Mount(id.into(), vmid as u32)));

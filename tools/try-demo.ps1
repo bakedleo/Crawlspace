@@ -147,6 +147,9 @@ try {
   Press "Mount"
   [void](Find "/mnt/photos" 40)
   Shot "6-ubuntu-server-share"
+  Press "Change /mnt/old-nas"
+  Shot "6-ubuntu-server-change"
+  Press "Cancel"
   Scroll "Crawlspace" 40 264
   Press "Upgrade media-server"
   Press "Upgrade"               # asked once more

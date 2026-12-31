@@ -379,6 +379,15 @@ impl Share {
         format!("/mnt/{}", self.name)
     }
 
+    fn source(&self) -> String {
+        format!("{}:{}", self.server, self.path.trim_end_matches('/'))
+    }
+
+    fn line(&self, target: &str) -> String {
+        let ro = if self.read_only { "ro," } else { "" };
+        format!("{}  {target}  nfs  defaults,{ro}_netdev,nofail,x-systemd.automount  0  0", self.source().replace(' ', r"\040"))
+    }
+
     pub fn problem(&self) -> Option<&'static str> {
         let plain = |s: &str| s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
         if !valid_host(&self.server) || crate::core::settings::is_ip(&self.server) || self.server.contains(':') {
@@ -406,9 +415,16 @@ pub fn add(fstab: &str, s: &Share) -> Result<String, String> {
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
-    let ro = if s.read_only { "ro," } else { "" };
-    let path = s.path.trim_end_matches('/').replace(' ', r"\040");
-    Ok(out + &format!("{MARK} {}\n{}:{path}  {target}  nfs  defaults,{ro}_netdev,nofail,x-systemd.automount  0  0\n", s.name, s.server))
+    Ok(out + &format!("{MARK} {}\n{}\n", s.name, s.line(&target)))
+}
+
+/// Points the folder of a line at another share. Whoever wrote the line, it is ours then.
+pub fn replace(fstab: &str, target: &str, s: &Share) -> Option<String> {
+    let lines: Vec<&str> = fstab.split_inclusive('\n').collect();
+    let i = line_of(&lines, target)?;
+    let marked = i > 0 && lines[i - 1].starts_with(MARK);
+    let new = format!("{MARK} {}\n{}\n", unescaped(target).rsplit('/').next().unwrap_or_default(), s.line(target));
+    Some(lines[..i - marked as usize].iter().copied().chain([new.as_str()]).chain(lines[i + 1..].iter().copied()).collect())
 }
 
 /// Takes out a share that Crawlspace added, or None.
@@ -435,6 +451,7 @@ pub enum Change {
     Add,
     Remove,
     TakeOver,
+    Replace,
 }
 
 /// Installs what mounts NFS shares, where it is missing.
@@ -469,6 +486,25 @@ systemctl is-active -q "$auto" && systemctl stop "$auto""#,
             r#"rmdir "$t" 2>/dev/null"#,
         ),
         Change::TakeOver => ("", ""),
+        // (the file is new when the old share goes, so the way back is the same for all that fails)
+        Change::Replace => (
+            r#"had=0; findmnt -rn -t nfs,nfs4,cifs --mountpoint "$t" >/dev/null && had=1
+systemctl is-active -q "$auto" && had=1
+lazy=; timeout -k 1 8 stat -t "$t/." >/dev/null 2>&1; [ $? -ge 124 ] && lazy=-l
+back() { cp -p /etc/fstab.before-crawlspace /etc/fstab; systemctl daemon-reload; }"#,
+            r#"if findmnt -rn -t nfs,nfs4,cifs --mountpoint "$t" >/dev/null && ! timeout -k 2 30 umount $lazy "$t" >&2; then back; exit 35; fi
+systemctl stop "$auto" 2>/dev/null
+mkdir -p "$t"
+systemctl start "$auto"
+timeout -k 2 40 stat -t "$t/." >/dev/null 2>&1
+if ! findmnt -rn -t nfs,nfs4 --mountpoint "$t" >/dev/null; then
+  journalctl -q -u "$unit" -n 6 -o cat --no-pager >&2
+  systemctl stop "$auto" "$unit" 2>/dev/null
+  back
+  if [ $had = 1 ]; then systemctl start "$auto" 2>/dev/null || timeout -k 2 40 mount "$t" >&2 || exit 37; fi
+  exit 36
+fi"#,
+        ),
     };
     format!(
         r#"{{
@@ -492,6 +528,57 @@ exit 0
         new = packed(new),
         target = quoted(&unescaped(target)),
     )
+}
+
+/// Looks at a share beside the one that is mounted at `target`, without changing anything.
+pub fn compare_script(target: &str, s: &Share) -> String {
+    format!(
+        r#"{{ export LC_ALL=C; t={}; src={}
+command -v mount.nfs >/dev/null || exit 33
+d=$(mktemp -d) || exit 1; a=$(mktemp); b=$(mktemp)
+trap 'umount -l "$d" 2>/dev/null; rmdir "$d"; rm -f "$a" "$b"' EXIT
+timeout -k 2 40 mount -t nfs -o ro,soft,timeo=50,retrans=2 "$src" "$d" >&2 || exit 32
+timeout -k 1 30 ls -A "$d" >"$b" || exit 38
+if timeout -k 1 20 stat -t "$t/." >/dev/null 2>&1 && findmnt -rn -t nfs,nfs4,cifs --mountpoint "$t" >/dev/null && timeout -k 1 30 ls -A "$t" >"$a"; then
+  echo "old=$(wc -l <"$a")"
+  sort -o "$a" "$a"; sort -o "$b" "$b"
+  comm -23 "$a" "$b" | while IFS= read -r n; do echo "miss=$n"; done
+  for l in /proc/[0-9]*/cwd /proc/[0-9]*/fd/*; do
+    case "$(readlink "$l" 2>/dev/null)" in "$t"|"$t"/*) p=${{l#/proc/}}; cat "/proc/${{p%%/*}}/comm" ;; esac
+  done 2>/dev/null | sort -u | head -n 5 | while IFS= read -r n; do echo "busy=$n"; done
+fi
+echo "new=$(wc -l <"$b")"
+echo end=1
+}} </dev/null
+"#,
+        quoted(&unescaped(target)),
+        quoted(&s.source()),
+    )
+}
+
+/// What the comparison found, in words. The second: whether it is something to look at first.
+pub fn compared(text: &str) -> Option<(String, bool)> {
+    let all = |k: &str| text.lines().filter_map(|l| l.split_once('=')).filter(|l| l.0 == k).map(|l| l.1.trim().to_string()).collect::<Vec<_>>();
+    all("end").first()?;
+    let new: u32 = all("new").first()?.parse().ok()?;
+    let old: Option<u32> = all("old").first().and_then(|n| n.parse().ok());
+    let missing = all("miss");
+    let (mut say, mut bad) = match old {
+        _ if new == 0 => ("The new share is empty. Copy the files there first.".to_string(), true),
+        None => ("The share that is there now does not answer, so they can't be compared.".into(), true),
+        Some(_) if missing.is_empty() => ("Everything at the top of the old share is in the new one, too. What is inside its folders was not compared.".into(), false),
+        Some(old) => {
+            let some = missing.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+            let more = if missing.len() > 5 { format!(" and {} more", missing.len() - 5) } else { String::new() };
+            (format!("{} of the {old} files and folders at the top are missing in the new share: {some}{more}.", missing.len()), true)
+        }
+    };
+    let busy = all("busy");
+    if !busy.is_empty() {
+        say += &format!(" Stop {} on the server first, because it uses this folder now.", busy.join(", "));
+        bad = true;
+    }
+    Some((say, bad))
 }
 
 /// Mounts a share that is in the file.
@@ -519,6 +606,9 @@ pub fn why(code: Option<i32>) -> &'static str {
         Some(33) => "Ubuntu could not install nfs-common, which mounts NFS shares. The log says why.",
         Some(34) => "This folder has files in it already, and the share would hide them. Pick another name.",
         Some(35) => "Something on the server still uses this share, so it stays. Stop that first.",
+        Some(36) => "The NAS did not give the new share, so the old one is back. Check that the NAS allows this server.",
+        Some(37) => "The NAS did not give the new share. The old line is back in fstab, but that share could not be mounted again either.",
+        Some(38) => "This server may not look into the new share.",
         _ => "It did not work. The log says why.",
     }
 }
@@ -582,5 +672,21 @@ mod tests {
         for s in [script(Change::Add), script(Change::Remove), mount_script("/mnt/videos")] {
             assert!(std::process::Command::new("bash").args(["-n", "-c", &s]).status().unwrap().success());
         }
+    }
+
+    #[test]
+    fn points_a_folder_at_another_share() {
+        let s = Share { server: "nas.lan".into(), path: "/mnt/tank/my films/".into(), name: "x".into(), read_only: true };
+        let new = replace(FSTAB, "/mnt/old-nas", &s).unwrap();
+        let line = r"nas.lan:/mnt/tank/my\040films  /mnt/old-nas  nfs  defaults,ro,_netdev,nofail,x-systemd.automount  0  0";
+        assert_eq!(new, FSTAB.replace("192.168.1.9:/volume1/video /mnt/old-nas nfs ro,soft 0 0", &format!("{MARK} old-nas\n{line}\n")));
+        // again: still one comment
+        let again = replace(&new, "/mnt/old-nas", &Share { read_only: false, ..s.clone() }).unwrap();
+        assert_eq!(again, new.replace("defaults,ro,", "defaults,"));
+        assert!(mounts(&again)[0].ours && replace(FSTAB, "/", &s).is_none() && replace(FSTAB, "/mnt/none", &s).is_none());
+        assert_eq!(compared("old=3\nmiss=a b\nmiss=c\nnew=1\nbusy=smbd\nend=1\n").unwrap(), ("2 of the 3 files and folders at the top are missing in the new share: a b, c. Stop smbd on the server first, because it uses this folder now.".into(), true));
+        assert!(!compared("old=3\nnew=4\nend=1\n").unwrap().1);
+        assert!(compared("new=0\nend=1").unwrap().0.contains("is empty") && compared("new=2\nend=1").unwrap().0.contains("does not answer"));
+        assert_eq!(compared("old=3\nnew=4\n"), None);
     }
 }
