@@ -1,13 +1,13 @@
 // The page of the users and groups of a TrueNAS, and what each group may do in its datasets.
-import { Button, CheckBox, ComboBox, LineEdit, Switch } from "std-widgets.slint";
-import { Look, Icon, Ic, IconButton, Page, Gap, Mid, Card, Hint, SectionTitle, SettingCard, RowCard } from "shared.slint";
+import { ComboBox, LineEdit, Switch } from "std-widgets.slint";
+import { Look, Ic, Page, Gap, Hint, SettingCard, RowCard, EndCard, EmptyCard, Heading } from "shared.slint";
 
 export struct RightsRow { path: string, name: string, summary: string, editable: bool }
 // level is 0 no access, 1 read only, 2 read and change
 export struct LevelRow { name: string, level: int }
 export struct MemberRow { id: int, name: string, details: string, admin: bool }
 export struct GroupRow { id: int, name: string, details: string }
-export struct PickRow { id: int, name: string, on: bool }
+export struct PickRow { id: int, name: string, details: string, on: bool }
 
 export global People {
     in property <[string]> nases;
@@ -21,13 +21,14 @@ export global People {
     in property <[MemberRow]> members;
     in property <[GroupRow]> groups;
     // the opened dataset with its levels
-    in property <string> opened;
+    in-out property <string> opened;
     in property <[LevelRow]> levels;
     in-out property <bool> all-files: true;
     in property <bool> changed-levels;
     // what these levels take away from servers
     in property <string> levels-warning;
-    // 0 nothing, 1 a new person, 2 a new group, 3 the person `member` is edited
+    // 0 the lists, 1 a new person, 2 a new group, 3 the person `member`, 4 the group `member`,
+    // 5 permissions are reset, of the datasets in `picks`
     in-out property <int> form;
     in property <int> member;
     // an admin: only the groups can be changed here
@@ -36,7 +37,9 @@ export global People {
     in-out property <string> full-name;
     in-out property <string> password;
     in-out property <bool> signs-in: true;
+    // the groups of the person, or the people of the group
     in property <[PickRow]> picks;
+    in property <bool> changed-picks;
     in property <string> message;
     callback pick-nas();
     callback open(string);
@@ -45,178 +48,142 @@ export global People {
     callback start(int, int);
     callback pick(int, bool);
     callback save();
+    callback reset();
     callback drop-member(int);
     callback drop-group(int);
     callback close-notice();
 }
 
-component RightsCard inherits Card {
+// What each group may do in one dataset.
+component RightsPage inherits Page {
     in property <RightsRow> d;
-    property <bool> open: People.opened == root.d.path;
-    VerticalLayout {
-        HorizontalLayout {
-            padding: 12px;
-            padding-left: 18px;
-            padding-right: 18px;
-            spacing: 14px;
-            Mid { Icon { text: Ic.storage; width: 20px; font-size: 18px; } }
-            VerticalLayout {
-                horizontal-stretch: 1;
-                alignment: center;
-                spacing: 2px;
-                Text { text: root.d.name; font-size: 14px; color: Look.text; overflow: elide; }
-                Text { text: root.d.summary; font-size: 12px; color: Look.text-dim; wrap: word-wrap; }
-            }
-            if root.d.editable: Mid { IconButton {
-                icon: root.open ? Ic.up : Ic.down;
-                label: (root.open ? "Fewer options for " : "More options for ") + root.d.name;
-                clicked => { People.open(root.open ? "" : root.d.path); }
-            } }
-        }
-        if root.open: Rectangle { height: 1px; background: Look.card-border; }
-        if root.open: VerticalLayout {
-            padding: 14px;
-            padding-left: 52px;
-            padding-right: 18px;
-            spacing: 8px;
-            for l[i] in People.levels: HorizontalLayout {
-                spacing: 12px;
-                Text { text: l.name; horizontal-stretch: 1; font-size: 14px; color: Look.text; vertical-alignment: center; overflow: elide; }
-                ComboBox { width: 200px; accessible-label: l.name + " in " + root.d.name; model: ["No Access", "Read Only", "Read and Change"]; current-index: l.level; selected => { People.level(i, self.current-index); } }
-            }
-            HorizontalLayout {
-                spacing: 12px;
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    alignment: center;
-                    Text { text: "Apply to Existing Files"; font-size: 14px; color: Look.text; }
-                    Text { text: People.all-files ? "Files that are there now get these permissions too, whoever wrote them. Special ones that some of them have are lost" : "Off: files that are there now keep their old permissions, also for a group that gets No Access"; font-size: 12px; color: Look.text-dim; wrap: word-wrap; }
-                }
-                Mid { Switch { accessible-label: "Apply to Existing Files"; checked <=> People.all-files; } }
-            }
-            if People.levels-warning != "": Text { text: People.levels-warning; font-size: 12px; color: Look.bad; wrap: word-wrap; }
-            HorizontalLayout {
-                spacing: 8px;
-                alignment: end;
-                Button { text: "Cancel"; clicked => { People.open(""); } }
-                Button { text: "Apply"; primary: true; enabled: (People.changed-levels || People.all-files) && !People.busy; clicked => { People.save-levels(); } }
-            }
-        }
+    of: "Users and Groups";
+    title: root.d.name;
+    back => { People.open(""); }
+    save: "Save";
+    save-ready: (People.changed-levels || People.all-files) && !People.busy;
+    saved => { People.save-levels(); }
+    dirty: People.changed-levels;
+    message: People.message;
+    note: People.busy ? "Working. A lot of files take a while." : "";
+    Heading { text: "What Groups Can Do"; }
+    for l[i] in People.levels: SettingCard { icon: Ic.people; title: l.name; control-width: 200px; fill: true; ComboBox { accessible-label: l.name + " in " + root.d.name; model: ["No Access", "Read Only", "Read and Change"]; current-index: l.level; selected => { People.level(i, self.current-index); } } }
+    if People.levels-warning != "": Text { text: People.levels-warning; font-size: 12px; color: Look.bad; wrap: word-wrap; }
+    Gap { }
+    SettingCard {
+        icon: Ic.share;
+        title: "Apply to Existing Files";
+        description: People.all-files ? "Files that are there now get these permissions too, whoever wrote them. Special ones that some of them have are lost" : "Off: files that are there now keep their old permissions, also for a group that gets No Access";
+        control-width: 80px;
+        Switch { accessible-label: "Apply to Existing Files"; checked <=> People.all-files; }
     }
 }
 
-component Form inherits Card {
-    VerticalLayout {
-        padding: 18px;
-        spacing: 10px;
-        SectionTitle { text: People.form == 1 ? "Add a Person" : People.form == 2 ? "Add a Group" : (People.admin ? "Groups of " : "Edit ") + People.name; }
-        if People.form == 1: HorizontalLayout {
-            spacing: 8px;
-            LineEdit { horizontal-stretch: 1; accessible-label: "User Name"; placeholder-text: "User name"; text <=> People.name; }
-            LineEdit { horizontal-stretch: 1; accessible-label: "Full Name"; placeholder-text: "Full name (optional)"; text <=> People.full-name; }
-        }
-        if People.form == 2: LineEdit { accessible-label: "Name of the Group"; placeholder-text: "family"; text <=> People.name; }
-        if People.form == 1: HorizontalLayout {
-            spacing: 12px;
-            VerticalLayout {
-                horizontal-stretch: 1;
-                alignment: center;
-                Text { text: "Signs In to SMB Shares"; font-size: 14px; color: Look.text; }
-                Text { text: "Off: it only owns the files that servers write by NFS, and has no password"; font-size: 12px; color: Look.text-dim; wrap: word-wrap; }
-            }
-            Mid { Switch { accessible-label: "Signs In to SMB Shares"; checked <=> People.signs-in; } }
-        }
-        if (People.form == 3 && !People.admin) || (People.form == 1 && People.signs-in): LineEdit { accessible-label: "Password of the Person"; input-type: password; placeholder-text: People.form == 3 ? "New password (empty: it stays)" : "Password, for signing in from Windows"; text <=> People.password; }
-        if People.form != 2 && People.picks.length > 0: Text { text: "In These Groups"; font-size: 12px; color: Look.text-dim; }
-        if People.form == 3 && People.picks.length == 0: Hint { text: "There is no group yet. Add one below."; }
-        if People.form != 2: VerticalLayout {
-            spacing: 4px;
-            for p[i] in People.picks: HorizontalLayout { alignment: start; CheckBox { text: p.name; checked: p.on; toggled => { People.pick(i, self.checked); } } }
-        }
-        if People.message != "": Text { text: People.message; font-size: 12px; color: Look.bad; wrap: word-wrap; }
-        HorizontalLayout {
-            spacing: 8px;
-            alignment: start;
-            Button { text: People.form == 3 ? "Save" : "Add"; accessible-label: People.form == 3 ? "Save the Person" : People.form == 2 ? "Add the Group" : "Add the Person"; primary: true; enabled: !People.busy; clicked => { People.save(); } }
-            Button { text: "Cancel"; clicked => { People.password = ""; People.form = 0; } }
-        }
+component Picks inherits VerticalLayout {
+    in property <string> icon;
+    spacing: 6px;
+    for p[i] in People.picks: SettingCard { icon: root.icon; title: p.name; description: p.details; control-width: 80px; Switch { accessible-label: p.name; checked: p.on; toggled => { People.pick(i, self.checked); } } }
+}
+
+// A person, a new one or one that is there.
+component PersonPage inherits Page {
+    property <bool> new: People.form == 1;
+    of: "Users and Groups";
+    title: root.new ? "Add a Person" : People.name;
+    back => { People.password = ""; People.form = 0; }
+    save: root.new ? "Add" : "Save";
+    save-label: root.new ? "Add the Person" : "Save the Person";
+    save-ready: !People.busy;
+    saved => { People.save(); }
+    message: People.message;
+    dirty: (root.new && People.name != "") || People.password != "" || People.changed-picks;
+    if root.new: SettingCard { icon: Ic.tag; title: "User Name"; description: "Small letters, such as alex"; control-width: 260px; fill: true; LineEdit { accessible-label: "User Name"; placeholder-text: "alex"; text <=> People.name; } }
+    if root.new: SettingCard { icon: Ic.person; title: "Full Name"; description: "Optional"; control-width: 260px; fill: true; LineEdit { accessible-label: "Full Name"; text <=> People.full-name; } }
+    if root.new: SettingCard { icon: Ic.desktop; title: "Signs In to SMB Shares"; description: "Off: it has no password, and only owns files"; control-width: 80px; Switch { accessible-label: "Signs In to SMB Shares"; checked <=> People.signs-in; } }
+    if (!root.new && !People.admin) || (root.new && People.signs-in): SettingCard { icon: Ic.key; title: root.new ? "Password" : "New Password"; description: root.new ? "For signing in from Windows" : "Leave it empty to keep the one it has"; control-width: 260px; fill: true; LineEdit { accessible-label: "Password of the Person"; input-type: password; text <=> People.password; } }
+    if People.admin && !root.new: Hint { text: "An admin of the TrueNAS. Its password and everything else are changed on the web page of the TrueNAS."; }
+    Gap { }
+    Heading { text: "Groups"; hint: People.picks.length == 0 ? "There is no group yet" : ""; }
+    Picks { icon: Ic.people; }
+    if !root.new && !People.admin: Gap { }
+    if !root.new && !People.admin: EndCard { name: "Delete This Person"; about: "Files that belong to this person stay, without an owner"; action: "Delete"; label: "Delete " + People.name; question: "Delete " + People.name + "? Files that belong to this person stay, without an owner."; ready: !People.busy; act => { People.drop-member(People.member); } }
+}
+
+component GroupPage inherits Page {
+    property <bool> new: People.form == 2;
+    of: "Users and Groups";
+    title: root.new ? "Add a Group" : People.name;
+    back => { People.form = 0; }
+    save: root.new ? "Add" : "Save";
+    save-label: root.new ? "Add the Group" : "Save the Group";
+    save-ready: !People.busy;
+    saved => { People.save(); }
+    message: People.message;
+    dirty: (root.new && People.name != "") || People.changed-picks;
+    if root.new: SettingCard { icon: Ic.tag; title: "Name"; description: "Small letters, such as family"; control-width: 260px; fill: true; LineEdit { accessible-label: "Name of the Group"; placeholder-text: "family"; text <=> People.name; } }
+    if root.new: Gap { }
+    Heading { text: "People in It"; hint: People.picks.length == 0 ? "There is nobody yet" : ""; }
+    Picks { icon: Ic.person; }
+    if !root.new && !People.admin: Gap { }
+    if !root.new && !People.admin: EndCard { name: "Delete This Group"; about: "Its people stay, but lose what it lets them do"; action: "Delete"; label: "Delete the group " + People.name; question: "Delete " + People.name + "? Its people stay, but lose what it lets them do."; ready: !People.busy; act => { People.drop-group(People.member); } }
+}
+
+// Everything anew: for datasets whose permissions are a mess.
+component ResetPage inherits Page {
+    of: "Users and Groups";
+    title: "Reset Permissions";
+    back => { People.form = 0; }
+    message: People.message;
+    note: People.busy ? "Working. A lot of files take a while." : "";
+    Hint { text: "For permissions that are a mess. Crawlspace takes a snapshot of each dataset first. Then root owns everything in it, and all old permissions make place for the ones that you pick here, also on the files that are there. No file is changed or deleted. Datasets inside of a picked one are left alone. Try it with a small dataset first."; }
+    Gap { }
+    Heading { text: "Datasets to Reset"; }
+    Picks { icon: Ic.storage; }
+    Gap { }
+    Heading { text: "What Groups Can Do Then"; hint: "In all datasets that you picked. Servers keep what their NFS shares let them do"; }
+    for l[i] in People.levels: SettingCard { icon: Ic.people; title: l.name; control-width: 200px; fill: true; ComboBox { accessible-label: l.name + " after the reset"; model: ["No Access", "Read Only", "Read and Change"]; current-index: l.level; selected => { People.level(i, self.current-index); } } }
+    Gap { }
+    EndCard {
+        icon: Ic.restart;
+        name: "Reset Permissions";
+        about: People.changed-picks ? "A snapshot of each dataset is taken first" : "Pick a dataset above first";
+        action: People.busy ? "Working…" : "Reset";
+        yes: "Reset";
+        label: "Reset the Permissions";
+        question: "Replace all permissions in the picked datasets? Who has access by the old ones and is not in this list loses it.";
+        ready: People.changed-picks && !People.busy;
+        act => { People.reset(); }
     }
 }
 
-export component PeoplePage inherits Page {
+export component PeoplePage inherits Rectangle {
     callback connections();
-    property <int> dropping: -1;
-    title: "Users and Groups";
-    notice: People.notice;
-    notice-bad: People.notice-bad;
-    close-notice => { People.close-notice(); }
-    action: People.ready ? "Add a Person" : "";
-    act => { People.start(1, 0); }
-    if People.nases.length == 0: Card {
-        HorizontalLayout {
-            padding: 18px;
-            spacing: 14px;
-            Icon { text: Ic.person; width: 20px; font-size: 18px; }
-            VerticalLayout {
-                horizontal-stretch: 1;
-                alignment: center;
-                spacing: 2px;
-                Text { text: "No TrueNAS Yet"; font-size: 14px; color: Look.text; }
-                Hint { text: "Connect one, and its users and groups appear here."; }
-            }
-            Mid { Button { text: "Connect TrueNAS"; primary: true; clicked => { root.connections(); } } }
-        }
+    if People.form == 0 && People.opened == "": Page {
+        title: "Users and Groups";
+        notice: People.notice;
+        notice-bad: People.notice-bad;
+        close-notice => { People.close-notice(); }
+        if People.nases.length == 0: EmptyCard { icon: Ic.person; title: "No TrueNAS Yet"; sub: "Connect one, and its users and groups appear here."; action: "Connect TrueNAS"; act => { root.connections(); } }
+        if People.nases.length > 1: SettingCard { icon: Ic.storage; title: "TrueNAS"; description: "Each one has its own users and groups"; control-width: 300px; fill: true; ComboBox { accessible-label: "TrueNAS"; model: People.nases; current-index <=> People.nas; selected => { People.pick-nas(); } } }
+        if People.problem != "": Text { text: People.problem; font-size: 12px; color: Look.bad; wrap: word-wrap; }
+        if People.nases.length > 0 && !People.ready && People.problem == "": Hint { text: "Asking the TrueNAS…"; }
+        if People.ready: Heading { text: "People"; hint: "Who signs in to the shares from Windows"; add: "Add"; label: "Add a Person"; ready: !People.busy; act => { People.start(1, 0); } }
+        if People.ready && People.members.length == 0: EmptyCard { icon: Ic.person; title: "Nobody Yet"; sub: "Servers need no user here. Pick them on the Shares page"; }
+        for m in People.ready ? People.members : []: RowCard { icon: Ic.person; title: m.name; sub: m.details; opens: !People.busy; open => { People.start(3, m.id); } }
+        if People.ready: Gap { }
+        if People.ready: Heading { text: "Groups"; hint: "Put people in groups, then choose what each group can do"; add: "Add"; label: "Add a Group"; ready: !People.busy; act => { People.start(2, 0); } }
+        if People.ready && People.groups.length == 0: EmptyCard { icon: Ic.people; title: "No Group Yet"; sub: "Such as family, for everybody who may see the photos"; }
+        for g in People.ready ? People.groups : []: RowCard { icon: Ic.people; title: g.name; sub: g.details; opens: !People.busy; open => { People.start(4, g.id); } }
+        if People.ready: Gap { }
+        if People.ready: Heading { text: "What Groups Can Do"; hint: "In each dataset"; }
+        if People.ready && People.datasets.length == 0: EmptyCard { icon: Ic.storage; title: "No Dataset Yet"; sub: "Add one on the Shares page"; }
+        for d in People.ready ? People.datasets : []: RowCard { icon: Ic.storage; title: d.name; sub: d.summary; opens: d.editable && !People.busy; open => { People.open(d.path); } }
+        if People.ready && People.datasets.length > 0: RowCard { icon: Ic.restart; title: "Reset Permissions"; sub: "Start again with clean ones, for one or several datasets"; opens: !People.busy; open => { People.start(5, 0); } }
     }
-    if People.nases.length > 1: SettingCard { icon: Ic.storage; title: "TrueNAS"; description: "Each one has its own users and groups"; control-width: 300px; fill: true; ComboBox { accessible-label: "TrueNAS"; model: People.nases; current-index <=> People.nas; selected => { People.pick-nas(); } } }
-    if People.problem != "": Text { text: People.problem; font-size: 12px; color: Look.bad; wrap: word-wrap; }
-    if People.nases.length > 0 && !People.ready && People.problem == "": Hint { text: "Asking the TrueNAS…"; }
-    if People.ready: Card {
-        HorizontalLayout {
-            padding: 14px;
-            padding-left: 18px;
-            padding-right: 18px;
-            spacing: 14px;
-            Mid { Icon { text: Ic.info; width: 20px; font-size: 18px; } }
-            VerticalLayout {
-                horizontal-stretch: 1;
-                spacing: 2px;
-                Text { text: "Put people in groups, then choose what each group can do."; font-size: 14px; color: Look.text; wrap: word-wrap; }
-                Hint { text: "Windows signs in to a share as a person. An Ubuntu server does not sign in, so its files belong to one person you pick for that share."; }
-            }
-        }
-    }
-    if People.ready && (People.form == 1 || People.form == 2): Form { }
-    if People.ready: Gap { }
-    if People.ready: SectionTitle { text: "What Groups Can Do"; }
-    if People.ready && People.datasets.length == 0: Hint { text: "This TrueNAS has no dataset yet. Make one on the Shares page."; }
-    for d in People.ready ? People.datasets : []: RightsCard { d: d; }
-    if People.ready: Gap { }
-    if People.ready: SectionTitle { text: "People"; }
-    for m in People.ready ? People.members : []: VerticalLayout {
-        spacing: 6px;
-        RowCard {
-            icon: Ic.person;
-            title: m.name;
-            sub: root.dropping == m.id ? "Delete " + m.name + "? Files that belong to this user stay, without an owner." : m.details;
-            if root.dropping != m.id: Mid { Button { text: m.admin ? "Groups" : "Edit"; accessible-label: (m.admin ? "Groups of " : "Edit ") + m.name; enabled: !People.busy; clicked => { People.start(3, m.id); } } }
-            if !m.admin && root.dropping != m.id: Mid { Button { text: "Remove"; accessible-label: "Remove " + m.name; enabled: !People.busy; clicked => { root.dropping = m.id; } } }
-            if root.dropping == m.id: Mid { Button { text: "Delete"; primary: true; clicked => { root.dropping = -1; People.drop-member(m.id); } } }
-            if root.dropping == m.id: Mid { Button { text: "Keep"; clicked => { root.dropping = -1; } } }
-        }
-        if People.form == 3 && People.member == m.id: Form { }
-    }
-    if People.ready: Gap { }
-    if People.ready: HorizontalLayout {
-        SectionTitle { text: "Groups"; horizontal-stretch: 1; vertical-alignment: center; }
-        Button { text: "Add a Group"; clicked => { People.start(2, 0); } }
-    }
-    if People.ready && People.groups.length == 0: Hint { text: "No group yet."; }
-    for g in People.ready ? People.groups : []: RowCard {
-        icon: Ic.tag;
-        title: g.name;
-        sub: root.dropping == -2 - g.id ? "Delete the group " + g.name + "? Its people stay, but lose what it lets them do." : g.details;
-        if root.dropping != -2 - g.id: Mid { Button { text: "Remove"; accessible-label: "Remove the group " + g.name; enabled: !People.busy; clicked => { root.dropping = -2 - g.id; } } }
-        if root.dropping == -2 - g.id: Mid { Button { text: "Delete"; primary: true; clicked => { root.dropping = -1; People.drop-group(g.id); } } }
-        if root.dropping == -2 - g.id: Mid { Button { text: "Keep"; clicked => { root.dropping = -1; } } }
+    if People.form == 1 || People.form == 3: PersonPage { }
+    if People.form == 2 || People.form == 4: GroupPage { }
+    if People.form == 5: ResetPage { }
+    for d in People.form == 0 ? People.datasets : []: Rectangle {
+        if People.opened == d.path: RightsPage { d: d; }
     }
 }

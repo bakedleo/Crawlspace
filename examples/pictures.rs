@@ -93,28 +93,51 @@ fn servers(g: &Servers) {
     ])));
     g.set_can_update_all(true);
     g.set_snapshot(true);
-    g.set_opened("attic/101".into());
 }
 
-/// Its users and groups: one dataset open, or a form.
+/// Its users and groups: the lists, or one of their pages.
 fn people(g: &People, name: &str) {
     let r = crawlspace::core::rights::demo();
     g.set_nases(view::strings(["truenas.home.arpa"].into_iter()));
     g.set_ready(true);
     view::people(g, &r);
-    let pick = |id, name: &str, on| PickRow { id, name: name.into(), on };
-    g.set_picks(ModelRc::new(VecModel::from(vec![pick(1, "family", true), pick(2, "guests", false)])));
-    if name == "people-small" {
-        g.set_form(1);
-        g.set_message("This name is taken already.".into());
-        return g.set_name("alex".into());
+    let picks = |all: &[(&str, &str, bool)]| ModelRc::new(VecModel::from(all.iter().enumerate().map(|(i, (n, d, on))| PickRow { id: i as i32, name: (*n).into(), details: (*d).into(), on: *on }).collect::<Vec<_>>()));
+    let form = |f, name: &str| {
+        g.set_form(f);
+        g.set_name(name.into());
+    };
+    let levels = |all: Vec<(crawlspace::core::rights::Who, String)>, of: &str| {
+        g.set_levels(ModelRc::new(VecModel::from(all.into_iter().map(|(w, n)| LevelRow { name: n.into(), level: r.acls.get(of).map_or(0, |a| a.level(w) as i32) }).collect::<Vec<_>>())));
+    };
+    match name {
+        "people-add" => {
+            form(1, "alex");
+            g.set_picks(picks(&[("family", "", true), ("guests", "", false)]));
+            g.set_message("This name is taken already.".into());
+        }
+        "people-person" => {
+            form(3, "alex");
+            g.set_picks(picks(&[("family", "", true), ("guests", "", false)]));
+        }
+        "people-group" => {
+            form(4, "family");
+            g.set_picks(picks(&[("alex", "", true), ("media", "", true), ("sam", "", false)]));
+        }
+        "people-reset" => {
+            form(5, "");
+            g.set_picks(picks(&[("tank/archive", "Servers by NFS (media) may read", true), ("tank/photos", "family may read and change", false)]));
+            g.set_changed_picks(true);
+            levels(r.everyone(), "");
+        }
+        "people-rights" => {
+            levels(r.whom("/mnt/tank/videos"), "/mnt/tank/videos");
+            g.set_all_files(true);
+            g.set_levels_warning("Servers change files here by NFS as media. Without Read and Change, the apps on them can't.".into());
+            g.set_changed_levels(true);
+            g.set_opened("/mnt/tank/videos".into());
+        }
+        _ => {}
     }
-    let acl = &r.acls["/mnt/tank/videos"];
-    g.set_levels(ModelRc::new(VecModel::from(r.whom("/mnt/tank/videos").into_iter().map(|(w, n)| LevelRow { name: n.into(), level: acl.level(w) as i32 }).collect::<Vec<_>>())));
-    g.set_all_files(true);
-    g.set_levels_warning("Servers change files here by NFS as media. Without Read and Change, the apps on them can't.".into());
-    g.set_changed_levels(true);
-    g.set_opened("/mnt/tank/videos".into());
 }
 
 /// A made-up TrueNAS, with a dataset that is about to be shared.
@@ -137,11 +160,15 @@ fn truenas(g: &Shares, name: &str) {
     g.set_owner(3);
     let server = |n: &str, d: &str, how| MountRow { name: n.into(), details: d.into(), how };
     g.set_servers(ModelRc::new(VecModel::from(vec![server("media-server", "VM 101 on pve", 2), server("web", "Not checked, so Crawlspace does not know what it mounts", 0)])));
-    g.set_opened("truenas.home.arpa/tank/audio".into());
-    if name == "shares-small" {
+    if name == "shares-open" {
+        g.set_opened("truenas.home.arpa/tank/audio".into());
+    }
+    if name == "shares" {
+        g.set_notice("The shares of /mnt/tank/videos are changed.".into());
+    }
+    if name == "shares-add" {
         g.set_new_on("truenas.home.arpa".into());
         g.set_parents(view::strings(["tank"].into_iter()));
-        g.set_notice("The shares of /mnt/tank/videos are changed.".into());
     }
     if name == "edit-truenas" {
         g.set_editing("truenas.home.arpa".into());
@@ -151,9 +178,58 @@ fn truenas(g: &Shares, name: &str) {
     if name == "connect-truenas" {
         g.set_user("truenas_admin".into());
         g.set_address("nas-2.home.arpa".into());
-        g.set_found_text("These look like a TrueNAS by their names. Nothing is sent to one before you press Save and Connect.".into());
+        g.set_found_text("These look like a TrueNAS by their names. Nothing is sent to one before you press Add.".into());
         let found = |a: &str, d: &str, good| FoundRow { address: a.into(), details: d.into(), good };
-        g.set_found(ModelRc::new(VecModel::from(vec![found("nas-2.home.arpa", "vm-nas-2, VM 113 on pve", true), found("", "vm-nas-1, VM 112 on pve. Give it one on the Virtual Machines page with Set IP and DNS Name", false)])));
+        g.set_found(ModelRc::new(VecModel::from(vec![found("nas-2.home.arpa", "vm-nas-2, VM 113 on pve", true), found("", "vm-nas-1, VM 112 on pve. Give it one on its page under Virtual Machines", false)])));
+    }
+}
+
+/// The page for a new machine, or how far one is.
+fn new_machine(w: &New, name: &str) {
+    w.set_open(true);
+    let mut place = demo_places().remove(0);
+    if name == "new-machine-small" {
+        place.storages.push(crawlspace::core::create::Storage { name: "tank".into(), free: 900 << 30, files: false });
+        w.set_message("There is a machine called vm-photos-1 already.".into());
+    }
+    w.set_places(view::strings(["Attic", "Basement"].into_iter()));
+    view::place(w, &place, "alex", None);
+    w.set_name("photos".into());
+    w.set_full_name("vm-photos-1".into());
+    w.set_disk(60);
+    w.set_memory(8);
+    w.set_cpus(4);
+    w.set_affinity(name != "new-machine-no-affinity");
+    w.set_affinity_missing(name == "new-machine-no-affinity");
+    w.set_cores(ModelRc::new(VecModel::from((0..16).map(|i| (4..8).contains(&i)).collect::<Vec<_>>())));
+    w.set_mac(mac_of([0x5e, 0x0a, 0x73]).into());
+    w.set_dns("photos-1.home.arpa".into());
+    w.set_vmid("150".into());
+    w.set_vmid_note("150 is free.".into());
+    w.set_ip("192.168.1.23".into());
+    w.set_ip_note("A suggestion: DNS has no name for it and nothing answers there. A reservation without a name can't be seen.".into());
+    w.set_shares(ModelRc::new(VecModel::from(vec![
+        ShareChoice { name: "videos".into(), source: "truenas.home.arpa:/mnt/tank/videos".into(), how: 1 },
+        ShareChoice { name: "photos".into(), source: "truenas.home.arpa:/mnt/tank/photos".into(), how: 0 },
+    ])));
+    w.set_unifi(name == "new-machine" || name.starts_with("making"));
+    if name.starts_with("making") {
+        let plan = view::plan(w, &place, "alex", "key", &Default::default());
+        let done = plan.steps().len();
+        let mut m = Making { plan, image_storage: "local".into(), server: "pve1.home.arpa".into(), affinity_key: String::new(), by_hand: None, no_affinity: None, no_shares: vec![], vmid: Some(104), done, failed: None };
+        if name == "making-done-no-affinity" {
+            m.no_shares = vec!["videos: The NAS did not give this share. Check the path, and that the NAS allows this server.".into()];
+            m.no_affinity = Some("Proxmox does not let Crawlspace set it yet. Copy the command and run it on this server, once for a whole cluster.".into());
+        }
+        if name == "making" {
+            m.done = 5;
+        } else if name == "making-failed" || name == "making-clean-up" {
+            w.set_cleaning((name == "making-clean-up") as i32);
+            m.done = 7;
+            m.by_hand = Some("UniFi does not answer.".into());
+            m.failed = Some("Nothing answers at photos-1.home.arpa. Check in your router that the name and its address belong to BC:24:11:5E:0A:73, restart the machine, and try again.".into());
+        }
+        view::making(w, &m, "Attic");
     }
 }
 
@@ -188,35 +264,54 @@ fn main() {
 
     for dark in [false, true] {
         for (name, page, hosts, opened, ask, width, height) in [
-            ("virtual-machines", 0, &hosts, "attic/101", 0, 1040, 760),
-            ("reserve-in-unifi", 0, &nameless, "attic/101", 0, 780, 480),
-            ("reserve-in-unifi-question", 0, &nameless, "attic/101", 4, 780, 480),
-            ("remove", 0, &hosts, "attic/103", 5, 1040, 900),
-            ("shut-down", 0, &broken, "attic/101", 1, 1040, 760),
-            ("ssh-keys", 1, &hosts, "", 0, 1040, 1000),
+            ("virtual-machines", 0, &hosts, "", 0, 1040, 760),
+            ("virtual-machines-problem", 0, &broken, "", 0, 1040, 760),
+            ("machine", 0, &hosts, "attic/101", 0, 1040, 760),
+            ("machine-unifi", 0, &nameless, "attic/101", 0, 1040, 760),
+            ("machine-name-held", 0, &nameless, "attic/101", 0, 780, 480),
+            ("machine-shut-down", 0, &broken, "attic/101", 1, 1040, 760),
+            ("machine-delete", 0, &hosts, "attic/103", 5, 1040, 760),
+            ("small", 0, &hosts, "", 0, 780, 480),
+            ("ssh-keys", 1, &hosts, "", 0, 1040, 760),
+            ("ssh-key", 1, &hosts, "", 0, 1040, 760),
             ("connections", 2, &cluster, "", 0, 1040, 760),
             ("connections-problem", 2, &broken, "", 0, 1040, 760),
             ("connections-empty", 2, &nobody, "", 0, 1040, 760),
-            ("connect-unifi", 2, &hosts, "", 0, 1040, 760),
-            ("edit-unifi", 2, &hosts, "", 0, 780, 900),
-            ("edit-truenas", 2, &hosts, "", 0, 1040, 600),
-            ("connections-add", 2, &hosts, "", 0, 1040, 800),
-            ("connections-small", 2, &hosts, "", 0, 780, 1000),
-            ("connections-edit", 2, &hosts, "", 0, 1040, 760),
+            ("connections-small", 2, &hosts, "", 0, 780, 700),
+            ("connections-add", 2, &hosts, "", 0, 1040, 760),
+            ("connections-edit", 2, &cluster, "", 0, 1040, 760),
             ("connections-replace", 2, &hosts, "", 0, 780, 760),
+            ("connect-truenas", 2, &hosts, "", 0, 1040, 760),
+            ("edit-truenas", 2, &hosts, "", 0, 1040, 600),
+            ("connect-unifi", 2, &hosts, "", 0, 1040, 600),
+            ("edit-unifi", 2, &hosts, "", 0, 1040, 760),
             ("general", 3, &hosts, "", 0, 1040, 760),
             ("appearance", 4, &hosts, "", 0, 1040, 900),
             ("about", 5, &hosts, "", 0, 1040, 760),
-            ("ubuntu-servers", 6, &hosts, "", 0, 1040, 1300),
-            ("ubuntu-small", 6, &hosts, "", 0, 780, 1300),
-            ("shares", 7, &hosts, "", 0, 1040, 1250),
-            ("shares-small", 7, &hosts, "", 0, 780, 1100),
-            ("shares-none", 7, &hosts, "", 0, 1040, 500),
-            ("people", 8, &hosts, "", 0, 1040, 1300),
-            ("people-small", 8, &hosts, "", 0, 780, 1300),
+            ("ubuntu-servers", 6, &hosts, "", 0, 1040, 760),
+            ("ubuntu-server", 6, &hosts, "", 0, 1040, 760),
+            ("ubuntu-mount", 6, &hosts, "", 0, 1040, 600),
+            ("ubuntu-add", 6, &hosts, "", 0, 1040, 480),
+            ("ubuntu-setup", 6, &hosts, "", 0, 1040, 760),
+            ("shares", 7, &hosts, "", 0, 1040, 760),
+            ("shares-open", 7, &hosts, "", 0, 1040, 1100),
+            ("shares-add", 7, &hosts, "", 0, 780, 480),
+            ("shares-none", 7, &hosts, "", 0, 1040, 480),
+            ("people", 8, &hosts, "", 0, 1040, 900),
+            ("people-add", 8, &hosts, "", 0, 1040, 760),
+            ("people-person", 8, &hosts, "", 0, 1040, 600),
+            ("people-group", 8, &hosts, "", 0, 1040, 600),
+            ("people-rights", 8, &hosts, "", 0, 1040, 760),
+            ("people-reset", 8, &hosts, "", 0, 1040, 900),
             ("updates", 9, &hosts, "", 0, 1040, 760),
-            ("connect-truenas", 2, &hosts, "", 0, 1040, 760),
-            ("small", 0, &hosts, "attic/101", 0, 780, 480),
+            ("new-machine", 0, &hosts, "", 0, 1040, 1650),
+            ("new-machine-small", 0, &hosts, "", 0, 780, 600),
+            ("new-machine-no-affinity", 0, &hosts, "", 0, 1040, 900),
+            ("making", 0, &hosts, "", 0, 1040, 1000),
+            ("making-failed", 0, &hosts, "", 0, 1040, 1100),
+            ("making-clean-up", 0, &hosts, "", 0, 1040, 1100),
+            ("making-done", 0, &hosts, "", 0, 1040, 900),
+            ("making-done-no-affinity", 0, &hosts, "", 0, 1040, 1000),
         ] {
             let w = MainWindow::new().unwrap();
             w.global::<Look>().set_icon_font(icon_font.as_str().into());
@@ -230,6 +325,7 @@ fn main() {
                 w.set_u_address("unifi.home.arpa".into());
                 w.set_u_user("crawlspace".into());
             }
+            w.set_c_address_was("pve1.home.arpa".into());
             if ["connections-add", "connections-edit", "connections-replace"].contains(&name) {
                 w.set_c_form(if name == "connections-add" { 1 } else { 2 });
                 if name != "connections-add" {
@@ -243,8 +339,15 @@ fn main() {
             w.set_proxmox_pattern(pattern.proxmox.as_str().into());
             w.set_dns_pattern(pattern.dns.as_str().into());
             w.set_pattern_hint(view::pattern_hint(&pattern).into());
-            view::unifi(&w, ["connections", "connections-problem", "connections-small", "edit-unifi"].contains(&name).then_some("unifi.home.arpa"), Some(&Ok(())));
+            view::unifi(&w, ["connections", "connections-problem", "connections-small", "edit-unifi", "machine-unifi", "machine-name-held"].contains(&name).then_some("unifi.home.arpa"), Some(&Ok(())));
             servers(&w.global::<Servers>());
+            w.global::<Servers>().set_opened(match name { "ubuntu-server" | "ubuntu-mount" => "attic/101", "ubuntu-add" => "add", "ubuntu-setup" => "setup", _ => "" }.into());
+            w.global::<Servers>().set_inside((name == "ubuntu-mount") as i32);
+            w.global::<Servers>().set_nas("truenas.home.arpa".into());
+            w.set_key_open(name == "ssh-key");
+            if name.starts_with("new-machine") || name.starts_with("making") {
+                new_machine(&w.global::<New>(), name);
+            }
             if name != "shares-none" && name != "connections-empty" {
                 truenas(&w.global::<Shares>(), name);
                 people(&w.global::<People>(), name);
@@ -260,8 +363,8 @@ fn main() {
             w.set_demo(true);
             w.set_version(crawlspace::VERSION.into());
             w.set_has_key(true);
-            w.set_key_locked(name == "ssh-keys");
-            w.set_key_imported(name == "ssh-keys");
+            w.set_key_locked(name == "ssh-key");
+            w.set_key_imported(name == "ssh-key");
             w.set_key_details("Ed25519, made 30 December 2026".into());
             w.set_ssh_user("alex".into());
             w.set_time_zone("Europe/Amsterdam".into());
@@ -275,19 +378,32 @@ fn main() {
             w.set_page(page);
             view::first_ips(&w, hosts, &[("attic/pve".to_string(), [192, 168, 1, 11].into()), ("basement/pve".to_string(), [192, 168, 1, 100].into())].into(), |_| false);
             w.set_opened(opened.into());
-            w.global::<Machines>().set_unifi(name.starts_with("reserve"));
-            w.global::<Machines>().set_fix_ready(true);
-            w.global::<Machines>().set_fix_held(true);
-            w.global::<Machines>().set_fix_dns("media-1.home.arpa".into());
-            w.global::<Machines>().set_fix_ip("192.168.1.23".into());
-            w.global::<Machines>().set_fix_text("media-1.home.arpa is the DNS name of media-server-old in UniFi now. A name can only lead to one of them.".into());
+            let g = w.global::<Machines>();
+            g.set_unifi(name == "machine-unifi" || name == "machine-name-held");
+            g.set_fix_ready(true);
+            g.set_fix_dns("media-1.home.arpa".into());
+            g.set_fix_dns_was("media-1.home.arpa".into());
+            g.set_fix_ip("192.168.1.23".into());
+            g.set_fix_ip_was("192.168.1.23".into());
+            g.set_fix_text("This is what UniFi has for it.".into());
+            if name == "machine-name-held" {
+                g.set_fix_held(true);
+                g.set_fix_text("media-1.home.arpa is the DNS name of media-server-old in UniFi now. A name can only lead to one of them.".into());
+            }
+            if name == "virtual-machines-problem" {
+                let place = demo_places().remove(0);
+                let n = w.global::<New>();
+                view::place(&n, &place, "alex", None);
+                n.set_full_name("vm-photos-1".into());
+                let plan = view::plan(&n, &place, "alex", "key", &Default::default());
+                view::making_row(&g, Some(&Making { image_storage: place.storages[0].name.clone(), plan, server: String::new(), affinity_key: String::new(), by_hand: None, no_affinity: None, no_shares: vec![], vmid: None, done: 1, failed: None }));
+                g.set_notice("web, its disks and its entry in UniFi are deleted. Its IP address and DNS name are free again.".into());
+                g.set_unfinished(ModelRc::new(VecModel::from(vec![UnfinishedRow { mac: "BC:24:11:00:00:09".into(), name: "vm-wiki-1".into(), details: "BC:24:11:00:00:09, 192.168.1.29, wiki-1.home.arpa".into(), busy: false }])));
+            }
             w.set_ask(ask);
-            if name == "remove" {
-                let g = w.global::<Machines>();
+            if name == "machine-delete" {
                 g.set_remove_name("test-bench".into());
                 g.set_remove_text("This deletes test-bench, VM 103 and its disk (scsi0 on local-lvm), for good. Its entry in UniFi goes too: 192.168.1.23, test-bench.home.arpa. Its backups stay. Type test-bench to confirm.".into());
-                g.set_notice("web, its disks and its entry in UniFi are deleted. Its IP address and DNS name are free again.".into());
-                g.set_unfinished(ModelRc::new(VecModel::from(vec![UnfinishedRow { mac: "BC:24:11:00:00:09".into(), name: "vm-photos-1".into(), details: "BC:24:11:00:00:09, 192.168.1.29, photos-1.home.arpa".into(), busy: false }])));
             }
             if name == "edit-unifi" {
                 w.set_left_text("UniFi keeps these for machines that none of your Proxmox servers has. If you have a Proxmox server that is not on this page, its machines can be among them.".into());
@@ -304,62 +420,9 @@ fn main() {
             view::look(&w.global::<Look>(), &shot.palette(dark), &ICONS[0]);
             w.invoke_set_scheme(dark);
             view::machines(&w.global::<Machines>(), hosts);
-            w.set_opened(opened.into());
+            w.set_asked(opened.into());
             w.show().unwrap();
             shot.take(w.window(), 384, 560, dark, name);
-        }
-        for (name, width, height) in [("new-machine", 700, 1500), ("new-machine-small", 560, 600), ("new-machine-no-affinity", 700, 1100), ("making", 700, 1010), ("making-failed", 700, 880), ("making-clean-up", 700, 700), ("making-done", 700, 880), ("making-done-no-affinity", 700, 960)] {
-            let w = NewWindow::new().unwrap();
-            w.global::<Look>().set_icon_font(icon_font.as_str().into());
-            view::look(&w.global::<Look>(), &shot.palette(dark), &ICONS[0]);
-            w.invoke_set_scheme(dark);
-            let mut place = demo_places().remove(0);
-            if name == "new-machine-small" {
-                place.storages.push(crawlspace::core::create::Storage { name: "tank".into(), free: 900 << 30, files: false });
-                w.set_message("There is a machine called vm-photos-1 already.".into());
-            }
-            w.set_places(view::strings(["Attic", "Basement"].into_iter()));
-            view::place(&w, &place, "alex", None);
-            w.set_name("photos".into());
-            w.set_full_name("vm-photos-1".into());
-            w.set_disk(60);
-            w.set_memory(8);
-            w.set_cpus(4);
-            w.set_affinity(name != "new-machine-no-affinity");
-            w.set_affinity_missing(name == "new-machine-no-affinity");
-            w.set_cores(ModelRc::new(VecModel::from((0..16).map(|i| (4..8).contains(&i)).collect::<Vec<_>>())));
-            w.set_mac(mac_of([0x5e, 0x0a, 0x73]).into());
-            w.set_dns("photos-1.home.arpa".into());
-            w.set_vmid("150".into());
-            w.set_vmid_note("150 is free.".into());
-            w.set_ip("192.168.1.23".into());
-            w.set_ip_note("A suggestion: DNS has no name for it and nothing answers there. A reservation without a name can't be seen.".into());
-            w.set_shares(ModelRc::new(VecModel::from(vec![
-                ShareChoice { name: "videos".into(), source: "truenas.home.arpa:/mnt/tank/videos".into(), how: 1 },
-                ShareChoice { name: "photos".into(), source: "truenas.home.arpa:/mnt/tank/photos".into(), how: 0 },
-            ])));
-            w.set_unifi(name == "new-machine" || name.starts_with("making"));
-            if name.starts_with("making") {
-                let plan = view::plan(&w, &place, "alex", "key", &Default::default());
-                let done = plan.steps().len();
-                let mut m = Making { plan, image_storage: "local".into(), server: "pve1.home.arpa".into(), affinity_key: String::new(), by_hand: None, no_affinity: None, no_shares: vec![], vmid: Some(104), done, failed: None };
-                if name == "making-done-no-affinity" {
-                    m.no_shares = vec!["videos: The NAS did not give this share. Check the path, and that the NAS allows this server.".into()];
-                    m.no_affinity = Some("Proxmox does not let Crawlspace set it yet. Copy the command and run it on this server, once for a whole cluster.".into());
-                }
-                if name == "making" {
-                    m.done = 5;
-                } else if name == "making-failed" || name == "making-clean-up" {
-                    w.set_cleaning((name == "making-clean-up") as i32);
-                    m.done = 7;
-                    m.by_hand = Some("UniFi does not answer.".into());
-                    m.failed = Some("Nothing answers at photos-1.home.arpa. Check in your router that the name and its address belong to BC:24:11:5E:0A:73, restart the machine, and try again.".into());
-                }
-                view::making(&w, &m, "Attic");
-            }
-            w.show().unwrap();
-            w.global::<Look>().set_window_width(width as f32 + 210.0);
-            shot.take(w.window(), width, height, dark, name);
         }
     }
 }
@@ -391,10 +454,62 @@ mod tests {
         Some((*lines.first()?, *lines.last()?))
     }
 
+    fn click(x: f32, y: f32) {
+        let win = LAST.with(|l| l.borrow().clone().unwrap());
+        let position = LogicalPosition::new(x, y);
+        win.dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+        win.dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+    }
+
+    /// Back from a machine leads to where the list was, and what is not saved is asked about.
+    #[test]
+    fn back_leads_to_the_same_place() {
+        let _ = slint::platform::set_platform(Box::new(Paper(Instant::now())));
+        let mut hosts = demo();
+        for i in 0..30 {
+            hosts[0].reading.machines.push(crawlspace::core::machines::Machine { vmid: 900 + i, name: format!("zebra-{i:02}"), node: "pve".into(), ..Default::default() });
+        }
+        let w = MainWindow::new().unwrap();
+        view::machines(&w.global::<Machines>(), &hosts);
+        w.show().unwrap();
+        let top = draw();
+        let win = LAST.with(|l| l.borrow().clone().unwrap());
+        win.dispatch_event(WindowEvent::PointerScrolled { position: LogicalPosition::new(600.0, 400.0), delta_x: 0.0, delta_y: -500.0 });
+        win.dispatch_event(WindowEvent::PointerExited);
+        let list = draw();
+        assert!(differs(&top, &list).is_some(), "the list did not scroll");
+        let key = view_key(&w, "zebra-20");
+        w.invoke_visit_machine(key.into());
+        assert!(differs(&list, &draw()).unwrap().0 < 60);
+        w.set_opened(Default::default());
+        assert_eq!(differs(&list, &draw()), None);
+        // another page of the menu starts at its top
+        w.invoke_visit(5);
+        draw();
+        w.invoke_visit(0);
+        assert_eq!(differs(&top, &draw()), None);
+        // something typed for a new machine is not lost by a click in the menu
+        w.global::<New>().set_open(true);
+        w.global::<New>().set_name("photos".into());
+        draw();
+        w.invoke_visit(5);
+        draw();
+        assert_eq!((w.get_page(), w.global::<Nav>().get_asking()), (0, true));
+        w.global::<Nav>().set_going(5);
+        draw();
+        assert_eq!((w.get_page(), w.global::<New>().get_open()), (5, false));
+    }
+
+    fn view_key(w: &MainWindow, name: &str) -> String {
+        let hosts = w.global::<Machines>().get_hosts();
+        let found = hosts.iter().find_map(|h| h.machines.iter().find(|m| m.name == name).map(|m| format!("{}/{}", h.whole, m.vmid)));
+        found.unwrap()
+    }
+
     /// A machine is open and a name half typed while the servers are read again.
     #[test]
     fn a_refresh_moves_nothing() {
-        slint::platform::set_platform(Box::new(Paper(Instant::now()))).unwrap();
+        let _ = slint::platform::set_platform(Box::new(Paper(Instant::now())));
         // a cluster, connected through both hosts, with two machines of one name
         let mut hosts = demo();
         hosts[0].reading.id = "c1".into();
@@ -408,13 +523,11 @@ mod tests {
         w.set_opened("c1/101".into());
         w.show().unwrap();
         let empty = draw();
-        // the text box of the opened machine is found by clicking down the page
+        // the last text box on the page of the machine is found by clicking down the page
         let mut typed = empty.clone();
         let win = LAST.with(|l| l.borrow().clone().unwrap());
-        for y in (150..500).step_by(10) {
-            let position = LogicalPosition::new(420.0, y as f32);
-            win.dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
-            win.dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+        for y in (90..600).step_by(10) {
+            click(900.0, y as f32);
             for c in "wwwwww".chars() {
                 win.dispatch_event(WindowEvent::KeyPressed { text: c.into() });
                 win.dispatch_event(WindowEvent::KeyReleased { text: c.into() });
@@ -429,7 +542,8 @@ mod tests {
         assert!(changed.1 - changed.0 < 40, "not only a text box changed: {changed:?}");
         // the cursor blinks, so its line is left out of the comparison of single dots below
         let same = |now: &[Rgb8Pixel], what: &str| {
-            let far = |i: &usize| now[*i] != typed[*i];
+            // (without the menu on the left, which counts the machines)
+            let far = |i: &usize| i % 1040 > 260 && now[*i] != typed[*i];
             let n = (0..now.len()).filter(far).count();
             assert!(n < 40, "{what}: {n} dots changed, in lines {:?}", differs(now, &typed));
         };
@@ -440,13 +554,10 @@ mod tests {
         view::machines(&m, &hosts);
         assert_eq!(m.get_hosts().row_data(0).unwrap().id, "basement");
         same(&draw(), "the other host answers");
-        // a new machine below the opened one leaves what is above it where it was
+        // a new machine is no matter of this page
         hosts[1].reading.machines.push(crawlspace::core::machines::Machine { vmid: 900, name: "zebra".into(), node: "pve".into(), ..Default::default() });
         view::machines(&m, &hosts);
-        let now = draw();
-        // (without the menu on the left, which counts the machines)
-        let above = (0..changed.1 * 1040).filter(|i| i % 1040 > 260 && now[*i] != typed[*i]).count();
-        assert!(above < 40 && differs(&now, &typed).unwrap().1 > changed.1, "the new machine moved the opened one: {above}");
+        same(&draw(), "a new machine");
     }
 
     #[test]

@@ -55,7 +55,7 @@ impl App {
         }
     }
 
-    fn open_entry(&mut self, id: String, vmid: u32) {
+    pub(super) fn open_entry(&mut self, id: String, vmid: u32) {
         let found = self.hosts.iter().find(|h| h.id == id).and_then(|h| h.machine(vmid)).map(|m| (m.node.clone(), m.name.clone(), m.address().map(String::from).or(m.unnamed.as_ref().map(|(n, _)| n.clone()))));
         let (Some((node, name, dns)), Some(run), Some((_, unifi))) = (found, self.runs.get(&id), self.unifi.clone()) else { return };
         self.fix = Some((id.clone(), vmid, None));
@@ -137,7 +137,10 @@ impl App {
                     Ok((b, text)) => {
                         for g in self.all_machines() {
                             g.set_fix_dns(b.r.dns.as_str().into());
-                            g.set_fix_ip(if b.r.ip.is_unspecified() { SharedString::new() } else { b.r.ip.to_string().into() });
+                            let ip: SharedString = if b.r.ip.is_unspecified() { SharedString::new() } else { b.r.ip.to_string().into() };
+                            g.set_fix_dns_was(b.r.dns.as_str().into());
+                            g.set_fix_ip_was(ip.clone());
+                            g.set_fix_ip(ip);
                         }
                         self.fix = Some((id, vmid, Some(b)));
                         self.show_entry(&text, false);
@@ -149,10 +152,9 @@ impl App {
                 Ok(()) => {
                     self.fix = None;
                     self.show_entry("", false);
-                    if let Some(w) = self.main.as_ref().filter(|w| w.get_ask() == 4) {
-                        w.set_ask(0);
-                    }
+                    self.notice(if restart { "Saved in UniFi. The machine restarts now." } else { "Saved in UniFi." }, false);
                     self.on_entry_click(Click::Refresh);
+                    self.open_entry(id.clone(), vmid);
                     if restart {
                         self.act(id, vmid, 2);
                     }
@@ -170,7 +172,7 @@ impl App {
     }
 
     /// `held`: another device has the name, and the user can move it.
-    fn show_entry(&self, text: &str, held: bool) {
+    pub(super) fn show_entry(&self, text: &str, held: bool) {
         let ready = matches!(&self.fix, Some((_, _, Some(_))));
         for g in self.all_machines() {
             g.set_fix_text(text.into());

@@ -1,7 +1,7 @@
 // The page of the shares: the datasets of each TrueNAS with SMB and NFS, and the servers that
 // mount them. A TrueNAS is connected on the Connections page, in connections.slint.
 import { Button, ComboBox, LineEdit, Switch } from "std-widgets.slint";
-import { Look, Icon, Ic, IconButton, Page, Gap, Mid, State, Card, Hint, SectionTitle, SettingCard } from "shared.slint";
+import { Look, Ic, Page, Gap, Mid, Hint, SectionTitle, SettingCard, RowCard, EmptyCard, Heading } from "shared.slint";
 
 export struct DatasetRow { id: string, name: string, details: string, smb: bool, nfs: bool, locked: bool }
 export struct NasRow {
@@ -19,7 +19,7 @@ export struct FoundRow { address: string, details: string, good: bool }
 export global Shares {
     in property <[NasRow]> rows;
     // the opened dataset, as "address/id", and what the user picked for it
-    in property <string> opened;
+    in-out property <string> opened;
     in-out property <bool> smb;
     in-out property <bool> nfs;
     // 0 the network may read, 1 also change
@@ -78,157 +78,93 @@ component Follow inherits Mid {
     s := Switch { accessible-label: root.label; enabled: root.enabled; toggled => { root.switched(self.checked); } }
 }
 
-component DatasetCard inherits Card {
+// The page of one dataset.
+component DatasetPage inherits Page {
     in property <string> nas;
     in property <DatasetRow> d;
     in property <bool> busy;
-    property <bool> open: Shares.opened == root.nas + "/" + root.d.id;
-    VerticalLayout {
-        HorizontalLayout {
-            padding: 12px;
-            padding-left: 18px;
-            padding-right: 18px;
-            spacing: 14px;
-            Mid { Icon { text: Ic.storage; width: 20px; font-size: 18px; } }
-            VerticalLayout {
-                horizontal-stretch: 1;
-                alignment: center;
-                spacing: 2px;
-                Text { text: root.d.name; font-size: 14px; color: Look.text; overflow: elide; }
-                Text { text: root.d.details; font-size: 12px; color: Look.text-dim; wrap: word-wrap; }
-            }
-            Follow { width: 60px; label: "SMB for " + root.d.name; enabled: !root.d.locked && !root.busy; on: root.open ? Shares.smb : root.d.smb; switched(on) => { Shares.switch-smb(root.nas, root.d.id, on); } }
-            Follow { width: 60px; label: "NFS for " + root.d.name; enabled: !root.d.locked && !root.busy; on: root.open ? Shares.nfs : root.d.nfs; switched(on) => { Shares.switch-nfs(root.nas, root.d.id, on); } }
-            Mid { IconButton {
-                icon: root.open ? Ic.up : Ic.down;
-                label: (root.open ? "Fewer options for " : "More options for ") + root.d.name;
-                clicked => { if (root.open) { Shares.cancel(); } else { Shares.open(root.nas, root.d.id); } }
-            } }
-        }
-        if root.open: Rectangle { height: 1px; background: Look.card-border; }
-        if root.open: VerticalLayout {
-            padding: 14px;
-            padding-left: 52px;
-            padding-right: 18px;
-            spacing: 10px;
-            if Shares.nfs: SectionTitle { text: "NFS"; }
-            if Shares.nfs && Shares.new-network: HorizontalLayout {
-                spacing: 12px;
-                Text { text: "Only for the network"; horizontal-stretch: 1; font-size: 14px; color: Look.text; vertical-alignment: center; }
-                LineEdit { width: 240px; accessible-label: "Network"; placeholder-text: "192.168.1.0/24"; text <=> Shares.network; edited => { Shares.edited(); } }
-            }
-            if Shares.nfs: HorizontalLayout {
-                spacing: 12px;
-                Text { text: Shares.new-network || Shares.network == "" ? "Every server in the network" : "Every server in " + Shares.network; horizontal-stretch: 1; font-size: 14px; color: Look.text; vertical-alignment: center; }
-                ComboBox { width: 240px; accessible-label: "Every Server"; model: ["May Read", "May Read and Change"]; current-index <=> Shares.all-write; selected => { Shares.edited(); } }
-            }
-            if Shares.nfs: HorizontalLayout {
-                spacing: 12px;
-                Text { text: "Files written by NFS belong to"; horizontal-stretch: 1; font-size: 14px; color: Look.text; vertical-alignment: center; }
-                ComboBox { width: 240px; accessible-label: "Files Belong To"; model: Shares.owners; current-index <=> Shares.owner; selected => { Shares.edited(); } }
-            }
-            if Shares.nfs && Shares.servers.length > 0: SectionTitle { text: "Mount at /mnt/" + root.d.name + " On"; }
-            if Shares.nfs: VerticalLayout {
-                spacing: 8px;
-                for s[i] in Shares.servers: HorizontalLayout {
-                    spacing: 12px;
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        alignment: center;
-                        Text { text: s.name; font-size: 14px; color: Look.text; overflow: elide; }
-                        if s.details != "": Text { text: s.details; font-size: 12px; color: Look.text-dim; wrap: word-wrap; }
-                    }
-                    ComboBox { width: 240px; accessible-label: root.d.name + " on " + s.name; model: ["Not Mounted", "Read Only", "Read and Change"]; current-index: s.how; selected => { Shares.server-how(i, self.current-index); } }
-                }
-            }
-            if Shares.changes.length > 0: SectionTitle { text: "What Will Change"; }
-            if Shares.changes.length > 0: VerticalLayout {
-                spacing: 8px;
-                for c[i] in Shares.changes: HorizontalLayout {
-                    spacing: 12px;
-                    Mid { Rectangle { width: 24px; height: 24px; border-radius: 12px; background: Look.nav-hover; Text { text: i + 1; font-size: 12px; color: Look.text; } } }
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        alignment: center;
-                        Text { text: c.title; font-size: 14px; color: Look.text; wrap: word-wrap; }
-                        if c.details != "": Text { text: c.details; font-size: 12px; color: Look.text-dim; wrap: word-wrap; }
-                    }
-                }
-            }
-            if Shares.changes.length == 0 && Shares.message == "": Hint { text: Shares.smb || Shares.nfs ? "Pick something else above to change it." : "Not shared. Switch on SMB for Windows PCs, NFS for Ubuntu servers, or both."; }
-            if Shares.message != "": Text { text: Shares.message; font-size: 12px; color: Look.bad; wrap: word-wrap; }
-            HorizontalLayout {
-                spacing: 8px;
-                alignment: end;
-                Button { text: "Cancel"; clicked => { Shares.cancel(); } }
-                Button { text: "Apply"; primary: true; enabled: Shares.changes.length > 0 && Shares.message == "" && !root.busy; clicked => { Shares.apply(); } }
-            }
-        }
-    }
-}
-
-component NewDataset inherits Card {
-    VerticalLayout {
-        padding: 18px;
-        spacing: 10px;
-        SectionTitle { text: "New Dataset"; }
-        HorizontalLayout {
-            spacing: 8px;
-            ComboBox { width: 150px; accessible-label: "Inside"; model: Shares.parents; current-index <=> Shares.parent; }
-            LineEdit { horizontal-stretch: 1; accessible-label: "Name of the Dataset"; placeholder-text: "Name"; text <=> Shares.new-name; }
-            ComboBox { width: 130px; accessible-label: "Made For"; model: ["SMB and NFS", "SMB", "NFS"]; current-index <=> Shares.kind; }
-        }
-        Hint { text: "What it is made for sets its kind of permissions, and with SMB that upper and lower case count as the same. Share it with the switches afterwards."; }
-        if Shares.new-message != "": Text { text: Shares.new-message; font-size: 12px; color: Look.bad; wrap: word-wrap; }
-        HorizontalLayout {
-            spacing: 8px;
-            alignment: start;
-            Button { text: "Create"; accessible-label: "Create the Dataset"; primary: true; clicked => { Shares.make-dataset(); } }
-            Button { text: "Cancel"; clicked => { Shares.new-on = ""; } }
-        }
-    }
-}
-
-export component SharesPage inherits Page {
-    callback connections();
-    title: "Shares";
-    notice: Shares.notice;
-    notice-bad: Shares.notice-bad;
-    close-notice => { Shares.close-notice(); }
-    if Shares.rows.length == 0: Card {
-        HorizontalLayout {
-            padding: 18px;
-            spacing: 14px;
-            Icon { text: Ic.storage; width: 20px; font-size: 18px; }
-            VerticalLayout {
-                horizontal-stretch: 1;
-                alignment: center;
-                spacing: 2px;
-                Text { text: "No TrueNAS Yet"; font-size: 14px; color: Look.text; }
-                Hint { text: "Connect one, and its datasets appear here to share by SMB and NFS."; }
-            }
-            Mid { Button { text: "Connect TrueNAS"; primary: true; clicked => { root.connections(); } } }
-        }
-    }
-    for n[i] in Shares.rows: VerticalLayout {
+    of: "Shares";
+    title: root.d.name;
+    back => { Shares.cancel(); }
+    save: "Save";
+    save-ready: Shares.changes.length > 0 && Shares.message == "" && !root.busy;
+    saved => { Shares.apply(); }
+    message: Shares.message;
+    dirty: Shares.changes.length > 0;
+    Hint { text: root.d.details; }
+    SettingCard { icon: Ic.desktop; title: "SMB"; description: "For Windows PCs. People sign in to it"; control-width: 80px; Follow { label: "SMB for " + root.d.name; enabled: !root.d.locked && !root.busy; on: Shares.smb; switched(on) => { Shares.switch-smb(root.nas, root.d.id, on); } } }
+    SettingCard { icon: Ic.server; title: "NFS"; description: "For Ubuntu servers"; control-width: 80px; Follow { label: "NFS for " + root.d.name; enabled: !root.d.locked && !root.busy; on: Shares.nfs; switched(on) => { Shares.switch-nfs(root.nas, root.d.id, on); } } }
+    if Shares.nfs: Gap { }
+    if Shares.nfs: SectionTitle { text: "NFS"; }
+    if Shares.nfs && Shares.new-network: SettingCard { icon: Ic.globe; title: "Only for the Network"; description: "No server outside of it gets in"; control-width: 260px; fill: true; LineEdit { accessible-label: "Network"; placeholder-text: "192.168.1.0/24"; text <=> Shares.network; edited => { Shares.edited(); } } }
+    if Shares.nfs: SettingCard { icon: Ic.plug; title: "Every Server"; description: Shares.new-network || Shares.network == "" ? "In the network" : "In " + Shares.network; control-width: 260px; fill: true; ComboBox { accessible-label: "Every Server"; model: ["May Read", "May Read and Change"]; current-index <=> Shares.all-write; selected => { Shares.edited(); } } }
+    if Shares.nfs: SettingCard { icon: Ic.person; title: "Files Belong To"; description: "What servers write. You don't have to make a user for them"; control-width: 260px; fill: true; ComboBox { accessible-label: "Files Belong To"; model: Shares.owners; current-index <=> Shares.owner; selected => { Shares.edited(); } } }
+    if Shares.nfs && Shares.servers.length > 0: Gap { }
+    if Shares.nfs && Shares.servers.length > 0: Heading { text: "Servers"; hint: "Where it is mounted, at /mnt/" + root.d.name; }
+    if Shares.nfs: VerticalLayout {
         spacing: 6px;
-        if i > 0: Gap { }
-        HorizontalLayout {
-            spacing: 8px;
-            SectionTitle { text: n.address; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
-            if i == 0: Button { text: "Refresh"; clicked => { Shares.refresh(); } }
-            if n.ssh != "": Button { text: n.ssh; accessible-label: n.ssh + " to " + n.address; enabled: !n.busy; clicked => { Shares.ssh(n.address); } }
-            if n.datasets.length > 0 || n.state == 0: Button { text: "New Dataset"; accessible-label: "New Dataset on " + n.address; enabled: !n.busy; clicked => { Shares.new-dataset(n.address); } }
+        for s[i] in Shares.servers: SettingCard { icon: Ic.server; title: s.name; description: s.details; control-width: 260px; fill: true; ComboBox { accessible-label: root.d.name + " on " + s.name; model: ["Not Mounted", "Read Only", "Read and Change"]; current-index: s.how; selected => { Shares.server-how(i, self.current-index); } } }
+    }
+    if Shares.changes.length > 0: Gap { }
+    if Shares.changes.length > 0: Heading { text: "What Will Change"; hint: "When you press Save, in this order"; }
+    if Shares.changes.length > 0: VerticalLayout {
+        spacing: 6px;
+        for c in Shares.changes: RowCard { icon: Ic.check; title: c.title; sub: c.details; }
+    }
+}
+
+component AddDataset inherits Page {
+    of: "Shares";
+    title: "Add a Dataset";
+    back => { Shares.new-on = ""; }
+    save: "Add";
+    save-label: "Create the Dataset";
+    saved => { Shares.make-dataset(); }
+    message: Shares.new-message;
+    dirty: Shares.new-name != "";
+    note: "Share it on its own page afterwards.";
+    SettingCard { icon: Ic.tag; title: "Name"; description: "On " + Shares.new-on; control-width: 260px; fill: true; LineEdit { accessible-label: "Name of the Dataset"; placeholder-text: "photos"; text <=> Shares.new-name; } }
+    SettingCard { icon: Ic.storage; title: "Inside"; description: "The pool or dataset that it is in"; control-width: 260px; fill: true; ComboBox { accessible-label: "Inside"; model: Shares.parents; current-index <=> Shares.parent; } }
+    SettingCard { icon: Ic.gear; title: "Made For"; description: "Sets its kind of permissions, and with SMB that upper and lower case count as the same"; control-width: 260px; fill: true; ComboBox { accessible-label: "Made For"; model: ["SMB and NFS", "SMB", "NFS"]; current-index <=> Shares.kind; } }
+}
+
+export component SharesPage inherits Rectangle {
+    callback connections();
+    if Shares.opened == "" && Shares.new-on == "": Page {
+        title: "Shares";
+        notice: Shares.notice;
+        notice-bad: Shares.notice-bad;
+        close-notice => { Shares.close-notice(); }
+        if Shares.rows.length == 0: EmptyCard { icon: Ic.storage; title: "No TrueNAS Yet"; sub: "Connect one, and its datasets appear here to share by SMB and NFS."; action: "Connect TrueNAS"; act => { root.connections(); } }
+        for n[i] in Shares.rows: VerticalLayout {
+            spacing: 6px;
+            if i > 0: Gap { }
+            Heading {
+                text: n.address;
+                hint: n.problem != "" ? n.problem : n.details;
+                bad: n.problem != "";
+                add: n.datasets.length > 0 || n.state == 0 ? "Add" : "";
+                label: "Add a Dataset on " + n.address;
+                ready: !n.busy;
+                act => { Shares.new-dataset(n.address); }
+                if i == 0: Mid { Button { text: "Refresh"; clicked => { Shares.refresh(); } } }
+                if n.ssh != "": Mid { Button { text: n.ssh; accessible-label: n.ssh + " to " + n.address; enabled: !n.busy; clicked => { Shares.ssh(n.address); } } }
+            }
+            for d in n.datasets: RowCard {
+                icon: Ic.storage;
+                title: d.name;
+                sub: d.details;
+                state: d.smb || d.nfs ? 0 : 3;
+                state-text: d.smb && d.nfs ? "SMB and NFS" : d.smb ? "SMB" : d.nfs ? "NFS" : "Not shared";
+                opens: !n.busy;
+                open => { Shares.open(n.address, d.id); }
+            }
         }
-        HorizontalLayout {
-            spacing: 14px;
-            padding-right: 18px;
-            Hint { horizontal-stretch: 1; text: n.problem != "" ? n.problem : n.details; color: n.problem != "" ? Look.bad : Look.text-dim; }
-            if n.datasets.length > 0: Text { width: 60px; text: "SMB"; font-size: 12px; color: Look.text-dim; }
-            if n.datasets.length > 0: Text { width: 60px; text: "NFS"; font-size: 12px; color: Look.text-dim; }
-            if n.datasets.length > 0: Rectangle { width: 34px; }
+    }
+    if Shares.opened == "" && Shares.new-on != "": AddDataset { }
+    for n in Shares.rows: Rectangle {
+        for d in n.datasets: Rectangle {
+            if Shares.opened == n.address + "/" + d.id: DatasetPage { nas: n.address; d: d; busy: n.busy; }
         }
-        if Shares.new-on == n.address: NewDataset { }
-        for d in n.datasets: DatasetCard { nas: n.address; d: d; busy: n.busy; }
     }
 }

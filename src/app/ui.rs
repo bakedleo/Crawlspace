@@ -2,7 +2,7 @@
 //! the UI thread; network work runs in tokio tasks that report back with `push`.
 
 use crate::app::{sys, theme, tray, view};
-use crate::{Look, Machines, MainWindow, NewWindow, PanelWindow, SshRow};
+use crate::{Look, Machines, MainWindow, Nav, New, PanelWindow, SshRow};
 use crawlspace::core::appearance::{ThemeMode, DEFAULT_SCHEME};
 use crawlspace::core::create::{self, Place};
 use crawlspace::core::icon::ICONS;
@@ -132,7 +132,10 @@ pub enum Click {
     Link(String),
     Logs,
     SetupEdited,
-    NewMachine,
+    /// On this host: the connection and the name.
+    NewMachine(String, String),
+    /// The page of a machine: "whole/number".
+    ShowMachine(String),
     PickedPlace,
     PickedOther,
     Core(i32),
@@ -243,8 +246,9 @@ struct App {
     key_error: String,
     main: Option<MainWindow>,
     panel: Option<PanelWindow>,
-    new: Option<NewWindow>,
     places: Vec<Place>,
+    /// The host that a new machine was asked for on: its connection and name.
+    wanted: (String, String),
     making: Option<Making>,
     /// The connection of the server that `making` is about.
     making_on: String,
@@ -303,8 +307,8 @@ impl App {
             key_error: String::new(),
             main: None,
             panel: None,
-            new: None,
             places: vec![],
+            wanted: Default::default(),
             making: None,
             making_on: String::new(),
             panel_shown: None,
@@ -568,9 +572,24 @@ impl App {
             view::unifi(w, self.settings.unifi.as_ref().map(|u| u.address.as_str()), self.unifi_state.as_ref());
             view::first_ips(w, &self.hosts, &self.first_ips(), |k| self.settings.first_ips.contains_key(k));
         }
+        self.close_gone();
         self.show_keys();
         self.show_servers();
         self.show_unfinished();
+    }
+
+    /// Leaves the page of a machine or a server that is gone, for its list.
+    fn close_gone(&self) {
+        let Some(w) = &self.main else { return };
+        let opened = w.get_opened();
+        if !opened.is_empty() && !machines::shown(&self.hosts).any(|h| h.reading.machines.iter().any(|m| opened == format!("{}/{}", h.whole(), m.vmid).as_str())) {
+            w.set_opened(SharedString::new());
+        }
+        let g = w.global::<crate::Servers>();
+        let opened = g.get_opened();
+        if opened.contains('/') && !self.servers().iter().any(|s| opened == format!("{}/{}", self.whole(&s.id), s.vmid).as_str()) {
+            g.set_opened(SharedString::new());
+        }
     }
 
     fn restyle(&self) {
@@ -583,10 +602,6 @@ impl App {
             view::look(&w.global::<Look>(), &p, icon);
             w.invoke_set_scheme(p.dark);
         }
-        if let Some(w) = &self.new {
-            view::look(&w.global::<Look>(), &p, icon);
-            w.invoke_set_scheme(p.dark);
-        }
         tray::icon_changed();
         self.style_frames();
     }
@@ -596,7 +611,7 @@ impl App {
     fn style_frames(&self) {
         let p = theme::palette();
         let mut done = true;
-        for w in [self.main.as_ref().map(|w| w.window()), self.new.as_ref().map(|w| w.window())].into_iter().flatten().filter(|w| w.is_visible()) {
+        if let Some(w) = self.main.as_ref().map(|w| w.window()).filter(|w| w.is_visible()) {
             view::set_widget_accent(w, p.accent);
             match hwnd_of(w) {
                 Some(h) => {
@@ -632,11 +647,15 @@ impl App {
             view::appearance_lists(&w);
             wire_main(&w);
             wire_machines(&w.global::<Machines>());
+            wire_new(&w);
             self.main = Some(w);
             self.edit("");
         }
         let w = self.main.as_ref().unwrap();
-        w.set_page(page);
+        // (what is typed there stays, when it is the page that is wanted)
+        if w.get_page() != page {
+            w.invoke_visit(page);
+        }
         w.set_autostart(!self.demo && sys::autostart_enabled());
         w.set_ssh_user(self.settings.ssh_user.as_str().into());
         w.set_time_zone(self.settings.setup.time_zone.as_str().into());
@@ -664,41 +683,54 @@ impl App {
 
     // ------------------------------------------------------------ a new machine
 
-    fn open_new(&mut self) {
-        self.hide_panel();
-        if self.new.is_none() {
-            let w = match NewWindow::new() {
-                Ok(w) => w,
-                Err(e) => return log::error!("window for a new machine: {e}"),
-            };
-            w.global::<Look>().set_icon_font(sys::icon_face().into());
-            wire_new(&w);
-            // no higher than the screen, so that Create stays in view (40: the title bar)
-            let (area, scale) = sys::work_area(None);
-            let high = ((area.bottom - area.top) as f32 / scale - 40.0).clamp(420.0, 880.0);
-            w.window().set_size(slint::LogicalSize::new(700.0, high));
-            let left = (area.right - area.left - (700.0 * scale) as i32) / 2;
-            let above = (area.bottom - area.top - ((high + 40.0) * scale) as i32) / 2;
-            w.window().set_position(slint::PhysicalPosition::new(area.left + left.max(0), area.top + above.max(0)));
-            self.new = Some(w);
-        }
+    /// What the page for a new machine shows.
+    fn new_page(&self) -> Option<New<'_>> {
+        self.main.as_ref().map(|w| w.global::<New>())
+    }
+
+    /// The page for a new machine, on this host if one is given.
+    fn open_new(&mut self, host: String, name: String) {
+        self.open_main(0);
         // a form that is open, or a machine that is not done, stays as it is
-        let open = self.new.as_ref().is_some_and(|w| w.window().is_visible());
+        let open = self.new_page().is_some_and(|n| n.get_open());
         if !open && self.making.as_ref().map_or(true, |m| m.finished()) {
+            self.wanted = (host, name);
             self.new_form();
         }
-        self.restyle();
-        if let Err(e) = self.new.as_ref().unwrap().show() {
-            log::error!("window for a new machine: {e}");
+        if self.main.as_ref().is_some_and(|w| w.global::<Nav>().get_asking()) {
+            return;
         }
-        self.restyle();
-        bring_to_front(self.new.as_ref().unwrap().window());
+        if let Some(n) = self.new_page() {
+            n.set_open(true);
+        }
+        self.show_unfinished();
+    }
+
+    /// The page of a machine, with what UniFi has for it.
+    fn show_machine(&mut self, key: String) {
+        let found = key.rsplit_once('/').and_then(|(whole, vmid)| {
+            let vmid = vmid.parse().ok()?;
+            let h = machines::shown(&self.hosts).find(|h| h.whole() == whole && h.machine(vmid).is_some())?;
+            Some((h.id.clone(), vmid))
+        });
+        let Some((id, vmid)) = found else { return };
+        self.open_main(0);
+        let Some(w) = &self.main else { return };
+        w.invoke_visit_machine(key.into());
+        if w.global::<Nav>().get_asking() {
+            return;
+        }
+        self.fix = None;
+        self.show_entry("", false);
+        if self.unifi.is_some() {
+            self.open_entry(id, vmid);
+        }
     }
 
     /// An empty form, once the servers have said what they offer.
     fn new_form(&mut self) {
-        let Some(w) = &self.new else { return };
         self.making = None;
+        let Some(w) = self.new_page() else { return };
         w.set_steps(ModelRc::default());
         w.set_name(SharedString::new());
         w.set_full_name(SharedString::new());
@@ -712,7 +744,7 @@ impl App {
         w.set_affinity(false);
         w.set_setting_affinity(false);
         w.set_cleaning(0);
-        self.show_shares(w);
+        self.show_shares(&w);
         w.set_mac(create::mac_of(random()).into());
         w.set_waiting("Asking your servers what they offer…".into());
         if self.demo {
@@ -737,13 +769,15 @@ impl App {
     }
 
     fn on_places(&mut self, r: Result<Vec<Place>, String>) {
-        let Some(w) = &self.new else { return };
+        if let Ok(places) = &r {
+            self.own.extend(places.iter().filter_map(|p| Some((p.key(), p.own?))));
+            self.places = places.clone();
+        }
+        let Some(w) = self.new_page() else { return };
         match r {
-            Ok(places) => {
-                self.own.extend(places.iter().filter_map(|p| Some((p.key(), p.own?))));
-                self.places = places;
+            Ok(_) => {
                 w.set_places(view::strings(self.places.iter().map(|p| p.label.clone())));
-                w.set_place(0);
+                w.set_place(self.places.iter().position(|p| (&p.host, &p.label) == (&self.wanted.0, &self.wanted.1)).unwrap_or(0) as i32);
                 w.set_waiting(SharedString::new());
                 self.picked_place();
                 // (it may have been set up since, or taken away)
@@ -755,14 +789,15 @@ impl App {
         }
     }
 
-    fn place(&self) -> Option<(&NewWindow, &Place)> {
-        let w = self.new.as_ref()?;
-        Some((w, self.places.get(w.get_place().max(0) as usize)?))
+    fn place(&self) -> Option<(New<'_>, &Place)> {
+        let w = self.new_page()?;
+        let p = self.places.get(w.get_place().max(0) as usize)?;
+        Some((w, p))
     }
 
     fn picked_place(&self) {
         let Some((w, p)) = self.place() else { return };
-        view::place(w, p, &self.settings.ssh_user, self.settings.storages.get(&p.key()));
+        view::place(&w, p, &self.settings.ssh_user, self.settings.storages.get(&p.key()));
         self.check_number();
         self.show_affinity();
         w.set_ip(SharedString::new());
@@ -860,7 +895,7 @@ impl App {
 
     /// Makes both names of the new machine from what is typed.
     fn name_edited(&self) {
-        let Some(w) = &self.new else { return };
+        let Some(w) = self.new_page() else { return };
         let names: Vec<String> = self.hosts.iter().flat_map(|h| h.reading.machines.iter().map(|m| m.name.clone())).collect();
         let full = self.settings.names.new_name(&w.get_name(), &names);
         w.set_dns(self.settings.names.dns_name(&full).unwrap_or_default().into());
@@ -874,10 +909,10 @@ impl App {
             k => k.unwrap_or_default().trim().to_string(),
         };
         w.set_unifi(self.settings.unifi.is_some());
-        let mut plan = view::plan(w, p, &self.settings.ssh_user, &key, &self.settings.setup);
+        let mut plan = view::plan(&w, p, &self.settings.ssh_user, &key, &self.settings.setup);
         let names: Vec<String> = self.hosts.iter().filter(|h| h.id == p.host).flat_map(|h| h.reading.machines.iter().map(|m| m.name.clone())).collect();
         if plan.is_ubuntu() {
-            plan.shares = care::picked(w);
+            plan.shares = care::picked(&w);
         }
         let mut problem = plan.problem(p, &names);
         if w.get_vmid_bad() {
@@ -914,7 +949,7 @@ impl App {
     fn go_on(&mut self, mut m: Making) {
         m.failed = None;
         self.making = Some(m.clone());
-        if let Some(w) = &self.new {
+        if let Some(w) = self.new_page() {
             w.set_cleaning(0);
         }
         self.show_making();
@@ -929,10 +964,12 @@ impl App {
     }
 
     fn show_making(&self) {
-        if let (Some(w), Some(m)) = (&self.new, &self.making) {
+        let Some(w) = &self.main else { return };
+        if let Some(m) = &self.making {
             let server = self.hosts.iter().find(|h| h.id == self.making_on).map_or("the server", |h| h.name.as_str());
-            view::making(w, m, server);
+            view::making(&w.global::<New>(), m, server);
         }
+        view::making_row(&w.global::<Machines>(), self.making.as_ref().filter(|m| !m.finished()));
     }
 
     fn on_making(&mut self, m: Making) {
@@ -950,6 +987,9 @@ impl App {
             if let Some(h) = self.host(&on).filter(|_| demo) {
                 machines::demo_made(h, &m.plan);
             }
+        }
+        if m.finished() && !self.new_page().is_some_and(|n| n.get_open()) {
+            self.notice(&format!("{} is ready.", m.plan.name), false);
         }
         self.making = Some(m.clone());
         self.note_unfinished(&m);
@@ -1036,6 +1076,7 @@ impl App {
             w.set_c_form(if c.id.is_empty() { 0 } else { 2 });
             w.set_c_replacing(false);
             w.set_c_name(c.name.into());
+            w.set_c_address_was(c.address.as_str().into());
             w.set_c_address(c.address.into());
             w.set_c_token(SharedString::new());
             w.set_c_message(SharedString::new());
@@ -1410,7 +1451,7 @@ impl App {
                         w.set_c_copied(false);
                         w.set_key_copied(false);
                     }
-                    if let Some(w) = &self.new {
+                    if let Some(w) = self.new_page() {
                         w.set_copied(0);
                     }
                 }
@@ -1487,7 +1528,7 @@ impl App {
             Cmd::UpdateTick => self.update_tick(),
             Cmd::Install(v) => self.install_update(&v),
             Cmd::IpChecked(ip, taken) => {
-                if let Some(w) = self.new.as_ref().filter(|w| w.get_ip().trim() == ip) {
+                if let Some(w) = self.new_page().filter(|w| w.get_ip().trim() == ip) {
                     w.set_ip_bad(taken.is_some());
                     w.set_ip_note(taken.map_or("DNS has no name for it and nothing answers there.".into(), |t| t.text()).into());
                 }
@@ -1530,7 +1571,7 @@ impl App {
                 if let Some(m) = &mut self.making {
                     m.no_affinity = r.err();
                 }
-                if let Some(w) = &self.new {
+                if let Some(w) = self.new_page() {
                     w.set_setting_affinity(false);
                 }
                 self.show_making();
@@ -1635,7 +1676,7 @@ impl App {
                         if let Some(w) = &self.main {
                             w.set_c_copied(true);
                         }
-                        if let Some(w) = &self.new {
+                        if let Some(w) = self.new_page() {
                             w.set_copied(4);
                         }
                         self.copied();
@@ -1645,7 +1686,7 @@ impl App {
                         if let Some(w) = &self.main {
                             w.set_c_message("The command could not be copied. The log says why.".into());
                         }
-                        if let Some(w) = &self.new {
+                        if let Some(w) = self.new_page() {
                             w.set_message("The command could not be copied. The log says why.".into());
                         }
                     }
@@ -1703,7 +1744,7 @@ impl App {
             }
             Click::NameEdited => self.name_edited(),
             Click::NumberEdited => {
-                let Some(w) = &self.new else { return };
+                let Some(w) = self.new_page() else { return };
                 if w.get_vmid_typed() {
                     self.check_number();
                 } else {
@@ -1712,7 +1753,7 @@ impl App {
                 }
             }
             Click::IpEdited => {
-                let Some(w) = &self.new else { return };
+                let Some(w) = self.new_page() else { return };
                 let ip = w.get_ip().trim().to_string();
                 w.set_ip_note(SharedString::new());
                 if let (Ok(a), false) = (ip.parse::<std::net::Ipv4Addr>(), self.demo) {
@@ -1807,16 +1848,17 @@ impl App {
                 }
                 self.save();
             }
-            Click::NewMachine => self.open_new(),
+            Click::NewMachine(host, name) => self.open_new(host, name),
+            Click::ShowMachine(key) => self.show_machine(key),
             Click::PickedPlace => self.picked_place(),
             Click::PickedOther => {
                 if let Some((w, p)) = self.place() {
-                    view::place_details(w, p, &self.settings.ssh_user);
+                    view::place_details(&w, p, &self.settings.ssh_user);
                 }
             }
             Click::Core(i) => {
                 use slint::Model;
-                if let Some(w) = &self.new {
+                if let Some(w) = self.new_page() {
                     let cores = w.get_cores();
                     if let Some(on) = cores.row_data(i as usize) {
                         cores.set_row_data(i as usize, !on);
@@ -1824,7 +1866,7 @@ impl App {
                 }
             }
             Click::CopyLine(which) => {
-                if let Some(w) = &self.new {
+                if let Some(w) = self.new_page() {
                     match sys::copy_text(&[w.get_mac(), w.get_ip(), w.get_dns()][(which - 1).clamp(0, 2) as usize]) {
                         Ok(()) => {
                             w.set_copied(which);
@@ -1842,7 +1884,7 @@ impl App {
                 }
             }
             Click::SetAffinity => {
-                if let (Some(w), Some(m)) = (&self.new, self.making.clone().filter(|m| m.finished())) {
+                if let (Some(w), Some(m)) = (self.new_page(), self.making.clone().filter(|m| m.finished())) {
                     w.set_setting_affinity(true);
                     self.rt.spawn(async move {
                         let shell: Arc<dyn Ssh> = Arc::new(sys::WindowsSsh);
@@ -1851,8 +1893,8 @@ impl App {
                 }
             }
             Click::CloseNew => {
-                if let Some(w) = &self.new {
-                    let _ = w.hide();
+                if let Some(w) = self.new_page() {
+                    w.set_open(false);
                 }
             }
             Click::Again => {
@@ -1902,7 +1944,8 @@ fn random() -> [u8; 3] {
     [n[0], n[1], n[2]]
 }
 
-fn wire_new(w: &NewWindow) {
+fn wire_new(main: &MainWindow) {
+    let w = main.global::<New>();
     w.on_picked_place(|| click(Click::PickedPlace));
     w.on_picked_other(|| click(Click::PickedOther));
     w.on_toggled_core(|i| click(Click::Core(i)));
@@ -1917,13 +1960,14 @@ fn wire_new(w: &NewWindow) {
     w.on_cancel(|| click(Click::CloseNew));
     w.on_again(|| click(Click::Again));
     w.on_start_over(|| click(Click::StartOver));
-    w.on_open(|| click(Click::OpenMade));
-    tidy::wire_new(w);
-    care::wire_new(w);
+    w.on_open_it(|| click(Click::OpenMade));
+    tidy::wire_new(&w);
+    care::wire_new(main);
 }
 
 fn wire_machines(m: &Machines) {
-    m.on_create(|| click(Click::NewMachine));
+    m.on_create(|host, name| click(Click::NewMachine(host.into(), name.into())));
+    m.on_show(|key| click(Click::ShowMachine(key.into())));
     tidy::wire_machines(m);
     m.on_act(|id, vmid, a| click(Click::Act(id.into(), vmid as u32, a)));
     entry::wire(m);

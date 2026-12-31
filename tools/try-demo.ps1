@@ -85,8 +85,14 @@ try {
   Shot "4-stopped"
   Press "media-server"          # on again: does not ask
   Start-Sleep 4
+  Press "Open media-server"     # its page, and back
+  [void](Find "Delete media-server")
+  Shot "4-machine"
+  Press "Back"
   Press "SSH Keys"
   Shot "5-ssh-keys"
+  Press "Open Key for This PC"
+  Shot "5-ssh-key"
   [System.Windows.Forms.Clipboard]::SetText("PuTTY-User-Key-File-3: ssh-ed25519")
   Press "Paste Key"
   [void](Find "This is a key of PuTTY (.ppk), which Windows' own ssh can't read. Open it in PuTTYgen, pick Conversions > Export OpenSSH key, and import that file.")
@@ -102,10 +108,12 @@ try {
   Shot "6-connect-truenas"
   Press "Cancel"
   Shot "6-connections"
-  Press "Edit Attic"            # opens on the saved values
+  Press "Open Attic"            # opens on the saved values
   Press "Replace Token"
+  Fill "Name" "Loft"
   Shot "6-connection-edit"
-  Press "Cancel"
+  Press "Back"                  # asks, because the name is not saved
+  Press "Leave"
   Press "Add a Proxmox Server"
   Shot "6-connection-add"
   Press "Cancel"
@@ -123,39 +131,44 @@ try {
   Shot "6-ubuntu-servers"
   Press "Update Now media-server"
   [void](Find "Restart media-server" 80)
-  Press "More options for media-server"
+  Press "Open media-server"
+  Shot "6-ubuntu-server"
   Press "Mount a Share"
   Fill "NAS" "truenas.home.arpa"
   Fill "Path on the NAS" "/mnt/tank/photos"
   Fill "Name on the Server" "photos"
   Press "Mount"
   [void](Find "/mnt/photos" 40)
-  Shot "6-ubuntu-server-open"
+  Shot "6-ubuntu-server-share"
   Press "Shares"
+  Shot "6-shares"
+  Press "Open archive"
   Press "SMB for archive"       # the switch only plans it
+  Scroll "Crawlspace" -40 264   # (right of the menu)
   [void](Find "Share It by SMB")
-  Press "Apply"
+  Press "Save"
   [void](Find "The shares of /mnt/tank/archive are changed." 40)
   Press "OK"
+  Press "Open videos"
   Press "NFS for videos"        # off: the server lets go of it first
   [void](Find "Take It Off media-server")
   Shot "6-shares-open"
-  Press "Apply"
+  Press "Save"
   [void](Find "The shares of /mnt/tank/videos are changed." 60)
   Press "OK"
+  Press "Open videos"
   Press "NFS for videos"
-  Scroll "Crawlspace" -40 264   # (right of the menu)
+  Scroll "Crawlspace" -40 264
   [void](Find "Share It by NFS")
-  Press "Cancel"
-  Scroll "Crawlspace" 40 264
+  Press "Cancel"                # asks: the switch is not saved
+  Press "Leave"
   Press "Set Up SSH to truenas.home.arpa"
   [void](Find "Open SSH to truenas.home.arpa")
   Press "OK"
-  Press "New Dataset on truenas.home.arpa"
+  Press "Add a Dataset on truenas.home.arpa"
   Fill "Name of the Dataset" "music"
   Press "Create the Dataset"
-  [void](Find "SMB for music")
-  Shot "6-shares"
+  [void](Find "Open music")
   Press "Users and Groups"
   Press "Add a Person"
   Fill "User Name" "kim"
@@ -166,42 +179,62 @@ try {
   Press "Add the Person"
   [void](Find "kim is added.")
   Press "OK"
-  Scroll "Crawlspace" -5 264
-  [void](Find "In guests. Signs in to SMB shares")
+  [void](Find "Open kim")
+  Press "Add a Group"
+  Fill "Name of the Group" "readers"
+  Press "kim"
+  Press "Add the Group"
+  [void](Find "The group readers is added.")
+  Press "OK"
   Shot "6-people"
+  Press "Open readers"
+  Shot "6-people-group"
+  Press "Delete the group readers"   # asks once more
+  Press "Delete"
+  [void](Find "The group readers is deleted.")
+  Press "OK"
+  Scroll "Crawlspace" -40 264
+  Press "Open Reset Permissions"
+  Press "tank/archive"
+  Scroll "Crawlspace" -40 264
+  Press "Reset the Permissions"
+  Shot "6-people-reset"
+  Press "Reset"
+  [void](Find "The permissions of tank/archive are reset.")
+  Press "OK"
   Press "Virtual Machines"
-  Press "New Virtual Machine"
+  Press "Add a Machine on Attic"
   Start-Sleep 1
   Shot "8-new-machine"
-  Press "Create"                # nothing filled in yet: says what is missing
+  Press "Add the Machine"       # nothing filled in yet: says what is missing
   Shot "8-new-machine-empty"
   Fill "Name" "photos"
   Fill "VM ID" "101"
   [void](Find "The VM ID 101 is taken already.")
   Fill "VM ID" "150"
   [void](Find "150 is free.")
-  Scroll "New Virtual Machine" -3
+  Scroll "Crawlspace" -3 264
   Press "Processor Affinity"
-  Scroll "New Virtual Machine" -2
+  Scroll "Crawlspace" -2 264
   Press "Processor 4"
   Press "Processor 5"
   Shot "8-new-machine-filled"
-  Scroll "New Virtual Machine" -40
+  Scroll "Crawlspace" -40 264
   Fill "NAS" "truenas.home.arpa"
   Fill "Path on the NAS" "/mnt/tank/videos"
   Fill "Name on the Server" "videos"
   Press "Add Share"
   [void](Find "Share videos")
   Shot "8-new-machine-share"
-  Press "Create"
+  Press "Add the Machine"
   Start-Sleep 1
   Shot "9-making"
   [void](Find "vm-photos-1 Is Ready" 80)
   Shot "9-made"
   Press "Close"
-  [void](Find "vm-photos-1")   # in the list
+  [void](Find "Open vm-photos-1")   # in the list
   Shot "9-list"
-  Press "Clean Up test-old"
+  Press "Delete test-old"
   Press "Delete"
   [void](Find "test-old and its disks are deleted.")
   Press "OK"
@@ -209,8 +242,9 @@ try {
   [void](Find "Remote Desktop does not answer at desk.home.arpa. Turn it on in that Windows: Settings > System > Remote Desktop. Windows Home does not have it.")
   Shot "9-remote-desktop"
   Press "OK"
-  Press "More options for test-bench"
-  Press "Remove test-bench"
+  Press "Open test-bench"
+  Scroll "Crawlspace" -40 264
+  Press "Delete test-bench"
   Fill "Name to Confirm" "test-bench"
   Shot "9-remove"
   Press "Delete for Good"

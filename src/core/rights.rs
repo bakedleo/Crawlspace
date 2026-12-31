@@ -139,6 +139,21 @@ impl Acl {
         now.acl.unwrap_or_default()
     }
 
+    /// A new list in the place of this one, for a dataset that belongs to root: root, and these.
+    pub fn fresh(&self, new: &[(Who, Level)]) -> Vec<Value> {
+        let start = if self.is_nfs4() {
+            ["owner@", "group@"].map(|t| json!({ "tag": t, "type": "ALLOW", "perms": { "BASIC": "FULL_CONTROL" }, "flags": { "BASIC": "INHERIT" }, "id": null })).to_vec()
+        } else {
+            ["USER_OBJ", "GROUP_OBJ", "OTHER"].map(|t| (t, t != "OTHER")).map(|(t, on)| json!({ "tag": t, "default": false, "perms": { "READ": on, "WRITE": on, "EXECUTE": on }, "id": null })).to_vec()
+        };
+        Acl { acltype: self.acltype.clone(), uid: Some(0), gid: Some(0), acl: Some(start) }.with(new)
+    }
+
+    /// The dataset has no list at all: that is turned off there.
+    pub fn is_off(&self) -> bool {
+        !["NFS4", "POSIX1E"].contains(&self.acltype.as_str())
+    }
+
     fn set(&self, new: &[(Who, Level)]) -> Vec<Value> {
         // only what TrueNAS takes back: a name beside the number would be one too many
         let clean = |e: &Value| {
@@ -282,6 +297,17 @@ impl Rights {
             Some(s) => s.write |= write,
             None => self.servers.push(Servers { path, user, write }),
         }
+    }
+
+    /// The datasets whose servers are nobody that this TrueNAS knows: a new list can't give them
+    /// anything.
+    pub fn unknown_servers(&self, path: &str) -> bool {
+        self.servers_of(path).any(|s| s.user.is_none())
+    }
+
+    /// Whom the user can pick a level for in all datasets.
+    pub fn everyone(&self) -> Vec<(Who, String)> {
+        self.whom("")
     }
 
     /// Whom the user can pick a level for in a dataset. (Root may do everything anyway.)
@@ -461,6 +487,20 @@ mod tests {
         r.add_servers("/mnt/tank/audio", None, false);
         assert_eq!(r.warning("/mnt/tank/audio", &[(Who::Group(3001), Level::Change)]), None);
         assert!(r.warning("/mnt/tank/audio", &[(Who::Group(3001), Level::Read)]).is_some());
+    }
+
+    #[test]
+    fn a_new_list_forgets_the_old_one() {
+        let deny = json!({ "tag": "GROUP", "type": "DENY", "perms": { "BASIC": "READ" }, "flags": { "BASIC": "INHERIT" }, "id": 9 });
+        let media = Who::Servers(3900, 3900);
+        for kind in ["NFS4", "POSIX1E"] {
+            let old = Acl { acltype: kind.into(), uid: Some(7), gid: Some(8), acl: Some(vec![deny.clone()]) };
+            assert!(old.problem().is_some());
+            let new = Acl { acltype: kind.into(), uid: Some(0), gid: Some(0), acl: Some(old.fresh(&[(media, Level::Read), (Who::Group(3001), Level::Change), (Who::Everybody, Level::None)])) };
+            assert_eq!(new.problem(), None);
+            assert_eq!([media, Who::Group(3001), Who::Group(9), Who::Everybody].map(|w| new.level(w)), [Level::Read, Level::Change, Level::None, Level::None]);
+            assert_eq!(new.groups(), [3001]);
+        }
     }
 
     #[test]

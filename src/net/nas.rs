@@ -68,8 +68,14 @@ pub enum Deed {
     /// stay, those that Crawlspace does not show too.
     EditMember { id: i64, join: Vec<i64>, leave: Vec<i64>, password: String },
     DropMember(i64),
-    AddGroup(String),
+    /// With the people in it.
+    AddGroup(String, Vec<i64>),
+    /// The people who join and leave it. All others in it stay.
+    EditGroup { id: i64, join: Vec<i64>, leave: Vec<i64> },
     DropGroup(i64),
+    /// A new list for each of these datasets, also for what is in it, after a snapshot. The
+    /// servers get what their shares need.
+    Reset(Vec<String>, Vec<(Who, Level)>),
 }
 
 /// Asks without signing in whether a TrueNAS answers at this name. Nothing is sent to it but the
@@ -266,6 +272,7 @@ struct Row {
     immutable: bool,
     roles: Vec<String>,
     groups: Vec<i64>,
+    users: Vec<i64>,
     uid: i64,
     gid: i64,
     name: String,
@@ -507,10 +514,63 @@ impl Session {
                 self.call("user.update", json!([id, form])).await?
             }
             Deed::DropMember(id) => self.call("user.delete", json!([id, { "delete_group": true }])).await?,
-            Deed::AddGroup(name) => self.call("group.create", json!([{ "name": name, "smb": true }])).await?,
+            Deed::AddGroup(name, users) => self.call("group.create", json!([{ "name": name, "smb": true, "users": users }])).await?,
+            Deed::EditGroup { id, join, leave } => {
+                let now = self.rows::<Row>("group.query", json!([[["id", "=", id]]])).await?.into_iter().find(|g| g.id.as_i64() == Some(*id)).ok_or("The TrueNAS does not know this group any more.")?;
+                let mut users: Vec<i64> = now.users.iter().filter(|u| !leave.contains(u)).copied().collect();
+                users.extend(join.iter().filter(|u| !now.users.contains(u)));
+                self.call("group.update", json!([id, { "users": users }])).await?
+            }
+            Deed::Reset(paths, new) => {
+                let mut problems = vec![];
+                for path in paths {
+                    if let Err(why) = self.reset(path, new).await {
+                        problems.push(format!("{}: {why}", path.trim_start_matches("/mnt/")));
+                    }
+                }
+                return if problems.is_empty() { Ok(()) } else { Err(problems.join(" ")) };
+            }
             Deed::DropGroup(id) => self.call("group.delete", json!([id, { "delete_users": false }])).await?,
         };
         Ok(())
+    }
+
+    /// Gives a dataset a new list and root as its owner, with all that is in it but other datasets.
+    async fn reset(&mut self, path: &str, new: &[(Who, Level)]) -> Said<()> {
+        let id = path.strip_prefix("/mnt/").filter(|id| Dataset { id: id.to_string(), ..Default::default() }.is_ours()).ok_or("Only datasets can be reset, not a whole pool or what TrueNAS keeps for itself.")?;
+        let get = json!([path, true, false]);
+        let read = |v: Value| serde_json::from_value::<Acl>(v).map_err(|_| "The TrueNAS sent an access list that Crawlspace does not understand.".to_string());
+        let mut acl = read(self.call("filesystem.getacl", get.clone()).await?)?;
+        let mut r = Rights { acls: [(path.to_string(), Acl::default())].into(), ..Default::default() };
+        let shares = self.rows::<Nfs>("sharing.nfs.query", json!([])).await?.into_iter().filter(|s| s.enabled).collect();
+        self.servers(&mut r, shares).await?;
+        let name = format!("crawlspace-before-reset-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()));
+        let form = json!([{ "dataset": id, "name": name }]);
+        // (25.04 still has the older name for it)
+        let made = match self.call("pool.snapshot.create", form.clone()).await {
+            Err(why) => self.call("zfs.snapshot.create", form).await.map_err(|_| why),
+            ok => ok,
+        };
+        made.map_err(|why| format!("There is no snapshot, so nothing was changed. {why}"))?;
+        if acl.is_off() {
+            self.call("pool.dataset.update", json!([id, { "acltype": "NFSV4", "aclmode": "PASSTHROUGH" }])).await?;
+            acl = read(self.call("filesystem.getacl", get).await?)?;
+            if acl.is_off() {
+                return Err("The TrueNAS did not turn its access list on.".into());
+            }
+        }
+        let mut all: Vec<(Who, Level)> = new.to_vec();
+        for s in &r.servers {
+            let Some(who) = s.who().filter(|w| !matches!(w, Who::Servers(0, _))) else { continue };
+            match all.iter_mut().find(|(w, _)| *w == who) {
+                Some(a) => a.1 = a.1.max(s.need()),
+                None => all.push((who, s.need())),
+            }
+        }
+        let people = all.iter().any(|(w, l)| !matches!(w, Who::Servers(..)) && *l != Level::None);
+        let form = json!({ "path": path, "dacl": acl.fresh(&all), "uid": 0, "gid": 0, "options": { "recursive": true, "traverse": false, "validate_effective_acl": people } });
+        let job = self.call("filesystem.setacl", json!([form])).await?;
+        self.wait(job, Duration::from_secs(1800)).await
     }
 
     /// Starts a service, now and at each start.
@@ -710,7 +770,7 @@ mod tests {
         let seen = done.clone();
         let nas = server(move |method, p| {
             Ok(match method {
-                "user.create" | "user.update" | "group.create" | "user.delete" | "filesystem.setacl" => {
+                "user.create" | "user.update" | "group.create" | "group.update" | "user.delete" | "filesystem.setacl" | "pool.snapshot.create" | "pool.dataset.update" => {
                     seen.lock().unwrap().push((method.into(), p.clone()));
                     json!(33)
                 }
@@ -718,7 +778,7 @@ mod tests {
                 "user.query" => json!([
                     { "id": 71, "username": "admin", "full_name": "x", "builtin": false, "roles": ["FULL_ADMIN"], "groups": [1], "group": { "id": 80, "bsdgrp_group": "admin" } },
                     { "id": 72, "uid": 3005, "username": "alex", "full_name": "Alex", "builtin": false, "smb": true, "roles": [], "groups": [40, 90], "group": { "id": 81, "bsdgrp_group": "alex" } }]),
-                "group.query" => json!([{ "id": 81, "gid": 3001, "name": "alex", "group": "alex" }, { "id": 90, "gid": 3002, "name": "family", "group": "family" }]),
+                "group.query" => json!([{ "id": 81, "gid": 3001, "name": "alex", "group": "alex" }, { "id": 90, "gid": 3002, "name": "family", "group": "family", "users": [70, 71] }]),
                 "sharing.nfs.query" => json!([{ "id": 3, "path": "/mnt/tank/music", "enabled": true, "ro": true, "networks": [], "hosts": [], "mapall_user": "alex", "mapall_group": "alex" }]),
                 "filesystem.getacl" => json!({ "path": p[0], "acltype": "NFS4", "gid": 0, "uid": 0, "trivial": false, "acl": [{ "tag": "owner@", "type": "ALLOW", "perms": { "BASIC": "FULL_CONTROL" }, "flags": { "BASIC": "INHERIT" }, "id": null, "who": null }] }),
                 m => there(m),
@@ -737,15 +797,44 @@ mod tests {
             Deed::AddMember { name: "kim".into(), full_name: String::new(), password: "pw".into(), groups: vec![90] },
             Deed::EditMember { id: 72, join: vec![91], leave: vec![90], password: String::new() },
             Deed::DropMember(72),
+            Deed::EditGroup { id: 90, join: vec![72], leave: vec![71] },
         ] {
             assert_eq!(nas.deed(&d, &paths).await.0, Ok(()));
         }
+        // a whole pool is never reset, and what TrueNAS keeps for itself neither
+        let reset = |p: &str| Deed::Reset(vec![p.into()], vec![(Who::Group(3002), Level::Read)]);
+        for p in ["/mnt/tank", "/mnt/tank/ix-apps/x", "/etc"] {
+            assert!(nas.deed(&reset(p), &paths).await.0.unwrap_err().contains("Only datasets"));
+        }
+        assert_eq!(done.lock().unwrap().len(), 5);
+        assert_eq!(nas.deed(&reset(&paths[0]), &paths).await.0, Ok(()));
         let done = done.lock().unwrap();
         assert_eq!(done[0].1[0]["options"], json!({ "recursive": true, "traverse": false }));
         assert_eq!(done[0].1[0]["dacl"][1], json!({ "tag": "GROUP", "type": "ALLOW", "perms": { "BASIC": "MODIFY" }, "flags": { "BASIC": "INHERIT" }, "id": 3002 }));
         assert_eq!(done[0].1[0]["dacl"][2], json!({ "tag": "USER", "type": "ALLOW", "perms": { "BASIC": "READ" }, "flags": { "BASIC": "INHERIT" }, "id": 3005 }));
         assert_eq!((&done[1].1[0]["full_name"], &done[1].1[0]["group_create"]), (&json!("kim"), &json!(true)));
         assert_eq!(done[2].1, json!([72, { "groups": [40, 91] }]));
+        assert_eq!(done[4].1, json!([90, { "users": [70, 72] }]));
+        // the snapshot comes first
+        assert_eq!((done[5].0.as_str(), &done[5].1[0]["dataset"]), ("pool.snapshot.create", &json!("tank/music")));
+        let set = &done[6].1[0];
+        assert_eq!((&set["uid"], &set["gid"], &set["options"]["traverse"], &set["options"]["recursive"]), (&json!(0), &json!(0), &json!(false), &json!(true)));
+        assert_eq!(set["dacl"].as_array().unwrap().iter().map(|e| (e["tag"].as_str().unwrap(), e["id"].as_i64())).collect::<Vec<_>>(), [("owner@", None), ("group@", None), ("GROUP", Some(3002)), ("USER", Some(3005))]);
+        assert_eq!(done.len(), 7);
+    }
+
+    #[tokio::test]
+    async fn no_reset_without_a_snapshot() {
+        let nas = server(|method, p| match method {
+            "pool.snapshot.create" | "zfs.snapshot.create" => Err(json!({ "code": -32001, "data": { "errname": "ENOSPC", "reason": "out of space" } })),
+            "filesystem.getacl" => Ok(json!({ "path": p[0], "acltype": "DISABLED", "gid": 7, "uid": 8, "acl": [] })),
+            "filesystem.setacl" | "pool.dataset.update" => panic!("changed"),
+            "sharing.nfs.query" => Ok(json!([])),
+            m => Ok(there(m)),
+        })
+        .await;
+        let why = nas.deed(&Deed::Reset(vec!["/mnt/tank/music".into()], vec![]), &[]).await.0.unwrap_err();
+        assert!(why.starts_with("tank/music: There is no snapshot, so nothing was changed."), "{why}");
     }
 
     #[tokio::test]

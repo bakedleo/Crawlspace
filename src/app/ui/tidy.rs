@@ -18,7 +18,7 @@ pub enum Click {
     /// Of a machine that was not finished, by its MAC address.
     CleanUp(String),
     Keep(String),
-    /// The machine in the window for a new one.
+    /// The machine on the page for a new one.
     CleanUpNew,
     FindLeft,
     RemoveLeft(String),
@@ -71,7 +71,7 @@ pub fn wire_main(w: &MainWindow) {
     w.on_remove_left(|mac| told(Click::RemoveLeft(mac.into())));
 }
 
-pub fn wire_new(w: &NewWindow) {
+pub fn wire_new(w: &New<'_>) {
     w.on_clean_up(|| told(Click::CleanUpNew));
 }
 
@@ -152,6 +152,9 @@ impl App {
                 self.show_removal("");
                 if let Some(w) = self.main.as_ref().filter(|w| w.get_ask() == 5) {
                     w.set_ask(0);
+                    if r.is_ok() {
+                        w.set_opened(SharedString::new());
+                    }
                 }
                 if matches!(r, Ok(_) | Err((true, _))) {
                     // (its number can be given to another machine, which must not get its name)
@@ -188,7 +191,7 @@ impl App {
                 };
                 // it is said in the window where it was clicked
                 let here = self.making.as_ref().is_some_and(|m| m.plan.mac == mac);
-                match self.new.as_ref().filter(|w| here && w.window().is_visible()) {
+                match self.new_page().filter(|w| here && w.get_open()) {
                     Some(w) => {
                         w.set_clean_text(text.into());
                         w.set_cleaning(if bad { 4 } else { 3 });
@@ -197,6 +200,7 @@ impl App {
                 }
                 if here && !bad {
                     self.making = None;
+                    self.show_making();
                 }
                 self.show_unfinished();
             }
@@ -313,7 +317,7 @@ impl App {
 
     pub fn show_unfinished(&self) {
         let Some(w) = &self.main else { return };
-        let rows = self.settings.unfinished.iter().filter(|u| !self.making.as_ref().is_some_and(|m| m.plan.mac == u.mac && m.running()));
+        let rows = self.settings.unfinished.iter().filter(|u| !self.making.as_ref().is_some_and(|m| m.plan.mac == u.mac && !m.finished()));
         let rows: Vec<UnfinishedRow> = rows
             .map(|u| UnfinishedRow {
                 mac: u.mac.as_str().into(),
@@ -334,7 +338,7 @@ impl App {
         }
         let Some(u) = self.settings.unfinished.iter().find(|u| u.mac == mac).cloned() else { return };
         self.tidy.cleaning = Some(mac.clone());
-        if let Some(w) = self.new.as_ref().filter(|_| self.making.as_ref().is_some_and(|m| m.plan.mac == mac)) {
+        if let Some(w) = self.new_page().filter(|_| self.making.as_ref().is_some_and(|m| m.plan.mac == mac)) {
             w.set_cleaning(2);
         }
         self.show_unfinished();

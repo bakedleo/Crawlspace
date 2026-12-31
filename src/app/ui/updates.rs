@@ -76,7 +76,7 @@ impl App {
     /// Nobody is using the app.
     fn is_idle(&self) -> bool {
         let open = |w: Option<&slint::Window>| w.is_some_and(|w| w.is_visible());
-        !self.is_working() && self.panel_shown.is_none() && !open(self.main.as_ref().map(|w| w.window())) && !open(self.new.as_ref().map(|w| w.window()))
+        !self.is_working() && self.panel_shown.is_none() && !open(self.main.as_ref().map(|w| w.window()))
     }
 
     pub fn show_updates(&self) {

@@ -308,7 +308,7 @@ impl App {
     }
 
     /// The shares to pick from: the ones used before, and those that the checked servers have.
-    pub fn show_shares(&self, w: &NewWindow) {
+    pub fn show_shares(&self, w: &New) {
         let mut all = self.nas_shares();
         for s in &self.settings.shares {
             if !all.iter().any(|o| o.server == s.server && o.path == s.path) {
@@ -343,7 +343,7 @@ impl App {
 }
 
 /// The shares that the user picked for a new machine.
-pub fn picked(w: &NewWindow) -> Vec<Share> {
+pub fn picked(w: &New) -> Vec<Share> {
     use slint::Model;
     let one = |c: ShareChoice| {
         let (server, path) = c.source.split_once(':')?;
@@ -352,18 +352,20 @@ pub fn picked(w: &NewWindow) -> Vec<Share> {
     w.get_shares().iter().filter(|c| c.how > 0).filter_map(one).collect()
 }
 
-pub fn wire_new(w: &NewWindow) {
+pub fn wire_new(main: &MainWindow) {
+    let w = main.global::<New>();
     use slint::Model;
-    let weak = w.as_weak();
+    let weak = main.as_weak();
     w.on_share_how(move |i, how| {
-        let Some(rows) = weak.upgrade().map(|w| w.get_shares()) else { return };
+        let Some(rows) = weak.upgrade().map(|w| w.global::<New>().get_shares()) else { return };
         if let Some(c) = rows.row_data(i as usize) {
             rows.set_row_data(i as usize, ShareChoice { how, ..c });
         }
     });
-    let weak = w.as_weak();
+    let weak = main.as_weak();
     w.on_add_share(move |nas, path, name| {
         let Some(w) = weak.upgrade() else { return SharedString::new() };
+        let w = w.global::<New>();
         let s = Share { server: nas.trim().to_lowercase(), path: path.trim().trim_end_matches('/').into(), name: name.trim().into(), read_only: true };
         if let Some(p) = s.problem() {
             return p.into();

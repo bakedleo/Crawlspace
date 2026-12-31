@@ -1,7 +1,7 @@
 //! What the windows show, made from what the app knows. No Windows calls here: examples/pictures.rs
 //! draws the same windows into picture files.
 
-use crate::{ConnectionRow, DatasetRow, GroupRow, MemberRow, People, RightsRow, NasRow, Shares, FirstIp, HostRow, IconTile, Look, MachineRow, Machines, MainWindow, NewWindow, StepRow};
+use crate::{ConnectionRow, DatasetRow, GroupRow, MemberRow, People, RightsRow, NasRow, Shares, FirstIp, HostRow, IconTile, Look, MachineRow, Machines, MainWindow, New, StepRow};
 use crawlspace::core::appearance::{Appearance, Palette, ThemeMode};
 use crawlspace::core::icon::{icon_style, render_icon, IconStyle, ICONS};
 use crawlspace::core::create::{Place, Plan, Setup, Step, System};
@@ -340,10 +340,10 @@ pub fn appearance(w: &MainWindow, a: &Appearance) {
     w.set_tray_preview(icon_image(icon, (16.0_f32 * w.window().scale_factor()).round() as u32));
 }
 
-// ---------------------------------------------------------------- the window for a new machine
+// ---------------------------------------------------------------- the page for a new machine
 
 /// Offers what the picked server has. (Its place in the list is `w.get_place()`.)
-pub fn place(w: &NewWindow, p: &Place, user: &str, storage: Option<&String>) {
+pub fn place(w: &New, p: &Place, user: &str, storage: Option<&String>) {
     w.set_systems(strings(p.systems().iter().map(|s| s.label())));
     w.set_system(0);
     w.set_storages(strings(p.storages.iter().map(|s| format!("{}, {} free", s.name, size(s.free)))));
@@ -361,7 +361,7 @@ pub fn place(w: &NewWindow, p: &Place, user: &str, storage: Option<&String>) {
 }
 
 /// The lines that depend on the picked system and storage.
-pub fn place_details(w: &NewWindow, p: &Place, user: &str) {
+pub fn place_details(w: &New, p: &Place, user: &str) {
     let storage = p.storages.get(w.get_storage().max(0) as usize).map_or(0, |s| s.free);
     w.set_place_free(format!("{} memory and {} storage free", size(p.memory_free), size(storage)).into());
     let ubuntu = matches!(p.systems().get(w.get_system().max(0) as usize), Some(System::Ubuntu(_)));
@@ -374,7 +374,7 @@ pub fn place_details(w: &NewWindow, p: &Place, user: &str) {
 }
 
 /// What the user picked. (`Plan::problem` finds what is missing.)
-pub fn plan(w: &NewWindow, p: &Place, user: &str, key: &str, setup: &Setup) -> Plan {
+pub fn plan(w: &New, p: &Place, user: &str, key: &str, setup: &Setup) -> Plan {
     let at = |i: i32| i.max(0) as usize;
     let cores = w.get_cores();
     let picked = cores.iter().enumerate().filter(|(_, on)| *on).map(|(i, _)| i as u32);
@@ -402,7 +402,7 @@ pub fn plan(w: &NewWindow, p: &Place, user: &str, key: &str, setup: &Setup) -> P
 }
 
 /// How far a machine is.
-pub fn making(w: &NewWindow, m: &Making, server: &str) {
+pub fn making(w: &New, m: &Making, server: &str) {
     let name = &m.plan.name;
     w.set_made_title(match (&m.failed, m.finished()) {
         (Some(_), _) => format!("{name} Is Not Ready"),
@@ -414,7 +414,7 @@ pub fn making(w: &NewWindow, m: &Making, server: &str) {
         (Some(_), _) => "Nothing was made yet.".into(),
         (_, true) if m.plan.is_ubuntu() => format!("It is at {}. If its updates need a restart, it is back in a minute.", m.plan.dns),
         (_, true) => "Its installer is waiting for you in the console.".into(),
-        _ => "You can close this window, but leave Crawlspace running until this is done.".into(),
+        _ => "You can leave this page, but leave Crawlspace running until this is done.".into(),
     }.into());
     let rows = m.plan.steps().into_iter().enumerate().map(|(i, s)| {
         let now = i == m.done;
@@ -437,4 +437,12 @@ pub fn making(w: &NewWindow, m: &Making, server: &str) {
     w.set_no_affinity(m.no_affinity.as_deref().unwrap_or_default().into());
     w.set_finished(m.finished());
     w.set_can_ssh(m.plan.is_ubuntu());
+}
+
+/// The machine that is being made, in the list of the machines.
+pub fn making_row(g: &Machines, m: Option<&Making>) {
+    let step = |m: &Making| m.plan.steps().get(m.done).map(|s| s.title(&m.plan)).unwrap_or_default();
+    g.set_making(m.map(|m| m.plan.name.as_str()).unwrap_or_default().into());
+    g.set_making_text(m.map(|m| if m.failed.is_some() { "It is not ready. Open it to try again or to delete what was made".into() } else { step(m) }).unwrap_or_default().into());
+    g.set_making_state(if m.is_some_and(|m| m.failed.is_some()) { Dot::Problem } else { Dot::Busy } as i32);
 }

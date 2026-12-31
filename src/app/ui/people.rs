@@ -13,10 +13,16 @@ pub struct State {
     rights: Option<Rights>,
     busy: bool,
     problem: String,
-    /// The path of the open dataset, and the levels that the user picked.
+    /// The path of the open dataset, and the levels that the user picked. The levels are also for
+    /// the reset, which has no path here.
     open: String,
     picked: Vec<(Who, String, Level)>,
+    /// Which of the people or groups were on when the page was opened.
+    before: Vec<bool>,
 }
+
+/// The page that resets permissions (People.form).
+const RESET: i32 = 5;
 
 impl State {
     pub fn is_busy(&self) -> bool {
@@ -36,6 +42,8 @@ pub enum Click {
     Level(i32, i32),
     SaveLevels,
     Start(i32, i32),
+    Picked,
+    Reset,
     Save,
     DropMember(i32),
     DropGroup(i32),
@@ -51,6 +59,7 @@ pub fn wire(w: &MainWindow) {
     g.on_save_levels(move || send(Click::SaveLevels));
     g.on_start(move |f, id| send(Click::Start(f, id)));
     g.on_save(move || send(Click::Save));
+    g.on_reset(move || send(Click::Reset));
     g.on_drop_member(move |id| send(Click::DropMember(id)));
     g.on_drop_group(move |id| send(Click::DropGroup(id)));
     g.on_close_notice(move || send(Click::CloseNotice));
@@ -59,6 +68,7 @@ pub fn wire(w: &MainWindow) {
         let Some(rows) = weak.upgrade().map(|w| w.global::<People>().get_picks()) else { return };
         if let Some(p) = rows.row_data(i as usize) {
             rows.set_row_data(i as usize, PickRow { on, ..p });
+            send(Click::Picked);
         }
     });
 }
@@ -106,7 +116,9 @@ impl App {
         g.set_busy(self.people.busy);
         g.set_problem(self.people.problem.as_str().into());
         g.set_ready(self.people.rights.is_some());
-        g.set_opened(self.people.open.as_str().into());
+        if g.get_opened() != self.people.open.as_str() {
+            g.set_opened(self.people.open.as_str().into());
+        }
         let Some(r) = &self.people.rights else { return };
         view::people(&g, r);
         let acl = r.acls.get(&self.people.open);
@@ -125,6 +137,7 @@ impl App {
         self.people.open = path;
         if let Some(w) = &self.main {
             w.global::<People>().set_all_files(true);
+            w.global::<People>().set_message(SharedString::new());
         }
         self.show_people();
     }
@@ -177,7 +190,7 @@ impl App {
                     }
                     Err(why) => {
                         log::warn!("TrueNAS: users and rights: {why}");
-                        if g.get_form() != 0 {
+                        if g.get_form() != 0 || !self.people.open.is_empty() {
                             g.set_message(why.into());
                         } else {
                             g.set_notice(why.into());
@@ -224,27 +237,58 @@ impl App {
                 let (Some(w), Some(r)) = (&self.main, &self.people.rights) else { return };
                 let g = w.global::<People>();
                 let m = r.members.iter().find(|m| m.id == id as i64 && form == 3);
+                let x = r.groups.iter().find(|x| x.id == id as i64 && form == 4);
                 g.set_member(id);
-                g.set_admin(m.is_some_and(|m| m.admin));
-                g.set_name(m.map(|m| m.name.as_str()).unwrap_or_default().into());
+                g.set_admin(m.is_some_and(|m| m.admin) || x.is_some_and(|x| x.admin));
+                g.set_name(m.map(|m| m.name.as_str()).or(x.map(|x| x.name.as_str())).unwrap_or_default().into());
                 g.set_full_name(SharedString::new());
                 g.set_password(SharedString::new());
                 g.set_signs_in(true);
                 g.set_message(SharedString::new());
-                g.set_picks(ModelRc::new(VecModel::from(r.groups.iter().filter(|x| !m.is_some_and(|m| m.admin) || !x.admin).map(|x| PickRow { id: x.id as i32, name: x.name.as_str().into(), on: m.is_some_and(|m| m.groups.contains(&x.id)) }).collect::<Vec<_>>())));
+                let row = |id: i64, name: &str, on| PickRow { id: id as i32, name: name.into(), on, ..Default::default() };
+                let picks: Vec<PickRow> = match form {
+                    2 | 4 => r.members.iter().filter(|m| !m.admin).map(|m| row(m.id, &m.name, x.is_some_and(|x| m.groups.contains(&x.id)))).collect(),
+                    RESET => r.acls.keys().enumerate().map(|(i, p)| PickRow { details: r.summary(p).into(), ..row(i as i64, p.strip_prefix("/mnt/").unwrap_or(p), false) }).collect(),
+                    _ => r.groups.iter().filter(|x| !m.is_some_and(|m| m.admin) || !x.admin).map(|x| row(x.id, &x.name, m.is_some_and(|m| m.groups.contains(&x.id)))).collect(),
+                };
+                self.people.before = picks.iter().map(|p| p.on).collect();
+                g.set_picks(ModelRc::new(VecModel::from(picks)));
+                g.set_changed_picks(false);
+                self.people.open.clear();
+                self.people.picked = if form == RESET { r.everyone().into_iter().map(|(w, n)| (w, n, Level::None)).collect() } else { vec![] };
                 g.set_form(form);
+                self.show_people();
+            }
+            Click::Picked => {
+                if let Some(w) = &self.main {
+                    let g = w.global::<People>();
+                    g.set_changed_picks(g.get_picks().iter().map(|p| p.on).ne(self.people.before.iter().copied()));
+                    g.set_message(SharedString::new());
+                }
+            }
+            Click::Reset => {
+                let (Some(w), Some(r)) = (&self.main, &self.people.rights) else { return };
+                let paths: Vec<String> = w.global::<People>().get_picks().iter().zip(r.acls.keys()).filter(|(p, _)| p.on).map(|(_, path)| path.clone()).collect();
+                let new: Vec<(Who, Level)> = self.people.picked.iter().map(|(w, _, l)| (*w, *l)).collect();
+                if paths.is_empty() {
+                    return;
+                }
+                let lost: Vec<&str> = paths.iter().filter(|p| r.unknown_servers(p)).map(|p| p.trim_start_matches("/mnt/")).collect();
+                let mut said = if paths.len() == 1 { format!("The permissions of {} are reset.", paths[0].trim_start_matches("/mnt/")) } else { format!("The permissions of {} datasets are reset.", paths.len()) };
+                if !lost.is_empty() {
+                    said += &format!(" Servers use {} by NFS as a user that this TrueNAS does not know. Open it on the Shares page and pick Servers (Automatic) for Files Belong To.", lost.join(" and "));
+                }
+                self.do_deed(Deed::Reset(paths, new), said);
             }
             Click::Save => self.save_person(),
             Click::DropMember(id) => {
                 let Some(m) = self.people.rights.as_ref().and_then(|r| r.members.iter().find(|m| m.id == id as i64 && !m.admin)) else { return };
                 let (id, said) = (m.id, format!("{} is deleted.", m.name));
-                self.close_form();
                 self.do_deed(Deed::DropMember(id), said);
             }
             Click::DropGroup(id) => {
                 let Some(x) = self.people.rights.as_ref().and_then(|r| r.groups.iter().find(|x| x.id == id as i64)) else { return };
                 let (id, said) = (x.id, format!("The group {} is deleted.", x.name));
-                self.close_form();
                 self.do_deed(Deed::DropGroup(id), said);
             }
             Click::CloseNotice => {
@@ -252,12 +296,6 @@ impl App {
                     w.global::<People>().set_notice(SharedString::new());
                 }
             }
-        }
-    }
-
-    fn close_form(&self) {
-        if let Some(w) = &self.main {
-            w.global::<People>().set_form(0);
         }
     }
 
@@ -280,7 +318,8 @@ impl App {
         let (deed, said) = match form {
             1 if g.get_signs_in() => (Deed::AddMember { name: name.clone(), full_name: g.get_full_name().trim().into(), password, groups: picked }, format!("{name} is added.")),
             1 => (Deed::AddOwner { name: name.clone(), groups: picked }, format!("{name} is added.")),
-            2 => (Deed::AddGroup(name.clone()), format!("The group {name} is added.")),
+            2 => (Deed::AddGroup(name.clone(), picked), format!("The group {name} is added.")),
+            4 => (Deed::EditGroup { id: g.get_member() as i64, join: picked, leave: g.get_picks().iter().filter(|p| !p.on).map(|p| p.id as i64).collect() }, format!("{name} is changed.")),
             _ => {
                 let Some(m) = r.members.iter().find(|m| m.id == g.get_member() as i64) else { return };
                 let leave = g.get_picks().iter().filter(|p| !p.on).map(|p| p.id as i64).collect();
@@ -309,7 +348,23 @@ fn made_up(r: &mut Rights, d: &Deed) {
             m.groups.extend(join);
         }),
         Deed::DropMember(id) => r.members.retain(|m| m.id != *id),
-        Deed::AddGroup(name) => r.groups.push(rights::Group { id, gid: 3000 + id, name: name.clone(), admin: false }),
+        Deed::AddGroup(name, users) => {
+            r.groups.push(rights::Group { id, gid: 3000 + id, name: name.clone(), admin: false });
+            r.members.iter_mut().filter(|m| users.contains(&m.id)).for_each(|m| m.groups.push(id));
+        }
+        Deed::EditGroup { id, join, leave } => r.members.iter_mut().for_each(|m| {
+            m.groups.retain(|g| g != id || !leave.contains(&m.id));
+            if join.contains(&m.id) && !m.groups.contains(id) {
+                m.groups.push(*id);
+            }
+        }),
+        Deed::Reset(paths, new) => {
+            for (path, a) in r.acls.iter_mut().filter(|(p, _)| paths.contains(p)) {
+                let mut all = new.clone();
+                all.extend(r.servers.iter().filter(|s| s.path == *path).filter_map(|s| Some((s.who()?, s.need()))));
+                a.acl = Some(a.fresh(&all));
+            }
+        }
         Deed::DropGroup(id) => r.groups.retain(|g| g.id != *id),
     }
 }
