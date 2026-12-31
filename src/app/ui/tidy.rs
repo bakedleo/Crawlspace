@@ -276,6 +276,7 @@ impl App {
     }
 
     pub(super) fn notice(&self, text: &str, bad: bool) {
+        log::debug!("the notice {}", if text.is_empty() { "goes" } else { "is there" });
         if let Some(w) = &self.main {
             w.global::<Machines>().set_notice(text.into());
             w.global::<Machines>().set_notice_bad(bad);

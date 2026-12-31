@@ -1219,6 +1219,7 @@ impl App {
     /// Remote Desktop, once something answers there: else Windows would only say that it can't
     /// connect, after a while.
     fn open_desktop(&mut self, id: &str, vmid: u32) {
+        log::info!("Remote Desktop to machine {vmid}");
         self.hide_panel();
         let Some(m) = self.hosts.iter().find(|h| h.id == id).and_then(|h| h.machine(vmid)).filter(|m| m.can_desktop()) else { return };
         let name = m.address().unwrap_or_default().to_string();
@@ -1232,6 +1233,7 @@ impl App {
     }
 
     fn on_desktop(&mut self, name: String, answers: bool) {
+        log::info!("Remote Desktop: {}", if answers { "answers" } else { "no answer" });
         if !answers {
             self.open_main(0);
             return self.notice(&format!("Remote Desktop does not answer at {name}. Turn it on in that Windows: Settings > System > Remote Desktop. Windows Home does not have it."), true);

@@ -29,10 +29,14 @@ jobs:
       - name: Try the demo
         run: ./tools/try-demo.ps1 -Exe target/release/crawlspace.exe -Out pictures/real
       - name: Make the installer
+        # (also after a click-through that failed)
+        if: ${{ !cancelled() && hashFiles('target/release/crawlspace.exe') != '' }}
+        id: installer
         run: |
           choco upgrade innosetup -y --no-progress | Select-Object -Last 3
           ./tools/release.ps1 -Unsigned
       - name: Try the installer and updates
+        if: ${{ !cancelled() && steps.installer.outcome == 'success' }}
         run: ./tools/try-installer.ps1
       - uses: actions/upload-artifact@v4
         if: always()
