@@ -615,8 +615,11 @@ mod tests {
 
     impl Ssh for Shell {
         fn run(&self, _: &[String], input: &str) -> std::io::Result<Said> {
+            if input.is_empty() {
+                return Ok(Said { code: Some(0), messages: String::new(), output: String::new() });
+            }
             self.ran.lock().unwrap().push(input.into());
-            let check = input.contains("PRETTY_NAME");
+            let check = input.contains("PRETTY_NAME") || input == watch_script();
             let fstab = base64::engine::general_purpose::STANDARD.encode("a:/b /mnt/b nfs ro 0 0\n");
             Ok(Said { code: Some(if check { 0 } else { self.code }), messages: String::new(), output: if check { format!("id=ubuntu\nupdates=2\nfstab={fstab}\nmount=on /mnt/b\nend=1\n") } else { String::new() } })
         }
@@ -682,6 +685,31 @@ mod tests {
         let shell = Arc::new(Shell::default());
         assert!(run(Job::Remove("/".into()), &around(&shell, None), |_| {}).await.0.is_err());
         assert_eq!(shell.ran.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_hangs_can_be_turned_off_and_on() {
+        let (shell, asked) = (Arc::new(Shell::default()), Arc::<Mutex<Vec<String>>>::default());
+        let a = around(&shell, Some(proxmox(1, asked.clone()).await));
+        let (done, report) = run(Job::ForceRestart, &a, |_| {}).await;
+        assert!(done.is_ok() && report.is_some(), "{done:?}");
+        assert_eq!(asked.lock().unwrap()[..3], ["GET /nodes/pve/qemu/104/config", "POST /nodes/pve/qemu/104/status/shutdown", "POST /nodes/pve/qemu/104/status/start"]);
+        // nobody can save in the folder of a share that did not come back
+        assert!(shell.ran.lock().unwrap()[0].contains(&after_restart_script()));
+
+        // one that takes the connection and says nothing more
+        struct Stuck;
+        impl Ssh for Stuck {
+            fn run(&self, _: &[String], _: &str) -> std::io::Result<Said> {
+                Ok(Said { code: None, messages: String::new(), output: String::new() })
+            }
+            fn known(&self, _: &str) -> bool {
+                true
+            }
+            fn forget(&self, _: &str) {}
+        }
+        let a = Around { ssh: Arc::new(Stuck), ..around(&shell, None) };
+        assert!(matches!(run(Job::Remove("/mnt/b".into()), &a, |_| {}).await, (Err(w), None) if w == why(None)));
     }
 
     #[tokio::test]

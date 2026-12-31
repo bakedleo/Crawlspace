@@ -9,6 +9,7 @@ pub mod core {
     pub mod icon;
     pub mod keys;
     pub mod machines;
+    pub mod moves;
     pub mod nas;
     pub mod pattern;
     pub mod problem;

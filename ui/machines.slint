@@ -363,6 +363,7 @@ component MachineList inherits Page {
         sub: Servers.about-summary;
         if Servers.can-update-all && !Machines.selecting: Mid { Button { text: "Update All"; primary: true; clicked => { Servers.update-all(); } } }
     }
+    if Servers.old-title != "" && !Machines.selecting: RowCard { icon: Ic.share; title: Servers.old-title; sub: Servers.old-about; opens: true; open => { Servers.open-old(); } }
     if Machines.hosts.length == 0: EmptyCard { icon: Ic.server; title: "No Server Yet"; sub: "Add a Proxmox server, and its machines appear here."; action: "Set Up Crawlspace"; act => { root.connections(); } }
     if Machines.making != "": RowCard {
         icon: Ic.add;
@@ -387,7 +388,7 @@ component MachineList inherits Page {
     }
     for h[i] in Machines.hosts: VerticalLayout {
         spacing: 6px;
-        if i > 0 || Servers.summary != "" || Machines.making != "" || Machines.unfinished.length > 0: Gap { }
+        if i > 0 || Servers.summary != "" || Servers.old-title != "" || Machines.making != "" || Machines.unfinished.length > 0: Gap { }
         Heading {
             text: h.name;
             hint: h.failed || h.note == "" ? h.summary : h.summary + " " + h.note;

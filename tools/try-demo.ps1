@@ -218,6 +218,24 @@ try {
   Shot "6-ubuntu-server-remove"
   Press "Remove"
   Gone "Open /mnt/old-nas"
+  Reach "Add Again /mnt/old-nas"   # it stays in the list of what the server had
+  Shot "6-ubuntu-server-had"
+  Press "Back"
+  Press "Open Old Shares"       # another one instead, from the page for all servers
+  Choose "Instead of 192.168.1.9:/volume1/video" "{DOWN 3}{ENTER}"
+  Shot "6-old-shares"
+  Press "Apply to All Servers"
+  [void](Find "Done" 40)
+  Shot "6-old-shares-done"
+  Press "Back"
+  Press "Open media-server"
+  Reach "Open /mnt/old-nas"
+  Press "Open /mnt/old-nas"
+  Reach "Force Remove /mnt/old-nas"
+  Press "Force Remove /mnt/old-nas"
+  Shot "6-ubuntu-server-force"
+  Press "Force Remove"
+  Gone "Open /mnt/old-nas"
   Scroll "Crawlspace" 40 264
   Press "Upgrade media-server"
   Press "Upgrade"               # asked once more

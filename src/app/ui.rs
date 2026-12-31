@@ -25,6 +25,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 mod care;
+mod moves;
 mod entry;
 mod import;
 mod copies;
@@ -244,6 +245,7 @@ struct App {
     bad_token: Vec<String>,
     /// What is known of the Ubuntu servers, by user@host.
     care: HashMap<String, care::Care>,
+    moves: moves::Moves,
     watch: watch::State,
     /// The ones that wait for their updates, by connection and number.
     updating: Vec<(String, u32)>,
@@ -314,6 +316,7 @@ impl App {
             affinity: HashMap::new(),
             bad_token: vec![],
             care: HashMap::new(),
+            moves: Default::default(),
             watch: Default::default(),
             updating: vec![],
             picked: None,

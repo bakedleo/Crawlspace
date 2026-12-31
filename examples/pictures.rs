@@ -184,12 +184,38 @@ fn servers(w: &MainWindow, name: &str) {
         shares: ModelRc::new(VecModel::from(shares)), differences: ModelRc::new(VecModel::from(differences)), next: "26.04.1 LTS".into(), about_next: "First a snapshot, then all updates. It takes up to an hour and ends with a restart. Settings files that somebody changed stay. Ubuntu turns off the sources that are not its own: download.docker.com/linux/ubuntu. Crawlspace turns each one on again afterwards, if it has something for the new release".into(), sources: ModelRc::new(VecModel::from(sources)), apps_known: true, apps: ModelRc::new(VecModel::from(apps)), last: "Last Update".into(), last_about: "Today 15:20, took 4 minutes. 23 packages updated, 1 new. 1 changed settings file kept".into(), last_kept: "/etc/ssh/sshd_config".into(), last_packages: "New\nlinux-image-6.8.0-91-generic  6.8.0-91.92\n\nUpdated\ncurl  8.5.0-2ubuntu10.6 to 8.5.0-2ubuntu10.7\nopenssh-server  1:9.6p1-3ubuntu13.13 to 1:9.6p1-3ubuntu13.14".into(),
         ..Default::default()
     };
+    let had = ModelRc::new(VecModel::from(vec![share("old-nas.home.arpa:/mnt/pool/music, read only", "/mnt/music", 0, "", false), share("old-nas.home.arpa:/mnt/pool/photos", "/mnt/photos", 0, "", false)]));
+    g.set_old_title(if name == "machines" { "Old Shares" } else { "" }.into());
+    g.set_old_about("2 not mounted or without an answer, 1 taken off. Replace or remove them on all servers at once".into());
+    if name.starts_with("old-shares") {
+        let done = name == "old-shares-done";
+        let old = |source: &str, on: &str, note: &str, choice| OldRow { source: source.into(), on: on.into(), note: note.into(), choice };
+        g.set_old_choices(view::strings(["Leave It", "Remove", "truenas.home.arpa:/mnt/tank/music", "truenas.home.arpa:/mnt/tank/videos"].into_iter()));
+        g.set_old(ModelRc::new(VecModel::from(vec![
+            old("old-nas.home.arpa:/mnt/pool/downloads", "files at /mnt/downloads", "", 1),
+            old("old-nas.home.arpa:/mnt/pool/music", "media-server at /mnt/music, read only, taken off", ". /mnt/tank/music fits by its name", 0),
+            old("old-nas.home.arpa:/mnt/pool/videos", "media-server at /mnt/videos, read only; files at /mnt/videos; web at /mnt/films, read only", "", 3),
+        ])));
+        g.set_old_force(true);
+        g.set_old_ready(true);
+        g.set_moving(done);
+        g.set_move_note("2 of 4 done. It goes on while you use other pages.".into());
+        let row = |key: &str, name: &str, about: &str, state, text: &str| MovedRow { key: key.into(), name: name.into(), about: about.into(), state, state_text: text.into() };
+        g.set_moved(ModelRc::new(VecModel::from(if done { vec![
+            row("1", "files", "/mnt/downloads comes off", 0, "Done"),
+            row("2", "web", &format!("/mnt/films gets truenas.home.arpa:/mnt/tank/videos. {}", crawlspace::core::ubuntu::why(Some(48))), 2, "Not done"),
+            row("3", "files", "Changing /mnt/videos: mounting it…", 1, "Working…"),
+            row("4", "media-server", "/mnt/videos gets truenas.home.arpa:/mnt/tank/videos", 3, "Waiting"),
+        ] } else { vec![] })));
+    }
     g.set_now(match name {
         "machine-now" => ServerRow { busy: true, state_text: "Installing updates…".into(), doing: "Installing 23 packages, 45% done. Now openssh-server".into(), log: "Unpacking openssh-server (1:9.6p1-3ubuntu13.14) over (1:9.6p1-3ubuntu13.13) ...\nSetting up curl (8.5.0-2ubuntu10.7) ...\nSetting up openssh-server (1:9.6p1-3ubuntu13.14) ...".into(), ..all },
+        "machine-stuck" => ServerRow { stuck: true, state: 2, state_text: "Problem".into(), problem: crawlspace::core::ubuntu::why(None).into(), checked: false, checked_at: "".into(), updates: "Updates Not Checked".into(), action: "".into(), next: "".into(), last: "".into(), shares: Default::default(), sources: Default::default(), differences: Default::default(), had, ..all },
+        "machine-had" => ServerRow { had, ..all },
         "machine-own" => ServerRow { host: "own".into(), whole: "own".into(), vmid: 0, name: "garage-pi".into(), updates: "1 Update".into(), about_updates: "".into(), next: "".into(), about_setup: "It has all of it".into(), shares: Default::default(), sources: Default::default(), differences: Default::default(), last: "".into(), ..all },
         _ => all,
     });
-    g.set_opened(match name { "add-server" => "add", "standard-setup" => "setup", "ssh-key" => "key", _ => "" }.into());
+    g.set_opened(match name { "add-server" => "add", "standard-setup" => "setup", "ssh-key" => "key", "old-shares" | "old-shares-done" | "old-shares-small" => "old", _ => "" }.into());
     g.set_inside(match name { "machine-mount" => 1, "machine-fstab" => 2, "machine-share" => 3, "machine-last" | "machine-now" => 4, "machine-network" | "machine-name-held" => 5, "machine-sources" => 6, "machine-setup" => 20, _ => 0 });
 }
 
@@ -481,6 +507,11 @@ fn main() {
             ("machine-name-held", 0, &nameless, "attic/101", 0, 780, 480),
             ("machine-mount", 0, &hosts, "attic/101", 0, 1040, 600),
             ("machine-share", 0, &hosts, "attic/101", 0, 1040, 760),
+            ("machine-stuck", 0, &hosts, "attic/101", 0, 1040, 760),
+            ("machine-had", 0, &hosts, "attic/101", 0, 1040, 1700),
+            ("old-shares", 0, &hosts, "", 0, 1040, 760),
+            ("old-shares-done", 0, &hosts, "", 0, 1040, 900),
+            ("old-shares-small", 0, &hosts, "", 0, 780, 700),
             ("machine-last", 0, &hosts, "attic/101", 0, 1040, 600),
             ("machine-now", 0, &hosts, "attic/101", 0, 1040, 600),
             ("machine-sources", 0, &hosts, "attic/101", 0, 1040, 600),

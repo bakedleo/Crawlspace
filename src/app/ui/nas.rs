@@ -297,7 +297,7 @@ pub(super) fn host_of(address: &str) -> &str {
 
 impl App {
     /// The entry in fstab for this folder of this NAS, by whatever name or address it is there.
-    fn mount_of<'a>(&self, mounts: &'a [Mount], nas: &str, path: &str) -> Option<&'a Mount> {
+    pub(super) fn mount_of<'a>(&self, mounts: &'a [Mount], nas: &str, path: &str) -> Option<&'a Mount> {
         let nas = host_of(nas);
         let at = |h: &str| self.nas.places.get(&h.to_lowercase());
         let same = |s: &str| s.eq_ignore_ascii_case(nas) || at(s).zip(at(nas)).is_some_and(|(a, b)| a.iter().any(|x| b.contains(x)));

@@ -6,6 +6,9 @@ import { AppRow, AppList } from "apps.slint";
 
 // question: asked before it is removed
 export struct ShareRow { source: string, target: string, state: int, state-text: string, question: string, can-mount: bool }
+// One that some servers had: on: which, and where. choice: what becomes of it
+export struct OldRow { source: string, on: string, note: string, choice: int }
+export struct MovedRow { key: string, name: string, about: string, state: int, state-text: string }
 export struct DifferenceRow { title: string, change: string }
 // Where packages come from besides Ubuntu.
 export struct SourceRow { id: string, site: string, about: string, state: int, state-text: string, on: bool }
@@ -16,6 +19,10 @@ export struct ServerRow {
     system: string, checked-at: string,
     // "12 Updates", and what else there is to say about them
     updates: string, about-updates: string,
+    // it does not answer, and Proxmox can turn it off and on
+    stuck: bool,
+    // shares that it had, or has as far as known while it does not answer
+    had: [ShareRow],
     // a job is running or waiting; checked: there is something to show below
     busy: bool, checked: bool,
     // "Update Now", "Restart" or ""
@@ -60,6 +67,23 @@ export global Servers {
     in property <[string]> choices;
     in-out property <int> choice;
     in-out property <bool> change-read-only;
+    in-out property <bool> change-force;
+    // the page of the old shares on all servers: its card, or ""
+    in property <string> old-title;
+    in property <string> old-about;
+    in property <[OldRow]> old;
+    in property <[string]> old-choices;
+    in-out property <bool> old-force;
+    in-out property <bool> old-rename;
+    in property <bool> old-ready;
+    in property <bool> moving;
+    in property <string> move-note;
+    in property <[MovedRow]> moved;
+    callback open-old();
+    callback choose-old(int, int);
+    callback move-old();
+    callback add-again(string, int, string);
+    callback forget-share(string, int, string);
     // the shares for a new folder; the last one is typed
     in property <[string]> new-shares;
     in-out property <int> new-share;
@@ -84,6 +108,24 @@ export global Servers {
     callback snapshot-edited();
 }
 
+// After the shares: the ones that are not there any more.
+component Had inherits VerticalLayout {
+    in property <ServerRow> r;
+    spacing: 6px;
+    Gap { }
+    Heading { text: root.r.checked ? "Shares It Had" : "Shares at the Last Check"; hint: root.r.checked ? "Crawlspace keeps this list, so you can add them again" : "It does not answer now"; }
+    for s in root.r.had: AskRow {
+        icon: Ic.share;
+        name: s.target;
+        about: s.source;
+        action: root.r.checked ? "Add Again" : "";
+        other: root.r.checked ? "Forget" : "";
+        ready: !root.r.busy;
+        act => { Servers.add-again(root.r.host, root.r.vmid, s.target); }
+        other-act => { Servers.forget-share(root.r.host, root.r.vmid, s.target); }
+    }
+}
+
 // On the page of a machine: its updates and what else belongs to Ubuntu.
 export component UbuntuPart inherits VerticalLayout {
     property <ServerRow> r: Servers.now;
@@ -100,6 +142,16 @@ export component UbuntuPart inherits VerticalLayout {
         sub: root.r.problem != "" ? root.r.problem : root.r.about-updates;
         bad: root.r.problem != "";
         if root.r.action != "": Mid { Button { text: root.r.action; accessible-label: root.r.action + " " + root.r.name; primary: true; enabled: !root.r.busy; clicked => { Servers.act(root.r.host, root.r.vmid); } } }
+    }
+    if root.r.stuck: AskRow {
+        icon: Ic.server;
+        name: "Restart by Proxmox";
+        about: "For a server that does not answer any more, because it waits for a NAS that is gone for example";
+        action: "Force Restart";
+        label: "Force Restart " + root.r.name;
+        question: "Turn " + root.r.name + " off and on now? It gets a minute to end by itself. What its apps have not saved by then is lost.";
+        ready: !root.r.busy;
+        act => { Servers.share(root.r.host, root.r.vmid, "", "Restart"); }
     }
     if root.r.doing != "": RowCard { icon: Ic.info; title: "What It Does Now"; sub: "The last lines that the server wrote"; opens: true; open => { Servers.inside = 4; } }
     if root.r.next != "": AskRow {
@@ -130,6 +182,36 @@ export component UbuntuPart inherits VerticalLayout {
             if s.can-mount: Mid { Button { text: "Mount"; accessible-label: "Mount " + s.target; enabled: !root.r.busy; clicked => { Servers.share(root.r.host, root.r.vmid, s.target, "Mount"); } } }
         }
     }
+    if root.r.had.length > 0: Had { r: root.r; }
+}
+
+// The old shares of all servers, and what becomes of each.
+export component OldShares inherits Page {
+    of: "Machines";
+    title: "Old Shares";
+    back => { Servers.opened = ""; }
+    save: Servers.moving ? "Working…" : Servers.old-force ? "Apply by Force" : "Apply";
+    save-label: "Apply to All Servers";
+    save-ready: Servers.old-ready && !Servers.moving;
+    saved => { Servers.move-old(); }
+    cancel: Servers.moving ? "Close" : "Cancel";
+    note: Servers.moving ? Servers.move-note : "Nothing changes until you press this.";
+    if Servers.moved.length > 0: Heading { text: "What Was Done"; hint: Servers.moving ? "One server after another" : ""; }
+    for m in Servers.moved: RowCard { icon: Ic.server; title: m.name; sub: m.about; state: m.state; state-text: m.state-text; bad: m.state == 2; }
+    if Servers.moved.length > 0: Gap { }
+    Hint { text: "Shares in fstab that do not answer, that no connected TrueNAS has, or that were taken off. Pick for each what its servers get instead. Read Only stays as it was on each server. Restart the apps that use a folder afterwards."; }
+    for o[i] in Servers.old: SettingCard {
+        icon: Ic.share;
+        title: o.source;
+        description: o.on + o.note;
+        control-width: 340px;
+        fill: true;
+        ComboBox { accessible-label: "Instead of " + o.source; enabled: !Servers.moving; model: Servers.old-choices; current-index: o.choice; selected => { Servers.choose-old(i, self.current-index); } }
+    }
+    if Servers.old.length == 0: EmptyCard { icon: Ic.check; title: "No Old Shares"; sub: "Every share works, and is on a connected TrueNAS"; }
+    Gap { }
+    SettingCard { icon: Ic.info; title: "Use Force"; description: "For a NAS or share that is gone. The old share comes off without waiting for it. An app that is still writing to it loses what it has not saved"; control-width: 80px; Switch { accessible-label: "Use Force"; enabled: !Servers.moving; checked <=> Servers.old-force; } }
+    SettingCard { icon: Ic.storage; title: "New Folder Names"; description: "On: the folder in /mnt gets the name of the dataset, and you set the new path in the apps. Off: it keeps its name, so the apps find it"; control-width: 80px; Switch { accessible-label: "New Folder Names"; enabled: !Servers.moving; checked <=> Servers.old-rename; } }
 }
 
 component SetupPart inherits Page {
@@ -216,20 +298,21 @@ component ChangePage inherits Page {
     in property <ServerRow> r;
     of: root.r.name;
     title: Servers.changing;
-    save: "Save";
+    save: Servers.change-force ? "Force Replace" : "Save";
     save-label: "Save the Change";
     save-ready: !root.r.busy && Servers.choice > 0;
     saved => { Servers.change(root.r.host, root.r.vmid); }
     back => { Servers.inside = 0; }
     message: Servers.share-message;
     dirty: Servers.choice > 0;
-    note: root.r.busy ? root.r.state-text : "If the new share can't be mounted, the old one comes back.";
+    note: root.r.busy ? root.r.about-updates : Servers.change-force ? "The new share is tried first. The old one stays if this server can't open it." : "If the new share can't be mounted, the old one comes back.";
     RowCard { icon: Ic.share; title: "Share"; sub: Servers.change-now; }
     Gap { }
     Heading { text: "Another Share for This Folder"; }
     Hint { text: "The folder on the server stays the same and shows the new share. No files are copied, and the old share stays as it is on its NAS. Restart the programs that use the folder afterwards."; }
     SettingCard { icon: Ic.storage; title: "New Share"; description: Servers.choices.length > 1 ? "The datasets of your TrueNAS servers. If NFS is off for one, it is turned on for this server" : "No connected TrueNAS has another dataset"; control-width: 340px; fill: true; ComboBox { accessible-label: "New Share"; model: Servers.choices; current-index <=> Servers.choice; selected => { Servers.compare(root.r.host, root.r.vmid); } } }
     SettingCard { icon: Ic.lock; title: "Read Only"; description: "Off: Crawlspace also lets this server change files on the TrueNAS"; control-width: 80px; Switch { accessible-label: "Read Only"; checked <=> Servers.change-read-only; } }
+    SettingCard { icon: Ic.info; title: "Use Force"; description: "For a NAS or share that is gone. The old share comes off without waiting for it. An app that is still writing to it loses what it has not saved"; control-width: 80px; Switch { accessible-label: "Use Force"; checked <=> Servers.change-force; } }
     if Servers.compared != "": RowCard { icon: Servers.compared-bad ? Ic.info : Ic.check; title: "Old and New"; sub: Servers.compared; bad: Servers.compared-bad; }
     Gap { }
     EndCard {
@@ -240,6 +323,15 @@ component ChangePage inherits Page {
         question: Servers.change-question;
         ready: !root.r.busy;
         act => { Servers.inside = 0; Servers.share(root.r.host, root.r.vmid, Servers.changing, "Remove"); }
+    }
+    EndCard {
+        name: "Remove It by Force";
+        about: "When Remove does not work, because the NAS or the share is gone or an app keeps using it";
+        action: "Force Remove";
+        label: "Force Remove " + Servers.changing;
+        question: "Take " + Servers.changing + " off without waiting for its NAS? An app that is still writing to it loses what it has not saved. The files stay on the NAS.";
+        ready: !root.r.busy;
+        act => { Servers.inside = 0; Servers.share(root.r.host, root.r.vmid, Servers.changing, "Force"); }
     }
 }
 

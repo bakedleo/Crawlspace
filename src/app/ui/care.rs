@@ -38,6 +38,16 @@ impl Care {
     pub fn is_busy(&self) -> bool {
         self.busy.is_some()
     }
+
+    /// What it does now.
+    pub fn step(&self) -> Option<String> {
+        self.busy.clone()
+    }
+
+    /// It takes no SSH, or does not let go of a share.
+    pub fn is_stuck(&self) -> bool {
+        self.busy.is_none() && [None, Some(47)].iter().any(|c| self.problem == crawlspace::core::ubuntu::why(*c))
+    }
 }
 
 pub enum News {
@@ -76,6 +86,8 @@ impl App {
     /// Puts what is known of the servers into the list of machines and the page that is open.
     pub fn show_servers(&self) {
         let Some(w) = &self.main else { return };
+        self.show_old();
+        self.show_moves();
         let m = w.global::<Machines>();
         view::machines(&m, &self.hosts, |h, one| self.known(&h.id, one.vmid, one.can_ssh() && !one.is_nas(), one.is_ubuntu()));
         let own = self.settings.servers.iter().enumerate().map(|(i, s)| view::own_row(i, &s.name, &s.address, self.known(OWN, i as u32, true, true))).collect();
@@ -110,6 +122,7 @@ impl App {
         let (new, was) = (self.server_row(s), g.get_now());
         use slint::Model;
         g.set_now(ServerRow {
+            had: view::renew(&was.had, new.had.iter().collect(), |a, b| a.target == b.target, |_, r| r).unwrap_or(was.had.clone()),
             shares: view::renew(&was.shares, new.shares.iter().collect(), |a, b| a.target == b.target, |_, r| r).unwrap_or(was.shares.clone()),
             sources: view::renew(&was.sources, new.sources.iter().collect(), |a, b| a.site == b.site && a.id == b.id, |_, r| r).unwrap_or(was.sources.clone()),
             apps: view::renew(&was.apps, new.apps.iter().collect(), |a, b| a.id == b.id && a.container == b.container, |_, r| r).unwrap_or(was.apps.clone()),
@@ -326,6 +339,8 @@ impl App {
             state,
             state_text: text.into(),
             problem: c.problem.as_str().into(),
+            stuck: self.is_stuck(&s.id, c),
+            had: ModelRc::new(VecModel::from(self.had(&s.target))),
             busy: c.busy.is_some() || waiting,
             checked: report.is_some(),
             action: if updates > Some(0) { "Update Now" } else if report.is_some_and(|r| r.restart) { "Restart" } else { "" }.into(),
@@ -453,6 +468,22 @@ impl App {
         g.set_read_only(ro);
     }
 
+    /// The form for a share, filled in with one that the server had.
+    fn add_again(&mut self, id: &str, vmid: u32, at: &str) {
+        let Some(k) = self.target(id, vmid).and_then(|t| self.settings.kept.iter().rev().find(|k| k.server == t && k.target == at).cloned()) else { return };
+        self.open_mount(id, vmid);
+        let Some(target) = self.target(id, vmid) else { return };
+        let all: Vec<NasShare> = self.new_shares(&target).into_iter().map(|s| s.0).collect();
+        if let (Some(i), Some(w)) = (crawlspace::core::moves::fits(&k.source, &all), &self.main) {
+            w.global::<Servers>().set_new_share(i as i32 + 1);
+            self.picked_share(id, vmid);
+        }
+        let Some(w) = &self.main else { return };
+        let g = w.global::<Servers>();
+        g.set_name(at.trim_start_matches("/mnt/").replace(r"\040", " ").into());
+        g.set_read_only(k.read_only);
+    }
+
     // ---- another share at the same folder
 
     fn open_change(&mut self, id: &str, vmid: u32, at: &str) {
@@ -460,13 +491,14 @@ impl App {
         let Some(m) = self.care.get(&target).and_then(|c| c.report.as_ref()).and_then(|r| r.mounts.iter().find(|m| m.target == at)) else { return };
         let g = w.global::<Servers>();
         let now = m.source.replace(r"\040", " ");
-        let all: Vec<String> = self.nas_shares().iter().map(|s| format!("{}:{}", s.server, s.path)).filter(|s| !s.eq_ignore_ascii_case(&now)).collect();
+        let all: Vec<String> = self.nas_shares().iter().map(|s| format!("{}:{}", s.server, s.path)).filter(|s| m.state != MountState::Mounted || !s.eq_ignore_ascii_case(&now)).collect();
         g.set_choices(view::strings(["Pick a share".to_string()].into_iter().chain(all)));
         g.set_choice(0);
         g.set_changing(at.into());
         g.set_change_now(format!("{now}{}", if m.ours { "" } else { ". Not added by Crawlspace" }).into());
         g.set_change_question(format!("Take {} off this server?{}", at.replace(r"\040", " "), if m.ours { "" } else { " Crawlspace did not add it." }).into());
         g.set_change_read_only(m.read_only);
+        g.set_change_force(false);
         g.set_compared(SharedString::new());
         g.set_share_message(SharedString::new());
         g.set_inside(3);
@@ -538,11 +570,20 @@ impl App {
             News::Done(job, done, report) => {
                 (c.busy, c.doing) = (None, None);
                 let running = report.as_ref().is_some_and(|r| r.upgrading);
-                let seen = report.clone();
-                if let Some(r) = report {
-                    c.report = Some(*r);
-                    c.at = Some(chrono::Local::now());
+                let news = report.is_some();
+                match (report, &mut c.report) {
+                    // (only its shares and drives were looked at)
+                    (Some(r), Some(known)) if job.is_share() && !self.demo => {
+                        (known.mounts, known.fstab, known.drives, known.note) = (r.mounts, r.fstab, r.drives, r.note);
+                        known.nfs |= matches!(job, Job::Add(_)) && done.is_ok();
+                    }
+                    (Some(r), _) => {
+                        c.report = Some(*r);
+                        c.at = Some(chrono::Local::now());
+                    }
+                    _ => {}
                 }
+                let seen = c.report.clone().filter(|_| news);
                 c.problem = done.as_ref().err().cloned().unwrap_or_default();
                 if let (Job::Replace(..), Some(w)) = (&job, &self.main) {
                     let g = w.global::<Servers>();
@@ -567,11 +608,13 @@ impl App {
                     self.next_update(done.is_ok());
                 }
                 if let Some(r) = seen {
+                    self.keep_shares(&target, &r);
                     self.seen(&target, &r);
                     self.same_system(&target, &r.system);
                     self.warn(&target);
                 }
                 self.server_done(&target, &done);
+                self.moved(&target, &job, &done);
                 if matches!(job, Job::Add(_) | Job::Replace(..)) && !self.demo {
                     // (the TrueNAS let it in, or got NFS turned on)
                     self.read_nas();
@@ -589,11 +632,13 @@ impl App {
                 }
             }
         }
+        self.renew_old();
         self.show_servers();
     }
 
     /// The shares and drives as they were seen in the background.
     pub fn care_seen(&mut self, target: &str, r: &Report) {
+        self.keep_shares(target, r);
         if self.nas.is_open() || self.nas.is_busy() {
             return;
         }
@@ -725,6 +770,8 @@ impl App {
                 let job = match action.as_str() {
                     "Mount" => Job::Mount(target),
                     "Remove" => Job::Remove(target),
+                    "Force" => Job::ForceRemove(target),
+                    "Restart" => Job::ForceRestart,
                     _ => return,
                 };
                 self.start_job(&id, vmid, job);
@@ -743,8 +790,9 @@ impl App {
                 let (Some((at, share)), Some(w)) = (self.new_share(), &self.main) else { return };
                 let why = share.problem().unwrap_or_default();
                 w.global::<Servers>().set_share_message(why.into());
+                let force = w.global::<Servers>().get_change_force();
                 if why.is_empty() {
-                    self.start_job(&id, vmid, Job::Replace(at, share, false));
+                    self.start_job(&id, vmid, Job::Replace(at, share, force));
                 }
             }
             ServerClick::Apply(id, vmid, i) => {
@@ -776,6 +824,15 @@ impl App {
                     self.start_job(&id, vmid, Job::Add(share));
                 }
             }
+            ServerClick::AddAgain(id, vmid, at) => self.add_again(&id, vmid, &at),
+            ServerClick::ForgetShare(id, vmid, at) => {
+                if let Some(t) = self.target(&id, vmid) {
+                    self.forget_share(&t, &at);
+                }
+            }
+            ServerClick::OpenOld => self.open_old(),
+            ServerClick::ChooseOld(i, choice) => self.choose_old(i, choice),
+            ServerClick::MoveOld => self.move_old(),
             ServerClick::Forget(i) => {
                 if (i as usize) < self.settings.servers.len() {
                     self.settings.servers.remove(i as usize);
@@ -931,6 +988,12 @@ pub enum ServerClick {
     App(String, u32, bool, String, String),
     LookAtApps(String, u32),
     Mount(String, u32),
+    AddAgain(String, u32, String),
+    ForgetShare(String, u32, String),
+    OpenOld,
+    /// Which one, and what it gets.
+    ChooseOld(usize, usize),
+    MoveOld,
     Forget(i32),
     Snapshots(bool),
     Added(Server),
@@ -956,6 +1019,11 @@ pub fn wire(w: &MainWindow) {
     g.on_apply(move |id, vmid, i| send(ServerClick::Apply(id.into(), vmid as u32, i)));
     g.on_turn_on(move |id, vmid, s| send(ServerClick::TurnOn(id.into(), vmid as u32, s.into())));
     g.on_mount(move |id, vmid| send(ServerClick::Mount(id.into(), vmid as u32)));
+    g.on_add_again(move |id, vmid, t| send(ServerClick::AddAgain(id.into(), vmid as u32, t.into())));
+    g.on_forget_share(move |id, vmid, t| send(ServerClick::ForgetShare(id.into(), vmid as u32, t.into())));
+    g.on_open_old(move || send(ServerClick::OpenOld));
+    g.on_choose_old(move |i, c| send(ServerClick::ChooseOld(i.max(0) as usize, c.max(0) as usize)));
+    g.on_move_old(move || send(ServerClick::MoveOld));
     g.on_forget(move |i| send(ServerClick::Forget(i)));
     let weak = w.as_weak();
     g.on_snapshot_edited(move || {

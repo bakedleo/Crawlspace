@@ -3,8 +3,8 @@ import { Button, ComboBox, LineEdit, Switch, Palette } from "std-widgets.slint";
 import { Look, Icon, Ic, NavItem, Hint, PageTitle, SectionTitle, SettingCard, CreditCard, Card, StatusDot, Page, Gap, Mid, State, RowCard, EmptyCard, Heading, Nav } from "shared.slint";
 import { Machines, MachinesPage, PanelWindow } from "machines.slint";
 export { Apps, AppRow } from "apps.slint";
-import { SetupPage, AddServer, Servers } from "ubuntu.slint";
-export { Servers, ServerRow, ShareRow, SourceRow, DifferenceRow } from "ubuntu.slint";
+import { SetupPage, AddServer, OldShares, Servers } from "ubuntu.slint";
+export { Servers, ServerRow, ShareRow, SourceRow, DifferenceRow, OldRow, MovedRow } from "ubuntu.slint";
 import { Shares, SharesPage, NasRow, DatasetRow, ChangeRow, FoundRow } from "shares.slint";
 export { Shares, NasRow, DatasetRow, ChangeRow, FoundRow }
 export { WhoRow, PickRow, BulkRow } from "shared.slint";
@@ -405,6 +405,7 @@ export component MainWindow inherits Window {
             property <string> key-title: root.key-imported ? "Your Imported Key" : "SSH Key of This PC";
             if root.page == 0 && Servers.opened == "": MachinesPage { opened <=> root.opened; ask <=> root.ask; connections => { root.go(2); } }
             if root.page == 0 && Servers.opened == "add": AddServer { }
+            if root.page == 0 && Servers.opened == "old": OldShares { }
             if root.page == 0 && Servers.opened == "setup": SetupPage {
                 user <=> root.ssh-user;
                 user-bad: root.ssh-user-bad;

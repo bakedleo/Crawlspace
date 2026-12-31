@@ -1115,6 +1115,84 @@ mod tests {
         }
     }
 
+    /// Runs a script beside made-up programs that behave like a server whose NAS is gone: asking
+    /// systemd to read fstab again hangs there, and so does a clean umount. `dead` and `well` are
+    /// what is mounted. Gives back the code, what it said, what it ran, and fstab and the mounts.
+    #[cfg(target_os = "linux")]
+    fn play(name: &str, change: Change, dead: &[&str], well: &[&str], to: Option<&str>) -> (i32, String, String, String, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("crawlspace-play-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(d.join("bin")).unwrap();
+        let at = |n: &str| d.join(n).to_str().unwrap().to_string();
+        let (mut fstab, mut info) = (String::from("UUID=1 / ext4 defaults 0 1\n"), String::new());
+        for (n, gone) in dead.iter().map(|n| (n, true)).chain(well.iter().map(|n| (n, false))) {
+            std::fs::create_dir_all(at(n)).unwrap();
+            fstab += &format!("old:/x/{n} {} nfs defaults 0 0\n", at(n));
+            // (nothing listens there)
+            info += &format!("1 1 0:1 / {} rw - nfs4 old:/x/{n} rw,hard{}\n", at(n), if gone { ",addr=127.0.0.1" } else { "" });
+        }
+        let program = |n: &str, text: &str| {
+            let text = format!("#!/bin/bash\necho \"{n} $*\" >>{log}\nI={info}\n{text}\n", log = at("log"), info = at("info"));
+            std::fs::write(at("bin/") + n, text).unwrap();
+            std::fs::set_permissions(at("bin/") + n, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        program("systemctl", "case \"$*\" in daemon-reload) ! grep -q addr= $I || exec sleep 300 ;; start*) echo \"1 1 0:2 / $(cat $I.t) rw - nfs4 new:/y rw\" >>$I ;; esac");
+        program("umount", "case \"$*\" in *-l*) ;; *) ! grep -q \" ${!#} .*addr=\" $I || exec sleep 300 ;; esac; grep -v \" ${!#} \" $I >$I.n; cat $I.n >$I");
+        program("mount", "case \"$*\" in *refused*) echo no >&2; exit 32 ;; -t*) ;; *) echo \"1 1 0:2 / ${!#} rw - nfs4 new:/y rw\" >>$I ;; esac");
+        for n in ["chattr", "journalctl", "mount.nfs", "findmnt"] {
+            program(n, "");
+        }
+        program("systemd-escape", "echo a.unit");
+        std::fs::write(at("info"), info).unwrap();
+        std::fs::write(at("info.t"), at("one")).unwrap();
+        std::fs::write(at("fstab"), &fstab).unwrap();
+        let one = at("one");
+        let new = match to {
+            Some(path) => replace(&fstab, &one, &Share { server: "new".into(), path: path.into(), name: "x".into(), read_only: false }).unwrap(),
+            None => remove(&fstab, &one).unwrap(),
+        };
+        let script = fstab_script(&fstab, &new, change, &one).replace("/etc/fstab", &at("fstab")).replace("/proc/self/mountinfo", &at("info"));
+        let out = std::process::Command::new("bash").args(["-c", &script]).env("PATH", format!("{}:{}", at("bin"), std::env::var("PATH").unwrap())).output().unwrap();
+        let read = |n: &str| std::fs::read_to_string(at(n)).unwrap_or_default().replace(d.to_str().unwrap(), "");
+        let all = (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).replace(d.to_str().unwrap(), ""), read("log"), read("fstab"), read("info"));
+        std::fs::remove_dir_all(d).unwrap();
+        all
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_share_that_is_gone_comes_off_only_by_force() {
+        let start = std::time::Instant::now();
+        // cleanly: it says so, and changes nothing
+        let (code, _, ran, fstab, info) = play("clean", Change::Remove, &["one"], &[], None);
+        assert_eq!((code, ran.contains("umount"), fstab.contains("/one "), info.contains("/one ")), (46, false, true, true), "{ran}");
+        let (code, _, ran, fstab, _) = play("clean-replace", Change::Replace, &["one"], &[], Some("/y"));
+        assert_eq!((code, ran.contains("umount"), fstab.contains("old:/x/one ")), (46, false, true));
+        // by force: also while another one is gone, which systemd would wait for
+        let (code, said, ran, fstab, info) = play("force", Change::ForceRemove, &["one", "two"], &[], None);
+        assert_eq!((code, fstab.contains("/one "), fstab.contains("/two "), info.contains("/one "), info.contains("/two ")), (0, false, true, false, true), "{ran}");
+        assert!(said.contains("step=Taking the folder off\n") && !ran.contains("daemon-reload") && ran.contains("chattr +i /one"), "{said}{ran}");
+        let (code, _, ran, ..) = play("force-one", Change::ForceRemove, &["one"], &["three"], None);
+        assert!(code == 0 && ran.contains("daemon-reload"), "{ran}");
+        assert!(start.elapsed().as_secs() < 60);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_new_share_is_tried_before_the_old_one_goes() {
+        let (code, _, ran, fstab, info) = play("refused", Change::ForceReplace, &["one"], &[], Some("/refused"));
+        assert_eq!((code, fstab.contains("old:/x/one "), info.contains("old:/x/one ")), (48, true, true), "{ran}");
+        for (name, dead) in [("alone", &["one"][..]), ("beside", &["one", "two"][..])] {
+            let (code, _, ran, fstab, info) = play(name, Change::ForceReplace, dead, &[], Some("/y"));
+            assert_eq!((code, fstab.contains("new:/y "), fstab.contains("old:/x/one "), info.contains("old:/x/one "), info.contains("/one rw - nfs4 new:/y")), (0, true, false, false, true), "{ran}");
+        }
+        // a share that answers comes off cleanly
+        let (code, _, ran, _, info) = play("works", Change::Replace, &[], &["one"], Some("/y"));
+        assert_eq!((code, ran.contains("-l"), info.contains("new:/y")), (0, false, true), "{ran}");
+        let (code, _, ran, fstab, _) = play("works-off", Change::Remove, &[], &["one"], None);
+        assert_eq!((code, ran.contains("-l"), fstab.contains("/one ")), (0, false, false), "{ran}");
+    }
+
     /// (also with a space in the name, and without a look at the folder)
     #[test]
     #[cfg(target_os = "linux")]

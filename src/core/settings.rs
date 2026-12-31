@@ -119,6 +119,8 @@ pub struct Settings {
     /// The NAS of the last share that was mounted.
     pub nas: String,
     pub shares: Vec<NasShare>,
+    /// What each server had in fstab, also after it was taken out.
+    pub kept: Vec<crate::core::moves::Kept>,
     /// Updates without a snapshot before.
     pub no_snapshots: bool,
     /// How machines are named.
