@@ -183,7 +183,7 @@ impl App {
     fn around(&self, id: &str, vmid: u32, target: &str, job: &Job) -> Around {
         let report = self.care.get(target).and_then(|c| c.report.as_ref());
         let nas = match job {
-            Job::Replace(_, s) => self.nas.list.values().map(|o| &o.client).find(|n| n.host().eq_ignore_ascii_case(&s.server)).cloned(),
+            Job::Replace(_, s) | Job::Add(s) => self.nas.list.values().map(|o| &o.client).find(|n| n.host().eq_ignore_ascii_case(&s.server)).cloned(),
             _ => None,
         };
         let node = self.hosts.iter().find(|h| h.id == id).and_then(|h| Some(h.machine(vmid)?.node.clone()));

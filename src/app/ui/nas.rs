@@ -4,6 +4,7 @@
 use super::*;
 use crate::{ChangeRow, FoundRow, MountRow, Shares};
 use crawlspace::core::nas::{self as shares, Change, Dataset, Reading as Read, Wish};
+use crawlspace::core::rights::Level;
 use crawlspace::core::settings::Truenas;
 use crawlspace::core::ubuntu::{Mount, Share};
 use crawlspace::net::nas::{is_there, Nas, Secret};
@@ -40,7 +41,8 @@ struct Edit {
     id: String,
     base: Wish,
     wish: Wish,
-    /// By user@host: 0 not mounted, 1 read only, 2 read and change.
+    /// By user@host, or by the host alone for one that Crawlspace does not look after: 0 not
+    /// mounted, 1 read only, 2 read and change.
     servers: BTreeMap<String, i32>,
     plan: Plan,
 }
@@ -292,6 +294,9 @@ impl App {
         if !base.nfs {
             // like the other shares on it
             wish.owner = r.nfs.iter().rev().find_map(|s| Some((s.mapall_user.clone().filter(|u| !u.is_empty())?, s.mapall_group.clone().unwrap_or_default()))).or_else(|| Some((shares::SERVERS.into(), shares::SERVERS.into())));
+        }
+        // (for when it is opened to all)
+        if base.all == Level::None && (!base.nfs || r.access(d).is_some()) {
             wish.network = self.usual_network(r);
         }
         self.nas.edit = Some(Edit { nas, id, base, wish, servers: BTreeMap::new(), plan: Plan::default() });
@@ -309,8 +314,8 @@ impl App {
         g.set_owner(owners.iter().position(|(_, o)| o.as_ref().map(|o| &o.0) == e.wish.owner.as_ref().map(|o| &o.0)).unwrap_or(0) as i32);
         g.set_owners(view::strings(owners.into_iter().map(|o| o.0)));
         g.set_network(e.wish.network.as_str().into());
-        g.set_new_network(!e.base.nfs || e.wish.over.as_ref().is_some_and(|o| o.networks.is_empty()));
-        g.set_all_write(e.wish.all_write as i32);
+        g.set_new_network(e.base.all == Level::None || e.wish.over.as_ref().is_some_and(|o| o.networks.is_empty()));
+        g.set_all(e.wish.all as i32);
         g.set_smb(e.wish.smb);
         g.set_nfs(e.wish.nfs);
         g.set_opened(format!("{}/{}", e.nas, e.id).into());
@@ -333,9 +338,58 @@ impl App {
         let mount = self.care.get(target).and_then(|c| c.report()).and_then(|r| self.mount_of(&r.mounts, &e.nas, path));
         match mount {
             None => 0,
-            Some(m) if !m.read_only && (e.base.all_write || e.base.writers.iter().any(|w| w.eq_ignore_ascii_case(host))) => 2,
+            Some(m) if !m.read_only && (e.base.all == Level::Change || e.base.writers.iter().any(|w| w.eq_ignore_ascii_case(host))) => 2,
             Some(_) => 1,
         }
+    }
+
+    /// Whether it was open to every server until now and will not be.
+    fn closes(e: &Edit) -> bool {
+        e.base.nfs && e.wish.nfs && e.base.all != Level::None && e.wish.all == Level::None
+    }
+
+    /// Those that Crawlspace does not look after: who is let in by name, and before the others are
+    /// shut out, who is connected now. With what they may do and a line about them.
+    fn others(&self, e: &Edit) -> Vec<(String, i32, String)> {
+        let Some((r, d)) = self.dataset(&e.nas, &e.id) else { return vec![] };
+        let hosts: Vec<String> = self.servers().iter().filter_map(|s| Some(s.target.split('@').nth(1)?.to_lowercase())).collect();
+        let is_ours = |h: &str| hosts.iter().any(|x| *x == h.to_lowercase() || self.nas.places.get(x).is_some_and(|p| p.iter().any(|ip| ip == h)));
+        let mut all: BTreeMap<String, (i32, String)> = BTreeMap::new();
+        for (list, how) in [(&e.base.readers, 1), (&e.base.writers, 2)] {
+            all.extend(list.iter().filter(|h| !is_ours(h)).map(|h| (h.to_lowercase(), (how, "Let in by name, but not one of your servers here".to_string()))));
+        }
+        if Self::closes(e) {
+            for (ip, path) in &r.guests {
+                let named = all.keys().any(|h| h == ip || self.nas.places.get(h).is_some_and(|p| p.contains(ip)));
+                let new = match path.as_deref().map(|p| p.trim_end_matches('/')) {
+                    _ if named || is_ours(ip) => continue,
+                    Some(p) if p == d.path => (e.base.all as i32, "Uses it by NFS 3 now, and not one of your servers here"),
+                    Some(_) => continue,
+                    None => (0, "Connected to this TrueNAS by NFS now, but Crawlspace can't see what it uses"),
+                };
+                all.insert(ip.clone(), (new.0, new.1.into()));
+            }
+        }
+        all.into_iter().map(|(h, (how, line))| (h.clone(), e.servers.get(&h).copied().unwrap_or(how), line)).collect()
+    }
+
+    /// Who uses it now, before it is closed for all that are not picked.
+    fn closing(&self, e: &Edit, path: &str) -> String {
+        if !Self::closes(e) {
+            return String::new();
+        }
+        let (known, unknown): (Vec<_>, Vec<_>) = self.servers().into_iter().partition(|s| self.care.get(&s.target).is_some_and(|c| c.report().is_some()));
+        let names = |all: Vec<String>| all.join(", ");
+        let now: Vec<String> = known.iter().filter(|s| self.has(e, path, &s.target) > 0).map(|s| s.name.clone()).collect();
+        let mut text = if now.is_empty() { "None of the servers that Crawlspace checked mounts it now.".to_string() } else { format!("Mounted now on {}. What you pick below for them stays allowed.", names(now)) };
+        if !unknown.is_empty() {
+            text += &format!(" Not checked: {}. If one of them uses it, pick that below, or it loses it.", names(unknown.into_iter().map(|s| s.name).collect()));
+        }
+        let strange: Vec<String> = self.others(e).into_iter().filter(|(h, how, _)| *how == 0 && !e.servers.contains_key(h)).map(|o| o.0).collect();
+        if !strange.is_empty() {
+            text += &format!(" Also connected to this TrueNAS: {}. If it uses this dataset, pick that below, too.", names(strange));
+        }
+        text
     }
 
     /// Works out what has to be done.
@@ -345,6 +399,24 @@ impl App {
         let mut p = Plan::default();
         let mut wish = e.wish.clone();
         let nas_host = host_of(&e.nas).to_string();
+        // (shares that others made are left alone until they are taken over)
+        let ours = !e.base.nfs || wish.over.is_some() || r.access(d).is_some();
+        let is = |all: &[String], host: &str| all.iter().any(|w| w.eq_ignore_ascii_case(host));
+        let set = |wish: &mut Wish, host: &str, how: i32| {
+            wish.readers.retain(|w| !w.eq_ignore_ascii_case(host));
+            wish.writers.retain(|w| !w.eq_ignore_ascii_case(host));
+            match how {
+                1 if wish.all == Level::None => wish.readers.push(host.into()),
+                2 => wish.writers.push(host.into()),
+                _ => {}
+            }
+        };
+        for (host, how, _) in self.others(e) {
+            let now = if is(&wish.writers, &host) { 2 } else { is(&wish.readers, &host) as i32 };
+            if ours && how != now {
+                set(&mut wish, &host, how);
+            }
+        }
         for s in self.servers() {
             let host = s.target.split('@').nth(1).unwrap_or_default().to_lowercase();
             let now = self.has(e, &d.path, &s.target);
@@ -355,19 +427,17 @@ impl App {
                 (false, false) => now,
             };
             let mount = self.care.get(&s.target).and_then(|c| c.report()).and_then(|r| self.mount_of(&r.mounts, &e.nas, &d.path));
-            if how != now {
-                wish.writers.retain(|w| !w.eq_ignore_ascii_case(&host));
-                if how == 2 {
-                    wish.writers.push(host.clone());
-                }
+            if wish.nfs && ours && (how != now || e.servers.contains_key(&s.target)) {
+                set(&mut wish, &host, how);
             }
             // (it could by the network until now, and nobody took that from it)
-            if how == 2 && !wish.all_write && !wish.writers.iter().any(|w| w.eq_ignore_ascii_case(&host)) {
-                wish.writers.push(host.clone());
+            let lost = wish.nfs && ours && e.base.all != Level::None;
+            if lost && how == 2 && wish.all != Level::Change && !is(&wish.writers, &host) || lost && how == 1 && wish.all == Level::None && !is(&wish.readers, &host) {
+                set(&mut wish, &host, how);
             }
-            if e.wish.over.as_ref().is_some_and(|o| o.networks.is_empty()) && mount.is_some() {
+            if wish.all != Level::None && e.wish.over.as_ref().is_some_and(|o| o.networks.is_empty()) && mount.is_some() {
                 let inside = self.nas.places.get(&host).is_some_and(|p| p.iter().any(|ip| shares::is_in(&wish.network, ip)));
-                if !inside && !wish.writers.iter().any(|w| w.eq_ignore_ascii_case(&host)) {
+                if !inside && !is(&wish.writers, &host) && !is(&wish.readers, &host) {
                     p.problem = format!("{} mounts it and is not in this network, so it would lose it.", s.name);
                 }
             }
@@ -416,19 +486,23 @@ impl App {
         };
         let Some((_, d)) = self.dataset(&e.nas, &e.id) else { return };
         let name = |target: &str| self.servers().into_iter().find(|s| s.target == target).map_or(target.to_string(), |s| s.name);
-        let servers: Vec<MountRow> = self
+        let let_in = |host: &str| e.base.nfs && e.base.all == Level::None && e.base.readers.iter().chain(&e.base.writers).any(|h| h.eq_ignore_ascii_case(host));
+        let mut servers: Vec<MountRow> = self
             .servers()
             .iter()
             .map(|s| {
                 let c = self.care.get(&s.target);
                 let details = match c.and_then(|c| c.report()) {
+                    Some(_) if let_in(s.target.split('@').nth(1).unwrap_or_default()) && self.has(e, &d.path, &s.target) == 0 => format!("{}. Allowed to use it, but it does not mount it", s.place),
                     Some(_) => s.place.clone(),
                     None if c.is_some_and(|c| c.is_busy()) => "Checking what it mounts…".into(),
                     None => "Not checked, so Crawlspace does not know what it mounts".into(),
                 };
-                MountRow { name: s.name.as_str().into(), details: details.into(), how: e.servers.get(&s.target).copied().unwrap_or_else(|| self.has(e, &d.path, &s.target)) }
+                MountRow { name: s.name.as_str().into(), details: details.into(), how: e.servers.get(&s.target).copied().unwrap_or_else(|| self.has(e, &d.path, &s.target)), other: false }
             })
             .collect();
+        servers.extend(self.others(e).into_iter().map(|(h, how, line)| MountRow { name: h.into(), details: line.into(), how, other: true }));
+        g.set_closing(self.closing(e, &d.path).into());
         let mut rows: Vec<ChangeRow> = vec![];
         for (t, at) in &e.plan.off {
             rows.push(ChangeRow { title: format!("Take It Off {}", name(t)).into(), details: format!("Out of fstab, and no longer mounted at {at}").into() });
@@ -462,7 +536,7 @@ impl App {
         let (Some(w), Some(e)) = (&self.main, &mut self.nas.edit) else { return };
         let g = w.global::<Shares>();
         e.wish.network = g.get_network().trim().into();
-        e.wish.all_write = g.get_all_write() == 1;
+        e.wish.all = Level::from_index(g.get_all());
         e.wish.owner = owners.get(g.get_owner().max(0) as usize).and_then(|o| o.1.clone());
         self.plan_edit();
         self.show_edit();
@@ -707,7 +781,9 @@ impl App {
             }
             Click::Edited => self.edited(),
             Click::Server(i, how) => {
-                let target = self.servers().into_iter().nth(i.max(0) as usize).map(|s| s.target);
+                let mut all: Vec<String> = self.servers().into_iter().map(|s| s.target).collect();
+                all.extend(self.nas.edit.iter().flat_map(|e| self.others(e)).map(|o| o.0));
+                let target = all.into_iter().nth(i.max(0) as usize);
                 if let (Some(t), Some(e)) = (target, &mut self.nas.edit) {
                     e.servers.insert(t, how);
                 }

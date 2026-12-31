@@ -112,20 +112,36 @@ async fn act(job: &Job, a: &Around, say: &(impl Fn(String) + Send + Sync)) -> Re
         Job::Restart => return restart(a, say, 5).await,
         Job::Upgrade(to) => return upgrade(a, to, say).await,
         Job::Apply(d) => d.script(&a.setup),
-        Job::Add(s) => edit(Some(add(&a.fstab, s)?), Change::Add, &s.target())?,
+        Job::Add(s) => {
+            let script = edit(Some(add(&a.fstab, s)?), Change::Add, &s.target())?;
+            // (the share may be made in another way, so the mount shows whether it works)
+            if let Some(Err(why)) = allow(a, s, say).await {
+                say(job.busy());
+                return root(a, script).await.map(drop).map_err(|e| format!("{e} {why}"));
+            }
+            script
+        }
         Job::Mount(t) => mount_script(t),
         Job::Remove(t) => edit(remove(&a.fstab, t), Change::Remove, t)?,
         Job::Replace(t, s) => {
             let script = edit(replace(&a.fstab, t, s), Change::Replace, t)?;
-            if let (Some(nas), false) = (&a.nas, s.read_only) {
-                say("Asking the TrueNAS to let it change files…".into());
-                nas.allow(&s.path, a.target.split('@').nth(1).unwrap_or_default()).await.map_err(|e| format!("Nothing was changed on the server. {e}"))?;
+            match allow(a, s, say).await {
+                Some(Err(why)) if !s.read_only => return Err(format!("Nothing was changed on the server. {why}")),
+                Some(Err(why)) => log::warn!("{why}"),
+                _ => {}
             }
             script
         }
     };
     say(job.busy());
     root(a, script).await.map(drop)
+}
+
+/// Lets the server use a share of a TrueNAS that is connected here. None: it is of another one.
+async fn allow(a: &Around, s: &crate::core::ubuntu::Share, say: &(impl Fn(String) + Send + Sync)) -> Option<Result<(), String>> {
+    let nas = a.nas.as_ref()?;
+    say("Asking the TrueNAS to let it in…".into());
+    Some(nas.allow(&s.path, a.target.split('@').nth(1).unwrap_or_default(), !s.read_only).await)
 }
 
 /// Runs a script as root and gives back what it prints.

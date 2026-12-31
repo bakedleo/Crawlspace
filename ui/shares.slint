@@ -11,7 +11,8 @@ export struct NasRow {
     datasets: [DatasetRow],
 }
 // how is 0 not at all, 1 read only, 2 read and change
-export struct MountRow { name: string, details: string, how: int }
+// other: no server that Crawlspace looks after, so it can only be let in
+export struct MountRow { name: string, details: string, how: int, other: bool }
 export struct ChangeRow { title: string, details: string }
 // a name in DNS that could be a TrueNAS. address is "" when it has none yet
 export struct FoundRow { address: string, details: string, good: bool }
@@ -22,8 +23,10 @@ export global Shares {
     in-out property <string> opened;
     in-out property <bool> smb;
     in-out property <bool> nfs;
-    // 0 the network may read, 1 also change
-    in-out property <int> all-write;
+    // whoever is not picked: 0 stays out, 1 may read, 2 also change
+    in-out property <int> all;
+    // who uses it now, before it is closed for all that are not picked, or ""
+    in property <string> closing;
     in-out property <string> network;
     in property <bool> new-network;
     in-out property <int> owner;
@@ -101,14 +104,15 @@ component DatasetPage inherits Page {
     SettingCard { icon: Ic.server; title: "NFS"; description: "For Ubuntu servers"; control-width: 80px; Follow { label: "NFS for " + root.d.name; enabled: !root.d.locked && !root.busy; on: Shares.nfs; switched(on) => { Shares.switch-nfs(root.nas, root.d.id, on); } } }
     if Shares.nfs: Gap { }
     if Shares.nfs: SectionTitle { text: "NFS"; }
-    if Shares.nfs && Shares.new-network: SettingCard { icon: Ic.globe; title: "Only for the Network"; description: "No server outside of it gets in"; control-width: 260px; fill: true; LineEdit { accessible-label: "Network"; placeholder-text: "192.168.1.0/24"; text <=> Shares.network; edited => { Shares.edited(); } } }
-    if Shares.nfs: SettingCard { icon: Ic.plug; title: "Every Server"; description: Shares.new-network || Shares.network == "" ? "In the network" : "In " + Shares.network; control-width: 260px; fill: true; ComboBox { accessible-label: "Every Server"; model: ["May Read", "May Read and Change"]; current-index <=> Shares.all-write; selected => { Shares.edited(); } } }
+    if Shares.nfs: SettingCard { icon: Ic.plug; title: "Who Can Connect"; description: Shares.all == 0 ? "Nobody but the servers that you pick below" : Shares.new-network || Shares.network == "" ? "Also servers that are not picked below, if they are in the network" : "Also servers that are not picked below, in " + Shares.network; control-width: 260px; fill: true; ComboBox { accessible-label: "Who Can Connect"; model: ["Only Picked Servers", "Every Server May Read", "Every Server May Read and Change"]; current-index <=> Shares.all; selected => { Shares.edited(); } } }
+    if Shares.nfs && Shares.closing != "": Text { text: Shares.closing; font-size: 12px; color: Look.bad; wrap: word-wrap; }
+    if Shares.nfs && Shares.new-network && Shares.all > 0: SettingCard { icon: Ic.globe; title: "Only for the Network"; description: "No server outside of it gets in"; control-width: 260px; fill: true; LineEdit { accessible-label: "Network"; placeholder-text: "192.168.1.0/24"; text <=> Shares.network; edited => { Shares.edited(); } } }
     if Shares.nfs: SettingCard { icon: Ic.person; title: "Files Belong To"; description: "What servers write. You don't have to make a user for them"; control-width: 260px; fill: true; ComboBox { accessible-label: "Files Belong To"; model: Shares.owners; current-index <=> Shares.owner; selected => { Shares.edited(); } } }
     if Shares.nfs && Shares.servers.length > 0: Gap { }
     if Shares.nfs && Shares.servers.length > 0: Heading { text: "Servers"; hint: "Where it is mounted, at /mnt/" + root.d.name; }
     if Shares.nfs: VerticalLayout {
         spacing: 6px;
-        for s[i] in Shares.servers: SettingCard { icon: Ic.server; title: s.name; description: s.details; control-width: 260px; fill: true; ComboBox { accessible-label: root.d.name + " on " + s.name; model: ["Not Mounted", "Read Only", "Read and Change"]; current-index: s.how; selected => { Shares.server-how(i, self.current-index); } } }
+        for s[i] in Shares.servers: SettingCard { icon: Ic.server; title: s.name; description: s.details; control-width: 260px; fill: true; ComboBox { accessible-label: root.d.name + " on " + s.name; model: [s.other ? "No Access" : "Not Mounted", "Read Only", "Read and Change"]; current-index: s.how; selected => { Shares.server-how(i, self.current-index); } } }
     }
     if Shares.changes.length > 0: Gap { }
     if Shares.changes.length > 0: Heading { text: "What Will Change"; hint: "When you press Save, in this order"; }

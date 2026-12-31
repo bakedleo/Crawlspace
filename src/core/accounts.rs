@@ -4,9 +4,12 @@
 use super::rights::{Level, Rights, Who, SMB_USERS};
 use std::collections::BTreeMap;
 
-/// Where the numbers of new people and groups start: far above those that TrueNAS gives, so that
+/// Where the numbers of new people start, and with them those of their own groups: far above those that TrueNAS gives, so that
 /// nobody gets the number of somebody who was deleted and becomes the owner of their files.
 pub const FIRST: i64 = 4000;
+
+/// Where those of new shared groups start, so that a number tells what it is for.
+pub const FIRST_GROUP: i64 = 5000;
 
 /// What there is on each server, by its address.
 pub type All = BTreeMap<String, Rights>;
@@ -116,10 +119,68 @@ pub fn groups(all: &All) -> Vec<Account> {
     })
 }
 
-/// A number that no server has and that Crawlspace never gave: `last` is the last one it did.
-pub fn next_number(all: &All, last: i64) -> i64 {
-    let used = all.values().flat_map(|r| r.numbers.iter().copied()).filter(|n| (FIRST..60_000).contains(n)).max().unwrap_or(FIRST - 1);
-    used.max(last).max(FIRST - 1) + 1
+/// Which numbers Crawlspace gave, to people and to groups.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Given<'a> {
+    pub last_person: i64,
+    pub last_group: i64,
+    /// Those of deleted ones that the user set free again.
+    pub freed: &'a [i64],
+}
+
+fn is_taken(all: &All, n: i64) -> bool {
+    all.values().any(|r| r.members.iter().any(|m| m.uid == n || m.gid == n) || r.groups.iter().any(|g| g.gid == n))
+}
+
+/// The number for a new person or group: the lowest that was set free, or else one that no server
+/// has and that was never given. People go on after the groups when their own are used up.
+pub fn next_number(all: &All, given: Given, person: bool) -> i64 {
+    if let Some(n) = given.freed.iter().copied().filter(|n| (*n < FIRST_GROUP) == person && !is_taken(all, *n)).min() {
+        return n;
+    }
+    let last = if person { given.last_person } else { given.last_group };
+    let after = |from: i64, to: i64| {
+        let used = all.values().flat_map(|r| r.numbers.iter().copied()).chain([last]).filter(|n| (from..to).contains(n)).max();
+        used.map_or(from, |n| n + 1)
+    };
+    let n = if person { after(FIRST, FIRST_GROUP) } else { FIRST_GROUP };
+    if n < FIRST_GROUP { n } else { after(FIRST_GROUP, 60_000) }
+}
+
+/// The numbers that nobody has any more and that are kept back.
+pub fn gone(all: &All, given: Given) -> Vec<i64> {
+    let mut out: Vec<i64> = (FIRST..=given.last_person).chain(FIRST_GROUP..=given.last_group).filter(|n| !given.freed.contains(n) && !is_taken(all, *n)).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// How many files belong to a user or group with a number, in one dataset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Files {
+    pub number: i64,
+    /// Such as tank/photos.
+    pub dataset: String,
+    pub files: i64,
+}
+
+/// What still names a number: files, by server, and access lists.
+pub fn still_there(all: &All, files: &BTreeMap<String, Vec<Files>>, number: i64) -> Option<String> {
+    let mut parts = vec![];
+    for (on, found) in files {
+        // (a person and the group of the same number have the same files)
+        let mut each: BTreeMap<&str, i64> = BTreeMap::new();
+        for f in found.iter().filter(|f| f.number == number && f.files > 0) {
+            let n = each.entry(&f.dataset).or_default();
+            *n = f.files.max(*n);
+        }
+        parts.extend(each.into_iter().map(|(d, n)| format!("{n} files in {}", dataset_name(all, on, d))));
+    }
+    for (on, r) in all {
+        let named = |a: &super::rights::Acl| a.uid == Some(number) || a.gid == Some(number) || a.acl.iter().flatten().any(|e| e["id"].as_i64() == Some(number));
+        parts.extend(r.acls.iter().filter(|(_, a)| named(a)).map(|(p, _)| format!("the permissions of {}", dataset_name(all, on, p))));
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
 }
 
 /// The name of a dataset, with its TrueNAS if there are several.
@@ -138,7 +199,8 @@ pub fn name_problem(all: &All, name: &str) -> Option<&'static str> {
 
 /// Whom the user can pick a level for in the datasets of all servers at once.
 pub fn everyone(all: &All) -> Vec<String> {
-    let mut names: Vec<String> = groups(all).into_iter().map(|g| g.name).collect();
+    let mut names: Vec<String> = people(all).into_iter().filter(|p| p.smb && !p.admin).map(|p| p.name).collect();
+    names.extend(groups(all).into_iter().map(|g| g.name));
     names.push(EVERY_SMB.into());
     names.push(EVERYBODY.into());
     names
@@ -147,12 +209,20 @@ pub fn everyone(all: &All) -> Vec<String> {
 pub const EVERY_SMB: &str = "Everybody Who Signs In by SMB";
 pub const EVERYBODY: &str = "Everybody, Also Without Signing In";
 
-/// The same levels by the numbers of one server. A group that it does not have is left out.
+/// How a person gets further than by the level picked for it: the group, and what that may do.
+pub fn through(p: &Account, picked: &[(String, Level)]) -> Option<(String, Level)> {
+    let own = picked.iter().find(|(n, _)| *n == p.name)?.1;
+    let is_in = |n: &str| n == EVERYBODY || n == EVERY_SMB && p.smb || p.with.iter().any(|g| g == n);
+    let best = picked.iter().filter(|(n, l)| *l > own && is_in(n)).fold(None, |a: Option<&(String, Level)>, b| if a.is_some_and(|a| a.1 >= b.1) { a } else { Some(b) });
+    best.cloned()
+}
+
+/// The same levels by the numbers of one server. Whom it does not have is left out.
 pub fn levels_on(r: &Rights, picked: &[(String, Level)]) -> Vec<(Who, Level)> {
     let who = |n: &str| match n {
         EVERY_SMB => Some(Who::Group(SMB_USERS)),
         EVERYBODY => Some(Who::Everybody),
-        n => r.groups.iter().find(|g| g.name == n).map(|g| Who::Group(g.gid)),
+        n => r.groups.iter().find(|g| g.name == n).map(|g| Who::Group(g.gid)).or_else(|| r.members.iter().find(|m| m.name == n).map(|m| Who::Person(m.uid))),
     };
     picked.iter().filter_map(|(n, l)| Some((who(n)?, *l))).collect()
 }
@@ -216,12 +286,39 @@ mod tests {
     }
 
     #[test]
-    fn a_number_is_never_given_twice() {
+    fn a_number_is_given_again_only_when_it_is_free() {
         let mut all = demo();
-        assert_eq!(next_number(&all, 0), 4000);
-        assert_eq!(next_number(&all, 4007), 4008);
+        let next = |all: &All, p, g| {
+            let given = Given { last_person: p, last_group: g, freed: &[] };
+            (next_number(all, given, true), next_number(all, given, false))
+        };
+        assert_eq!(next(&all, 0, 0), (4000, 5000));
+        assert_eq!(next(&all, 4007, 5002), (4008, 5003));
         all.get_mut("truenas-2.home.arpa").unwrap().numbers.extend([4020, 65534, 90_000_001]);
-        assert_eq!(next_number(&all, 4007), 4021);
+        assert_eq!(next(&all, 4007, 0), (4021, 5000));
+        // all are used up, so people go on after the groups
+        all.get_mut("truenas-2.home.arpa").unwrap().numbers.extend([4999, 5001]);
+        assert_eq!(next(&all, 4007, 0), (5002, 5002));
+
+        let mut all = demo();
+        all.get_mut("truenas-2.home.arpa").unwrap().members[0].uid = 4002;
+        let given = |freed| Given { last_person: 4003, last_group: 5000, freed };
+        assert_eq!(gone(&all, given(&[])), [4000, 4001, 4003, 5000]);
+        assert_eq!(gone(&all, given(&[4001, 5000])), [4000, 4003]);
+        let free = given(&[4002, 4003, 4001, 5000]);
+        assert_eq!((next_number(&all, free, true), next_number(&all, free, false)), (4001, 5000));
+        assert_eq!(next_number(&all, given(&[4002]), true), 4004);
+    }
+
+    #[test]
+    fn what_still_has_a_number() {
+        let mut all = demo();
+        let f = |number, dataset: &str, files| Files { number, dataset: dataset.into(), files };
+        let files: BTreeMap<_, _> = [("truenas.home.arpa".to_string(), vec![f(4000, "tank/photos", 12), f(4000, "tank/photos", 9), f(4001, "tank/photos", 0)])].into();
+        assert_eq!(still_there(&all, &files, 4000).unwrap(), "12 files in tank/photos on truenas.home.arpa");
+        assert_eq!(still_there(&all, &files, 4001), None);
+        all.get_mut("truenas-2.home.arpa").unwrap().acls.values_mut().next().unwrap().uid = Some(4001);
+        assert_eq!(still_there(&all, &files, 4001).unwrap(), "the permissions of tank/backup on truenas-2.home.arpa");
     }
 
     #[test]
@@ -232,7 +329,20 @@ mod tests {
         two.groups[0].gid = 4005;
         let picked = [("family".to_string(), Level::Read), ("guests".to_string(), Level::Change), (EVERYBODY.to_string(), Level::None)];
         assert_eq!(levels_on(two, &picked), [(Who::Group(4005), Level::Read), (Who::Everybody, Level::None)]);
-        assert_eq!(everyone(&all).len(), 4);
+        assert_eq!(everyone(&all), ["alex", "sam", "family", "guests", EVERY_SMB, EVERYBODY]);
+        // a person by the number there
+        all.get_mut("truenas-2.home.arpa").unwrap().members.iter_mut().find(|m| m.name == "alex").unwrap().uid = 4001;
+        assert_eq!(levels_on(&all["truenas-2.home.arpa"], &[("alex".to_string(), Level::Read)]), [(Who::Person(4001), Level::Read)]);
+    }
+
+    #[test]
+    fn a_group_adds_to_what_a_person_may() {
+        let all = demo();
+        let alex = people(&all).into_iter().find(|p| p.name == "alex").unwrap();
+        let picked = |own, family, smb| [("alex", own), ("family", family), ("guests", Level::Change), (EVERY_SMB, smb), (EVERYBODY, Level::None)].map(|(n, l)| (n.to_string(), l));
+        assert_eq!(through(&alex, &picked(Level::None, Level::Read, Level::None)), Some(("family".into(), Level::Read)));
+        assert_eq!(through(&alex, &picked(Level::None, Level::Read, Level::Change)), Some((EVERY_SMB.into(), Level::Change)));
+        assert_eq!(through(&alex, &picked(Level::Change, Level::Change, Level::Read)), None);
     }
 
     #[test]

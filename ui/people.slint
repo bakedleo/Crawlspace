@@ -1,13 +1,15 @@
-// The page of the users and groups of a TrueNAS, and what each group may do in its datasets.
+// The page of the users and groups of a TrueNAS, and what each of them may do in its datasets.
 import { ComboBox, LineEdit, Switch } from "std-widgets.slint";
 import { Look, Ic, Page, Gap, Hint, SettingCard, RowCard, AskRow, EndCard, EmptyCard, Heading } from "shared.slint";
 
 // a dataset. key: its TrueNAS and its path. head: the TrueNAS, above its first one
 export struct RightsRow { key: string, head: string, name: string, summary: string, editable: bool }
-// level is 0 no access, 1 read only, 2 read and change
-export struct LevelRow { name: string, level: int }
+// level is 0 no access, 1 read only, 2 read and change. note: what a person can do by a group, or ""
+export struct LevelRow { name: string, level: int, person: bool, note: string }
 // a person or a group. state: what is not the same on all TrueNAS servers, or ""
 export struct AccountRow { name: string, details: string, state: string }
+// the number of somebody who was deleted. used: files or permissions still have it
+export struct NumberRow { number: int, details: string, used: bool, ready: bool }
 export struct PickRow { name: string, details: string, on: bool }
 
 export global People {
@@ -29,7 +31,7 @@ export global People {
     // what these levels take away from servers
     in property <string> levels-warning;
     // 0 the lists, 1 a new person, 2 a new group, 3 the person `name`, 4 the group `name`,
-    // 5 permissions are reset, of the datasets in `picks`
+    // 5 permissions are reset, of the datasets in `picks`, 6 the numbers of deleted ones
     in-out property <int> form;
     // what is not the same on all servers, and how that is solved
     in property <string> note;
@@ -57,12 +59,24 @@ export global People {
     callback pick(int, bool);
     callback save();
     callback reset();
+    // the numbers of deleted people and groups that are not given again
+    in property <int> gone;
+    in property <[NumberRow]> numbers;
+    in property <string> numbers-problem;
+    callback free(int);
     callback drop-member(string);
     callback drop-group(string);
     callback close-notice();
 }
 
-// What each group may do in one dataset.
+// What each person and group may do.
+component Levels inherits VerticalLayout {
+    in property <string> of;
+    spacing: 6px;
+    for l[i] in People.levels: SettingCard { icon: l.person ? Ic.person : Ic.people; title: l.name; description: l.note; control-width: 200px; fill: true; ComboBox { accessible-label: l.name + root.of; model: ["No Access", "Read Only", "Read and Change"]; current-index: l.level; selected => { People.level(i, self.current-index); } } }
+}
+
+// What each person and group may do in one dataset.
 component RightsPage inherits Page {
     in property <RightsRow> d;
     of: "Users and Groups";
@@ -74,14 +88,14 @@ component RightsPage inherits Page {
     dirty: People.changed-levels;
     message: People.message;
     note: People.busy ? "Working. A lot of files take a while." : "";
-    Heading { text: "What Groups Can Do"; }
-    for l[i] in People.levels: SettingCard { icon: Ic.people; title: l.name; control-width: 200px; fill: true; ComboBox { accessible-label: l.name + " in " + root.d.name; model: ["No Access", "Read Only", "Read and Change"]; current-index: l.level; selected => { People.level(i, self.current-index); } } }
+    Heading { text: "Who Has Access"; hint: "A person can also do what their groups can"; }
+    Levels { of: " in " + root.d.name; }
     if People.levels-warning != "": Text { text: People.levels-warning; font-size: 12px; color: Look.bad; wrap: word-wrap; }
     Gap { }
     SettingCard {
         icon: Ic.share;
         title: "Apply to Existing Files";
-        description: People.all-files ? "Files that are there now get these permissions too, whoever wrote them. Special ones that some of them have are lost" : "Off: files that are there now keep their old permissions, also for a group that gets No Access";
+        description: People.all-files ? "Files that are there now get these permissions too, whoever wrote them. Special ones that some of them have are lost" : "Off: files that are there now keep their old permissions, also for whom gets No Access";
         control-width: 80px;
         Switch { accessible-label: "Apply to Existing Files"; checked <=> People.all-files; }
     }
@@ -154,8 +168,8 @@ component ResetPage inherits Page {
     Heading { text: "Datasets to Reset"; }
     Picks { icon: Ic.storage; }
     Gap { }
-    Heading { text: "What Groups Can Do Then"; hint: "In all datasets that you picked. Servers keep what their NFS shares let them do"; }
-    for l[i] in People.levels: SettingCard { icon: Ic.people; title: l.name; control-width: 200px; fill: true; ComboBox { accessible-label: l.name + " after the reset"; model: ["No Access", "Read Only", "Read and Change"]; current-index: l.level; selected => { People.level(i, self.current-index); } } }
+    Heading { text: "Who Has Access Then"; hint: "To all datasets that you picked. Servers keep what their NFS shares let them do"; }
+    Levels { of: " after the reset"; }
     Gap { }
     EndCard {
         icon: Ic.restart;
@@ -168,6 +182,16 @@ component ResetPage inherits Page {
         ready: People.changed-picks && !People.busy;
         act => { People.reset(); }
     }
+}
+
+component NumbersPage inherits Page {
+    of: "Users and Groups";
+    title: "Numbers of Deleted Accounts";
+    back => { People.form = 0; }
+    Hint { text: "Files belong to a number, not to a name. So a new person or group never gets the number of a deleted one by itself. Set one free here, and the next new one gets it. Snapshots are not checked, nor are files that have permissions of their own."; }
+    if People.numbers-problem != "": Text { text: People.numbers-problem; font-size: 12px; color: Look.bad; wrap: word-wrap; }
+    if People.numbers.length == 0: EmptyCard { icon: Ic.check; title: "None Left"; sub: "Every number is in use or free"; }
+    for n in People.numbers: AskRow { icon: Ic.tag; name: n.number; about: n.details; action: "Free"; question: n.used ? "Files or permissions still have this number. The next new one gets them. Free it anyway?" : ""; label: "Free " + n.number; ready: n.ready; act => { People.free(n.number); } }
 }
 
 export component PeoplePage inherits Rectangle {
@@ -184,11 +208,13 @@ export component PeoplePage inherits Rectangle {
         if People.ready && People.members.length == 0: EmptyCard { icon: Ic.person; title: "Nobody Yet"; sub: "Servers need no user here. Pick them on the Shares page"; }
         for m in People.ready ? People.members : []: RowCard { icon: Ic.person; title: m.name; sub: m.details; state: 1; state-text: m.state; opens: !People.busy; open => { People.start(3, m.name); } }
         if People.ready: Gap { }
-        if People.ready: Heading { text: "Groups"; hint: "Put people in groups, then choose what each group can do"; add: "Add"; label: "Add a Group"; ready: !People.busy; act => { People.start(2, ""); } }
+        if People.ready: Heading { text: "Groups"; hint: "For several people with the same access"; add: "Add"; label: "Add a Group"; ready: !People.busy; act => { People.start(2, ""); } }
         if People.ready && People.groups.length == 0: EmptyCard { icon: Ic.people; title: "No Group Yet"; sub: "Such as family, for everybody who may see the photos"; }
         for g in People.ready ? People.groups : []: RowCard { icon: Ic.people; title: g.name; sub: g.details; state: 1; state-text: g.state; opens: !People.busy; open => { People.start(4, g.name); } }
+        if People.ready && People.gone > 0: Gap { }
+        if People.ready && People.gone > 0: RowCard { icon: Ic.tag; title: "Numbers of Deleted Accounts"; sub: People.gone == 1 ? "1 number is kept back" : People.gone + " numbers are kept back"; opens: !People.busy; open => { People.start(6, ""); } }
         if People.ready: Gap { }
-        if People.ready: Heading { text: "What Groups Can Do"; hint: "In each dataset"; }
+        if People.ready: Heading { text: "Who Has Access"; hint: "To each dataset. Open one to change it"; }
         if People.ready && People.datasets.length == 0: EmptyCard { icon: Ic.storage; title: "No Dataset Yet"; sub: "Add one on the Shares page"; }
         for d in People.ready ? People.datasets : []: VerticalLayout {
             spacing: 6px;
@@ -200,6 +226,7 @@ export component PeoplePage inherits Rectangle {
     if People.form == 1 || People.form == 3: PersonPage { }
     if People.form == 2 || People.form == 4: GroupPage { }
     if People.form == 5: ResetPage { }
+    if People.form == 6: NumbersPage { }
     for d in People.form == 0 ? People.datasets : []: Rectangle {
         if People.opened == d.key: RightsPage { d: d; }
     }

@@ -1,6 +1,7 @@
 //! The shares of a TrueNAS: what there is of each dataset, what the user wants, and the changes
 //! from one to the other. TrueNAS Scale 25.04 and later.
 
+use super::rights::Level;
 use serde::Deserialize;
 use std::net::Ipv4Addr;
 
@@ -87,6 +88,9 @@ pub struct Reading {
     pub on: Vec<String>,
     pub people: Vec<Person>,
     pub pools: Vec<String>,
+    /// Who is connected by NFS now: the address, and the path if TrueNAS knows it. It does not for
+    /// NFS 4, which is what Ubuntu uses.
+    pub guests: Vec<(String, Option<String>)>,
     /// The public keys of the user that this signs in as, one on each line.
     pub keys: String,
 }
@@ -104,17 +108,24 @@ pub fn dataset_problem(r: &Reading, parent: &str, name: &str) -> Option<&'static
     r.datasets.iter().any(|d| d.id.eq_ignore_ascii_case(&id)).then_some("There is a dataset with this name already.")
 }
 
+/// The address in what the NFS server writes down, such as 192.168.1.5:790 or [fe80::1]:790.
+pub fn guest(text: &str) -> Option<String> {
+    let text = text.trim().trim_matches('"');
+    let ip = text.rsplit_once(':').map_or(text, |(ip, _)| ip).trim_matches(['[', ']']);
+    ip.parse::<std::net::IpAddr>().ok().map(|ip| ip.to_string())
+}
+
 /// Whether the same key is among some, whatever comment it has.
 pub fn has_key(keys: &str, key: &str) -> bool {
     let bare = |k: &str| k.split_whitespace().nth(1).map(String::from);
     bare(key).is_some_and(|k| keys.lines().any(|l| l.split_whitespace().any(|p| p == k)))
 }
 
-/// The NFS shares of a dataset, as this app makes them: one for the network, and one more for the
-/// servers that may change files when the network may only read.
+/// The NFS shares of a dataset, as this app makes them: one for the servers that may read, picked
+/// ones or the whole network, and one more for those that may change files.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Access {
-    /// The share for everybody in its networks.
+    /// The share for those that may read, or for a whole network.
     pub wide: Option<Nfs>,
     /// The one for the servers it names, to read and change.
     pub named: Option<Nfs>,
@@ -171,11 +182,14 @@ impl Reading {
 pub struct Wish {
     pub smb: bool,
     pub nfs: bool,
-    /// Everybody in the network may change files, not only read.
-    pub all_write: bool,
-    /// The servers, by their names in DNS, that may.
+    /// What every server in the network may, also one that is not picked. A share is open to
+    /// everybody in the world when it names nobody, so None never makes one like that.
+    pub all: Level,
+    /// The servers, by their names in DNS, that may read, beside those of the network.
+    pub readers: Vec<String>,
+    /// Those that may change files as well.
     pub writers: Vec<String>,
-    /// The network for a new share, such as 192.168.1.0/24.
+    /// The network for `all`, such as 192.168.1.0/24.
     pub network: String,
     /// Whom the files written by NFS belong to: a user and its group. None: the user on the server.
     pub owner: Option<(String, String)>,
@@ -188,9 +202,6 @@ pub struct Wish {
 pub struct Over {
     /// Empty: everybody could, so the network of the wish is taken.
     pub networks: Vec<String>,
-    /// Names, addresses and patterns beside the networks that may only read, or all of them when
-    /// the network may change files too.
-    pub hosts: Vec<String>,
 }
 
 /// What taking over the NFS shares of a dataset would begin with. None: there is nothing to take
@@ -213,8 +224,12 @@ pub fn take_over(r: &Reading, d: &Dataset, network: &str, name_of: impl Fn(&str)
     }
     let everybody = |s: &Nfs| s.networks.is_empty() && s.hosts.is_empty();
     let wide: Vec<&&Nfs> = all.iter().filter(|s| everybody(s) || !s.networks.is_empty()).collect();
-    let all_write = wide.iter().any(|s| !s.ro);
-    if all_write && all.iter().any(|s| s.ro) {
+    let every = match &wide[..] {
+        [] => Level::None,
+        w if w.iter().any(|s| !s.ro) => Level::Change,
+        _ => Level::Read,
+    };
+    if every == Level::Change && all.iter().any(|s| s.ro) {
         return no("Some may only read it while a whole network may change files, and Crawlspace can't keep that apart.");
     }
     let hosts = |ro: bool| {
@@ -225,15 +240,16 @@ pub fn take_over(r: &Reading, d: &Dataset, network: &str, name_of: impl Fn(&str)
     };
     let mut networks: Vec<String> = if wide.iter().any(|s| everybody(s)) { vec![] } else { wide.iter().flat_map(|s| s.networks.clone()).collect() };
     networks.dedup();
-    let (writers, beside) = if all_write { (vec![], hosts(false)) } else { (hosts(false), hosts(true)) };
+    let (writers, readers) = if every == Level::Change { (vec![], hosts(false)) } else { (hosts(false), hosts(true)) };
     Some(Ok(Wish {
         smb: r.smb_of(d).is_some_and(|s| s.enabled),
         nfs: true,
-        all_write,
+        all: every,
+        readers,
         writers,
         network: networks.first().cloned().unwrap_or(network.into()),
         owner: Some((SERVERS.into(), SERVERS.into())),
-        over: Some(Over { networks, hosts: beside }),
+        over: Some(Over { networks }),
     }))
 }
 
@@ -254,7 +270,8 @@ impl Wish {
         Wish {
             smb: r.smb_of(d).is_some_and(|s| s.enabled),
             nfs: r.is_nfs(d),
-            all_write: a.wide.as_ref().is_some_and(|w| !w.ro),
+            all: a.wide.as_ref().filter(|w| !w.networks.is_empty() || w.hosts.is_empty()).map_or(Level::None, |w| if w.ro { Level::Read } else { Level::Change }),
+            readers: a.wide.as_ref().map(|w| w.hosts.clone()).unwrap_or_default(),
             writers: a.named.as_ref().map(|n| n.hosts.clone()).unwrap_or_default(),
             network: a.wide.as_ref().and_then(|w| w.networks.first().cloned()).unwrap_or_default(),
             owner: any.and_then(|n| Some((n.mapall_user.clone().filter(|u| !u.is_empty())?, n.mapall_group.clone().unwrap_or_default()))),
@@ -336,7 +353,7 @@ pub fn changes(r: &Reading, d: &Dataset, w: &Wish) -> Result<Vec<Change>, &'stat
         }
     }
     if let Some((user, group)) = owner {
-        let (path, user, group, write) = (d.path.clone(), user.clone(), group.clone(), w.all_write || !w.writers.is_empty());
+        let (path, user, group, write) = (d.path.clone(), user.clone(), group.clone(), w.all == Level::Change || !w.writers.is_empty());
         if w.over.is_some() {
             // (before the servers become this user, so that they always have their files)
             let at = out.iter().position(|c| !matches!(c, Change::MakeUser(_))).unwrap_or(out.len());
@@ -348,33 +365,74 @@ pub fn changes(r: &Reading, d: &Dataset, w: &Wish) -> Result<Vec<Change>, &'stat
     Ok(out)
 }
 
-/// Two shares out of what is there: those that are too many go first, as TrueNAS lets a server be
-/// in one of them only.
-fn nfs_over(r: &Reading, d: &Dataset, w: &Wish) -> Result<Vec<Change>, &'static str> {
-    let o = w.over.clone().unwrap_or_default();
-    let networks = if o.networks.is_empty() {
+/// The two shares as they should be, one for reading and one for changing, made from what is there.
+fn wanted(d: &Dataset, a: &Access, w: &Wish) -> Result<Access, &'static str> {
+    let writers = if w.all == Level::Change { vec![] } else { clean(&w.writers) };
+    // (nobody can be in both)
+    let readers: Vec<String> = clean(&w.readers).into_iter().filter(|h| !writers.iter().any(|x| x.eq_ignore_ascii_case(h))).collect();
+    let now = match &w.over {
+        Some(o) => o.networks.clone(),
+        None => a.wide.as_ref().map(|s| s.networks.clone()).unwrap_or_default(),
+    };
+    // (somebody made it so in TrueNAS, and nothing closes by itself)
+    let everybody = w.over.is_none() && w.all != Level::None && a.wide.as_ref().is_some_and(|s| s.networks.is_empty() && s.hosts.is_empty());
+    let networks = if w.all == Level::None || everybody {
+        vec![]
+    } else if !now.is_empty() {
+        now
+    } else {
         network(&w.network).ok_or("Type the network of the servers first, such as 192.168.1.0/24.")?;
         vec![w.network.clone()]
-    } else {
-        o.networks
     };
+    if !everybody && networks.is_empty() && readers.is_empty() && writers.is_empty() {
+        return Err("Pick the servers that may use it, or switch NFS off.");
+    }
+    let one = |old: &Option<Nfs>, s: Nfs| owned(w, Nfs { ro: s.ro, networks: s.networks, hosts: s.hosts, ..old.clone().unwrap_or(Nfs { path: d.path.clone(), enabled: true, ..Default::default() }) });
+    Ok(Access {
+        // (never one without a name in it: that would be open to everybody)
+        wide: (everybody || !networks.is_empty() || !readers.is_empty()).then(|| one(&a.wide, Nfs { ro: w.all != Level::Change, networks, hosts: if everybody { vec![] } else { readers }, ..Default::default() })),
+        named: (!writers.is_empty()).then(|| one(&a.named, Nfs { hosts: writers, ..Default::default() })),
+    })
+}
+
+/// From one to the other. TrueNAS lets a server be in one of the two only, also between two
+/// changes: first it goes out of the one, then into the other.
+fn nfs(d: &Dataset, a: Access, w: &Wish) -> Result<Vec<Change>, &'static str> {
+    let new = wanted(d, &a, w)?;
+    let put = |old: &Option<Nfs>, new: Option<Nfs>| match (old, new) {
+        (None, Some(n)) => Some(Change::MakeNfs(n)),
+        (Some(o), Some(n)) if !same(o, &n) => Some(Change::SetNfs(n)),
+        (Some(o), None) => Some(Change::DropNfs(o.id)),
+        _ => None,
+    };
+    let moves = |from: &Option<Nfs>, to: &Option<Nfs>| from.iter().flat_map(|s| &s.hosts).any(|h| to.iter().flat_map(|s| &s.hosts).any(|x| x.eq_ignore_ascii_case(h)));
+    let (reading, changing) = (put(&a.wide, new.wide.clone()), put(&a.named, new.named.clone()));
+    let all = match (moves(&a.named, &new.wide), moves(&a.wide, &new.named)) {
+        (true, true) => {
+            // both ways at once: one more step, without those that come from the other
+            let mut less = new.wide.clone().unwrap_or_default();
+            less.hosts.retain(|h| !a.named.iter().flat_map(|s| &s.hosts).any(|x| x.eq_ignore_ascii_case(h)));
+            if less.networks.is_empty() && less.hosts.is_empty() {
+                vec![put(&a.wide, None), changing, put(&None, new.wide.map(|s| Nfs { id: 0, ..s }))]
+            } else {
+                vec![put(&a.wide, Some(less)), changing, new.wide.map(Change::SetNfs)]
+            }
+        }
+        (true, false) => vec![changing, reading],
+        _ if new.named.is_none() => vec![changing, reading],
+        _ => vec![reading, changing],
+    };
+    Ok(all.into_iter().flatten().collect())
+}
+
+/// The same out of what others made: shares that are too many go first.
+fn nfs_over(r: &Reading, d: &Dataset, w: &Wish) -> Result<Vec<Change>, &'static str> {
     let all = r.nfs_of(d);
     let on = |s: &&&Nfs| s.enabled;
     let wide = all.iter().filter(on).find(|s| !s.networks.is_empty()).or(all.iter().filter(on).find(|s| s.ro || s.hosts.is_empty())).copied();
-    let named = all.iter().filter(on).find(|s| !s.ro && s.networks.is_empty() && !s.hosts.is_empty() && wide.map(|w| w.id) != Some(s.id)).copied().filter(|_| !w.all_write && !w.writers.is_empty());
+    let named = all.iter().filter(on).find(|s| !s.ro && s.networks.is_empty() && !s.hosts.is_empty() && wide.map(|w| w.id) != Some(s.id)).copied();
     let mut out: Vec<Change> = all.iter().filter(|s| ![wide, named].iter().flatten().any(|k| k.id == s.id)).map(|s| Change::DropNfs(s.id)).collect();
-    let writers = clean(&w.writers);
-    let hosts = o.hosts.into_iter().filter(|h| !writers.contains(h)).collect();
-    let new = Nfs { path: d.path.clone(), enabled: true, ..Default::default() };
-    let first = owned(w, Nfs { ro: !w.all_write, networks, hosts, ..wide.cloned().unwrap_or(new.clone()) });
-    let second = (!w.all_write && !writers.is_empty()).then(|| owned(w, Nfs { hosts: writers, ..named.cloned().unwrap_or(new) }));
-    for (old, new) in [(wide, Some(first)), (named, second)] {
-        match (old, new) {
-            (None, Some(n)) => out.push(Change::MakeNfs(n)),
-            (Some(o), Some(n)) if !same(o, &n) => out.push(Change::SetNfs(n)),
-            _ => {}
-        }
-    }
+    out.extend(nfs(d, Access { wide: wide.cloned(), named: named.cloned() }, w)?);
     Ok(out)
 }
 
@@ -392,38 +450,6 @@ fn clean(names: &[String]) -> Vec<String> {
     all.sort();
     all.dedup();
     all
-}
-
-fn nfs(d: &Dataset, a: Access, w: &Wish) -> Result<Vec<Change>, &'static str> {
-    let owned = |s: Nfs| owned(w, s);
-    let writers = clean(&w.writers);
-    let wide = match &a.wide {
-        // (nobody can be in both)
-        Some(s) => owned(Nfs { ro: !w.all_write, hosts: s.hosts.iter().filter(|h| w.all_write || !writers.iter().any(|x| x.eq_ignore_ascii_case(h))).cloned().collect(), ..s.clone() }),
-        None => {
-            if network(&w.network).is_none() {
-                return Err("Type the network of the servers first, such as 192.168.1.0/24.");
-            }
-            owned(Nfs { path: d.path.clone(), enabled: true, ro: !w.all_write, networks: vec![w.network.clone()], ..Default::default() })
-        }
-    };
-    let mut out = vec![];
-    // a server may be in one of them only: first out of the one, then into the other
-    let named = (!w.all_write && !writers.is_empty()).then(|| owned(Nfs { path: d.path.clone(), enabled: true, hosts: writers, ..a.named.clone().unwrap_or_default() }));
-    if let (Some(old), None) = (&a.named, &named) {
-        out.push(Change::DropNfs(old.id));
-    }
-    match &a.wide {
-        None => out.push(Change::MakeNfs(wide)),
-        Some(old) if *old != wide => out.push(Change::SetNfs(wide)),
-        _ => {}
-    }
-    match (&a.named, named) {
-        (None, Some(n)) => out.push(Change::MakeNfs(n)),
-        (Some(old), Some(n)) if !same(old, &n) => out.push(Change::SetNfs(n)),
-        _ => {}
-    }
-    Ok(out)
 }
 
 fn same(a: &Nfs, b: &Nfs) -> bool {
@@ -504,6 +530,7 @@ pub fn demo() -> Reading {
         on: vec!["cifs".into(), "nfs".into()],
         pools: vec!["tank".into()],
         keys: String::new(),
+        guests: vec![("192.168.1.21".into(), None), ("192.168.1.77".into(), None)],
         people: vec![Person { id: 1, name: "alex".into(), group: "alex".into(), uid: 3101 }, Person { id: 2, name: "media".into(), group: "media".into(), uid: 3102 }],
     }
 }
@@ -529,20 +556,37 @@ pub fn made_up(r: &mut Reading, c: &Change) {
 mod tests {
     use super::*;
 
+    /// What TrueNAS insists on after each change: a server is in one share only. And none of ours is
+    /// open to everybody.
+    fn checked(r: &Reading, d: &Dataset) {
+        let ours: Vec<&Nfs> = r.nfs_of(d);
+        let mut hosts: Vec<_> = ours.iter().flat_map(|s| &s.hosts).collect();
+        let n = hosts.len();
+        hosts.sort();
+        hosts.dedup();
+        assert_eq!(hosts.len(), n);
+        assert!(ours.iter().all(|s| !s.hosts.is_empty() || !s.networks.is_empty()));
+    }
+
     fn after(r: &Reading, name: &str, edit: impl Fn(&mut Wish)) -> (Vec<Change>, Reading) {
         let d = r.datasets.iter().find(|d| d.name() == name).unwrap();
         let mut w = Wish::of(r, d);
         edit(&mut w);
         let all = changes(r, d, &w).unwrap();
         let mut new = r.clone();
-        all.iter().for_each(|c| made_up(&mut new, c));
+        for c in &all {
+            made_up(&mut new, c);
+            checked(&new, d);
+        }
         // once is enough
         let mut again = Wish::of(&new, d);
         again.network = w.network.clone();
         w.writers.sort();
-        if w.all_write || !w.nfs {
+        w.readers.sort();
+        if w.all == Level::Change || !w.nfs {
             w.writers.clear();
         }
+        w.readers.retain(|h| !w.writers.contains(h));
         if w.nfs {
             assert_eq!(again, w);
         }
@@ -563,6 +607,7 @@ mod tests {
         let r = demo();
         let (all, new) = after(&r, "audio", |w| {
             (w.smb, w.nfs, w.network) = (true, true, "192.168.1.0/24".into());
+            w.all = Level::Read;
             w.writers = vec!["web.lan".into(), "a.lan".into()];
             w.owner = Some(("media".into(), "media".into()));
         });
@@ -587,8 +632,41 @@ mod tests {
         let (all, _) = after(&r, "videos", |w| w.writers.clear());
         assert_eq!(all, [Change::DropNfs(2)]);
         // everybody may: the second share is not needed
-        let (all, _) = after(&r, "videos", |w| w.all_write = true);
+        let (all, _) = after(&r, "videos", |w| w.all = Level::Change);
         assert!(matches!(&all[..], [Change::DropNfs(2), Change::SetNfs(s), Change::Grant { write: true, .. }] if !s.ro));
+    }
+
+    #[test]
+    fn only_picked_servers_get_in() {
+        let r = demo();
+        let names = |all: &[&str]| all.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let set = |readers: &'static [&'static str], writers: &'static [&'static str]| move |w: &mut Wish| (w.nfs, w.all, w.readers, w.writers) = (true, Level::None, names(readers), names(writers));
+        // a share that was open to the network keeps its servers and loses the network
+        let (all, new) = after(&r, "archive", set(&["web.lan"], &[]));
+        assert!(matches!(&all[..], [Change::SetNfs(s), Change::Grant { write: false, .. }] if s.id == 3 && s.ro && s.networks.is_empty() && s.hosts == ["web.lan"]));
+        // from reading to changing: out of the one before it is in the other
+        let (all, new) = after(&new, "archive", set(&[], &["web.lan"]));
+        assert!(matches!(&all[..], [Change::DropNfs(3), Change::MakeNfs(s), Change::Grant { .. }] if !s.ro && s.hosts == ["web.lan"]));
+        let (_, new) = after(&new, "archive", set(&["a.lan"], &["web.lan"]));
+        // two that change places, alone and with others
+        let (all, new) = after(&new, "archive", set(&["web.lan"], &["a.lan"]));
+        assert!(matches!(&all[..], [Change::DropNfs(_), Change::SetNfs(_), Change::MakeNfs(_), Change::Grant { .. }]));
+        let (_, new) = after(&new, "archive", set(&["b.lan", "web.lan"], &["a.lan"]));
+        let (all, new) = after(&new, "archive", set(&["a.lan", "b.lan"], &["web.lan"]));
+        assert!(matches!(&all[..], [Change::SetNfs(_), Change::SetNfs(_), Change::SetNfs(_), Change::Grant { .. }]));
+        let (_, new) = after(&new, "archive", set(&["a.lan", "b.lan", "web.lan"], &[]));
+        // and open again, if that is wanted
+        let (_, new) = after(&new, "archive", |w| (w.all, w.network) = (Level::Read, "192.168.1.0/24".into()));
+        assert_eq!(new.nfs.iter().find(|s| s.path.ends_with("archive")).unwrap().networks, ["192.168.1.0/24"]);
+        // nobody at all is not everybody
+        let d = r.datasets.iter().find(|d| d.name() == "archive").unwrap();
+        let mut w = Wish::of(&r, d);
+        set(&[], &[])(&mut w);
+        assert!(changes(&r, d, &w).unwrap_err().starts_with("Pick the servers"));
+        // one that somebody left open to everybody in TrueNAS stays until it is changed
+        let mut open = r.clone();
+        open.nfs.iter_mut().for_each(|s| s.networks.clear());
+        assert_eq!(changes(&open, d, &Wish::of(&open, d)).unwrap(), []);
     }
 
     #[test]
@@ -596,7 +674,7 @@ mod tests {
         let mut r = demo();
         r.nfs.clear();
         let want = |w: &mut Wish| {
-            (w.nfs, w.network) = (true, "192.168.1.0/24".into());
+            (w.nfs, w.readers) = (true, vec!["web.lan".into()]);
             w.owner = Some((SERVERS.into(), SERVERS.into()));
         };
         let (all, new) = after(&r, "audio", want);
@@ -615,12 +693,12 @@ mod tests {
         let d = r.datasets.iter().find(|d| d.name() == "videos").unwrap();
         let w = Wish::of(&r, d);
         assert_eq!(changes(&r, d, &w).unwrap(), []);
-        assert!(changes(&r, d, &Wish { all_write: true, ..w.clone() }).is_err());
+        assert!(changes(&r, d, &Wish { all: Level::Change, ..w.clone() }).is_err());
         assert!(changes(&r, d, &Wish { smb: false, ..w }).is_ok());
         // a kind that was picked in TrueNAS is kept, and so are the networks and root of an old share
         r.smb[1].purpose = "LEGACY_SHARE".into();
         r.nfs = vec![Nfs { id: 4, path: "/mnt/tank/photos".into(), enabled: true, maproot_user: Some("root".into()), networks: vec!["10.0.0.0/8".into(), "192.168.0.0/16".into()], ..Default::default() }];
-        let (all, new) = after(&r, "photos", |w| w.all_write = false);
+        let (all, new) = after(&r, "photos", |w| w.all = Level::Read);
         assert!(matches!(&all[..], [Change::SetNfs(s)] if s.ro && s.networks.len() == 2 && s.maproot_user.is_some()));
         assert_eq!(new.smb[1].purpose, "LEGACY_SHARE");
     }
@@ -660,6 +738,7 @@ mod tests {
             assert!(network(bad).is_none(), "{bad}");
         }
         assert!(is_in("192.168.1.0/24", "192.168.1.77") && !is_in("192.168.1.0/24", "192.168.2.7") && !is_in("", "192.168.1.7"));
+        assert_eq!([guest("192.168.1.5:790"), guest("\"[fd00::7]:790\""), guest("?")], [Some("192.168.1.5".into()), Some("fd00::7".into()), None]);
         assert_eq!(network_of([192, 168, 7, 9].into()), "192.168.7.0/24");
     }
 
@@ -683,7 +762,7 @@ mod tests {
         // now it is one of ours, and there is nothing more to do
         assert!(take_over(&new, d, "", name_of).is_none());
         let again = Wish::of(&new, d);
-        assert_eq!((again.all_write, again.writers.clone(), changes(&new, d, &again).unwrap()), (w.all_write, w.writers.clone(), vec![]));
+        assert_eq!((again.all, &again.readers, &again.writers, changes(&new, d, &again).unwrap()), (w.all, &w.readers, &w.writers, vec![]));
         assert!(new.nfs.iter().all(|s| s.mapall_user.as_deref() == Some(SERVERS) && s.maproot_user.is_none()));
         (w, all, new)
     }
@@ -699,24 +778,25 @@ mod tests {
         let titles = |all: &[Change]| all.iter().map(|c| c.text().0).collect::<Vec<_>>();
         // one for the whole network, as made by hand in TrueNAS
         let (w, all, new) = taken(vec![Nfs { maproot_user: Some("root".into()), ..share(false, &[NET], &[]) }]);
-        assert!(w.all_write && w.writers.is_empty());
+        assert!(w.all == Level::Change && w.writers.is_empty());
         assert_eq!(titles(&all), ["Make a User for the Servers", "Let the Servers Read and Change All the Files", "Change the NFS Share"]);
         assert_eq!((new.nfs.len(), new.nfs[0].ro), (1, false));
         // several servers with a share each
         let (w, all, new) = taken(vec![share(false, &[], &["192.168.1.20"]), share(false, &[], &["b.lan"]), share(true, &[], &["10.0.0.7"])]);
         assert_eq!(w.writers, ["b.lan", "web.lan"]);
         assert!(matches!(&all[2..], [Change::DropNfs(11), Change::SetNfs(a), Change::SetNfs(b)] if a.id == 12 && b.id == 10));
-        assert_eq!((new.nfs.len(), &new.nfs[1].hosts, &new.nfs[1].networks), (2, &vec!["10.0.0.7".to_string()], &vec![NET.to_string()]));
-        // only servers that may change: the network gets a share to read
+        assert_eq!((new.nfs.len(), &new.nfs[1].hosts, &new.nfs[1].networks), (2, &vec!["10.0.0.7".to_string()], &vec![]));
+        assert_eq!((w.all, w.readers), (Level::None, vec!["10.0.0.7".to_string()]));
+        // only servers that may change: nobody else gets in
         let (_, all, new) = taken(vec![share(false, &[], &["b.lan"])]);
-        assert!(matches!(&all[2..], [Change::MakeNfs(a), Change::SetNfs(b)] if a.ro && a.networks == [NET] && b.id == 10));
-        assert_eq!(new.nfs.len(), 2);
+        assert!(matches!(&all[2..], [Change::SetNfs(b)] if b.id == 10));
+        assert_eq!(new.nfs.len(), 1);
         // two networks, and somebody beside them
         let (w, _, new) = taken(vec![share(false, &[NET], &["10.0.0.7"]), share(false, &["10.1.0.0/16"], &[])]);
-        assert!(w.all_write && new.nfs[0].networks == [NET, "10.1.0.0/16"] && new.nfs[0].hosts == ["10.0.0.7"]);
+        assert!(w.all == Level::Change && new.nfs[0].networks == [NET, "10.1.0.0/16"] && new.nfs[0].hosts == ["10.0.0.7"]);
         // everybody
         let (w, _, new) = taken(vec![share(true, &[], &[]), share(false, &[], &["192.168.1.20"])]);
-        assert!(!w.all_write && new.nfs.iter().any(|s| s.ro && s.networks == [NET]) && new.nfs.iter().any(|s| s.hosts == ["web.lan"]));
+        assert!(w.all == Level::Read && new.nfs.iter().any(|s| s.ro && s.networks == [NET]) && new.nfs.iter().any(|s| s.hosts == ["web.lan"]));
         // one that is off gives nobody anything
         let (w, _, new) = taken(vec![share(true, &[NET], &[]), share(false, &[], &["b.lan"])]);
         assert_eq!((w.writers.len(), new.nfs.len()), (1, 2));
@@ -739,7 +819,7 @@ mod tests {
         assert!(r.datasets.iter().all(|d| take_over(&r, d, "", |_| None).is_none()));
         r.nfs.iter_mut().for_each(|s| s.enabled = false);
         let d = r.datasets.iter().find(|d| d.name() == "videos").unwrap();
-        let all = changes(&r, d, &Wish { nfs: true, network: "192.168.1.0/24".into(), ..Wish::of(&r, d) }).unwrap();
+        let all = changes(&r, d, &Wish { nfs: true, all: Level::Read, network: "192.168.1.0/24".into(), ..Wish::of(&r, d) }).unwrap();
         assert!(matches!(&all[..], [Change::DropNfs(1), Change::DropNfs(2), Change::MakeNfs(_)]));
     }
 }

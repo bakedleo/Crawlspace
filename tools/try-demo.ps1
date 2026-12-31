@@ -63,6 +63,22 @@ function Press($name) {
   }
   throw "cannot press: $name"
 }
+# Opens a list with choices and moves in it with the keys.
+function Choose($name, $keys) {
+  $is = New-Object System.Windows.Automation.AndCondition(
+    (New-Object System.Windows.Automation.PropertyCondition($auto::ProcessIdProperty, $p.Id)),
+    (New-Object System.Windows.Automation.PropertyCondition($auto::NameProperty, $name)),
+    (New-Object System.Windows.Automation.PropertyCondition($auto::ControlTypeProperty, [System.Windows.Automation.ControlType]::ComboBox)))
+  $e = $auto::RootElement.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $is)
+  if (-not $e) { throw "no list: $name" }
+  $b = $e.Current.BoundingRectangle
+  [void][W]::SetCursorPos([int]($b.X + $b.Width / 2), [int]($b.Y + $b.Height / 2))
+  Start-Sleep -Milliseconds 200
+  [W]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [W]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+  Start-Sleep -Milliseconds 500
+  [System.Windows.Forms.SendKeys]::SendWait($keys)
+  Start-Sleep -Milliseconds 500
+}
 function Fill($name, $text) {
   $is = New-Object System.Windows.Automation.AndCondition(
     (New-Object System.Windows.Automation.PropertyCondition($auto::ProcessIdProperty, $p.Id)),
@@ -168,6 +184,11 @@ try {
   Press "Save"
   [void](Find "The shares of /mnt/tank/archive are changed." 40)
   Press "OK"
+  Press "Open videos"           # open to the whole network until now
+  Choose "Who Can Connect" "{UP}{ENTER}"
+  Shot "6-shares-closing"
+  [void](Find "Remove an NFS Share")
+  Press "Cancel"
   Press "Open videos"
   Press "NFS for videos"        # off: the server lets go of it first
   [void](Find "Take It Off media-server")
@@ -177,8 +198,7 @@ try {
   Press "OK"
   Press "Open videos"
   Press "NFS for videos"
-  Scroll "Crawlspace" -40 264
-  [void](Find "Share It by NFS")
+  [void](Find "Pick the servers that may use it, or switch NFS off.")
   Press "Cancel"                # forgets the switch
   Scroll "Crawlspace" -40 264
   Press "Open backup"
@@ -228,6 +248,11 @@ try {
   Press "Delete"
   [void](Find "The group readers is deleted.")
   Press "OK"
+  Press "Open Numbers of Deleted Accounts"
+  Shot "6-people-numbers"
+  Press "Free 5000"
+  [void](Find "None Left")
+  Press "Back"
   Scroll "Crawlspace" -40 264
   Press "Open Reset Permissions"
   Press "tank/archive on truenas.home.arpa"
@@ -290,6 +315,8 @@ try {
   if ($tray -eq [IntPtr]::Zero) { throw "no tray window" }
   [void][W]::PostMessageW($tray, 0x800A, [IntPtr]::Zero, [IntPtr]0x400)
   Start-Sleep 2
+  Start-Sleep 4                 # it closed by itself once, the first time it was opened
+  [void](Find "Quit Crawlspace")
   Shot "7-panel"
   if ($p.HasExited) { throw "Crawlspace ended by itself" }
   Press "Quit Crawlspace"

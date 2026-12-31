@@ -1,15 +1,17 @@
 //! What the windows show, made from what the app knows. No Windows calls here: examples/pictures.rs
 //! draws the same windows into picture files.
 
-use crate::{ConnectionRow, DatasetRow, AccountRow, People, RightsRow, NasRow, Shares, FirstIp, HostRow, IconTile, Look, MachineRow, Machines, MainWindow, New, StepRow};
+use crate::{ConnectionRow, DatasetRow, AccountRow, LevelRow, NumberRow, People, RightsRow, NasRow, Shares, FirstIp, HostRow, IconTile, Look, MachineRow, Machines, MainWindow, New, StepRow};
 use crawlspace::core::appearance::{Appearance, Palette, ThemeMode};
 use crawlspace::core::icon::{icon_style, render_icon, IconStyle, ICONS};
 use crawlspace::core::create::{Place, Plan, Setup, Step, System};
 use crawlspace::core::nas::{Dataset, Reading};
 use crawlspace::core::pattern::Pattern;
 use crawlspace::core::accounts::{self, Account, All};
+use crawlspace::core::rights::{Level, Who};
 use crawlspace::core::machines::{keys_of, overview, shown, size, Dot, Host, Link, Part, Progress};
 use crawlspace::net::create::Making;
+use std::collections::BTreeMap;
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedPixelBuffer, SharedString, VecModel};
 
 pub fn rgb(c: u32) -> slint::Color {
@@ -251,6 +253,48 @@ pub fn nas(g: &Shares, rows: Vec<NasRow>) {
     if let Some(all) = renew(&g.get_rows(), rows, |a, b| a.address == b.address, keep) {
         g.set_rows(all);
     }
+}
+
+/// The numbers of deleted people and groups, with what still belongs to them.
+pub fn numbers(g: &People, all: &All, files: &BTreeMap<String, Result<Vec<accounts::Files>, String>>, gone: &[i64]) {
+    let known: BTreeMap<String, Vec<accounts::Files>> = files.iter().filter_map(|(a, f)| Some((a.clone(), f.clone().ok()?))).collect();
+    let waiting: Vec<&str> = all.keys().filter(|a| !files.contains_key(*a)).map(String::as_str).collect();
+    let bad: Vec<String> = files.iter().filter_map(|(a, f)| Some(format!("{a} did not say whose files it has, so they are not checked. {}", f.as_ref().err()?))).collect();
+    let row = |n: &i64| {
+        let used = accounts::still_there(all, &known, *n);
+        let details = match &used {
+            Some(what) => format!("Still used by {what}. Whoever gets this number gets that, too"),
+            None if !waiting.is_empty() => format!("Asking {}…", waiting.join(" and ")),
+            None if !bad.is_empty() => "Not found where Crawlspace could look".into(),
+            None => "No file and no permission of a dataset uses it".into(),
+        };
+        NumberRow { number: *n as i32, details: details.into(), used: used.is_some(), ready: waiting.is_empty() }
+    };
+    g.set_numbers_problem(bad.join("\n").into());
+    if let Some(all) = renew(&g.get_numbers(), gone.iter().map(row).collect(), |a, b| a.number == b.number, |_, r| r) {
+        g.set_numbers(all);
+    }
+}
+
+/// The levels that are picked, for one dataset or, without a path, for a reset. Beside a person
+/// is what a group adds to that.
+pub fn levels(all: &All, address: &str, path: &str, picked: &[(Option<Who>, String, Level)]) -> Vec<LevelRow> {
+    let here: All = all.iter().filter(|(a, _)| path.is_empty() || *a == address).map(|(a, r)| (a.clone(), r.clone())).collect();
+    let people = accounts::people(&here);
+    let acl = here.get(address).and_then(|r| r.acls.get(path));
+    let named: Vec<(String, Level)> = picked.iter().map(|(_, n, l)| (n.clone(), *l)).collect();
+    let row = |(who, name, level): &(Option<Who>, String, Level)| {
+        let person = people.iter().find(|p| p.name == *name && !matches!(who, Some(Who::Servers(..))));
+        let note = person.and_then(|p| accounts::through(p, &named)).map(|(group, more)| {
+            let may = if more == Level::Change { "read and change" } else { "read" };
+            match who {
+                Some(Who::Person(u)) if *level != Level::None && acl.is_some_and(|a| a.alone(*u)) => format!("Only this counts here, although {group} may {may}"),
+                _ => format!("Can {may} anyway, through {group}"),
+            }
+        });
+        LevelRow { name: name.as_str().into(), level: *level as i32, person: person.is_some(), note: note.unwrap_or_default().into() }
+    };
+    picked.iter().map(row).collect()
 }
 
 /// The people, the groups, and what these may do in each dataset.

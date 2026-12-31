@@ -254,6 +254,9 @@ struct App {
     making_on: String,
     panel_shown: Option<Instant>,
     panel_hidden: Option<Instant>,
+    /// Since when the panel has a window of Windows, and which one was in front of it last.
+    panel_ready: Option<Instant>,
+    panel_front: isize,
     editing: String,
     copied: Option<Instant>,
     styled: Cell<bool>,
@@ -313,6 +316,8 @@ impl App {
             making_on: String::new(),
             panel_shown: None,
             panel_hidden: None,
+            panel_ready: None,
+            panel_front: 0,
             editing: String::new(),
             copied: None,
             styled: Cell::new(true),
@@ -1043,6 +1048,9 @@ impl App {
         }
         w.window().set_position(at);
         self.panel_shown = Some(Instant::now());
+        self.panel_ready = None;
+        // (forgets the click on the icon)
+        let _ = pressed_outside(HWND::default());
         self.style_frames();
         bring_to_front(self.panel.as_ref().unwrap().window());
         watch_panel();
@@ -1057,13 +1065,28 @@ impl App {
         }
     }
 
-    /// Closes the panel once another window has the focus.
+    /// Closes the panel once another window has the focus. The first time, Windows makes the window
+    /// only a while after `show`, and then the taskbar or its flyout hands the focus to some other
+    /// window: so for a moment the panel takes it back, and only a click elsewhere closes it.
     fn check_panel(&mut self) {
-        let Some(since) = self.panel_shown else { return };
+        if self.panel_shown.is_none() {
+            return;
+        }
         let Some(h) = self.panel.as_ref().and_then(|w| hwnd_of(w.window())) else { return };
+        let since = *self.panel_ready.get_or_insert_with(Instant::now);
         let front = unsafe { GetForegroundWindow() };
-        if front != h && since.elapsed() > Duration::from_millis(500) {
+        if pressed_outside(h) {
+            return self.hide_panel();
+        }
+        if since.elapsed() < Duration::from_millis(1500) {
+            if front != h {
+                let _ = unsafe { SetForegroundWindow(h) };
+            }
+            self.panel_front = front.0 as isize;
+        } else if front != h && front.0 as isize != self.panel_front {
             self.hide_panel();
+        } else {
+            self.panel_front = front.0 as isize;
         }
     }
 
@@ -2025,6 +2048,16 @@ fn watch_panel() {
             watch_panel();
         }
     });
+}
+
+/// Whether a mouse button went down since the last call, or is down, outside of a window.
+fn pressed_outside(h: HWND) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+    let (mut at, mut r) = (Default::default(), Default::default());
+    unsafe {
+        let pressed = [VK_LBUTTON, VK_RBUTTON].map(|k| GetAsyncKeyState(k.0 as i32) != 0).contains(&true);
+        pressed && GetCursorPos(&mut at).is_ok() && GetWindowRect(h, &mut r).is_ok() && !(r.left..r.right).contains(&at.x) | !(r.top..r.bottom).contains(&at.y)
+    }
 }
 
 /// The native window, once there is one.

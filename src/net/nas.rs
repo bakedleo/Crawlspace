@@ -1,6 +1,7 @@
 //! TrueNAS Scale, through the API of its own web page: JSON-RPC in a web socket. It signs in anew
 //! for each job, so that nothing is asked twice when a connection is lost half way.
 
+use crate::core::accounts::Files;
 use crate::core::nas::{SERVERS, changes, has_key, Change, Dataset, Nfs, Person, Reading, Smb, Wish};
 use crate::core::rights::{Acl, Group, Level, Member, Rights, Who};
 use crate::net::tls::{pinned_config, PinState};
@@ -189,8 +190,22 @@ impl Nas {
         (made.await.map(|_| ()), self.read().await.ok())
     }
 
-    /// Lets one more server change the files of a dataset that is shared by NFS.
-    pub async fn allow(&self, path: &str, server: &str) -> Said<()> {
+    /// How many files each number has in these datasets, by path. ZFS counts them, so nothing has to
+    /// be searched. What is in snapshots is not in it.
+    pub async fn files(&self, paths: &[String]) -> Said<Vec<Files>> {
+        let mut s = self.open().await?;
+        let mut all = vec![];
+        for dataset in paths.iter().filter_map(|p| p.strip_prefix("/mnt/")) {
+            for kind in ["USER", "GROUP"] {
+                let rows = s.rows::<Value>("pool.dataset.get_quota", json!([dataset, kind])).await?;
+                all.extend(rows.iter().filter_map(|r| Some(Files { number: r["id"].as_i64()?, dataset: dataset.into(), files: r["obj_used"].as_i64()? })));
+            }
+        }
+        Ok(all)
+    }
+
+    /// Lets one more server use a dataset that is shared by NFS.
+    pub async fn allow(&self, path: &str, server: &str, write: bool) -> Said<()> {
         let r = self.read().await?;
         let path = path.trim_end_matches('/');
         let Some(d) = r.datasets.iter().find(|d| d.path == path) else { return Err("The TrueNAS has no dataset there.".into()) };
@@ -198,12 +213,13 @@ impl Nas {
         if !w.nfs {
             return Err("The TrueNAS does not share it by NFS any more.".into());
         }
-        if w.all_write || w.writers.iter().any(|h| h.eq_ignore_ascii_case(server)) {
+        let named = |all: &[String]| all.iter().any(|h| h.eq_ignore_ascii_case(server));
+        if w.all == Level::Change || named(&w.writers) || (!write && (w.all == Level::Read || named(&w.readers))) {
             return Ok(());
         }
-        w.writers.push(server.to_lowercase());
+        if write { &mut w.writers } else { &mut w.readers }.push(server.to_lowercase());
         // (what else could be put right there is not what was asked for)
-        let all: Vec<Change> = changes(&r, d, &w)?.into_iter().filter(|c| matches!(c, Change::MakeNfs(_) | Change::SetNfs(_) | Change::Grant { .. })).collect();
+        let all: Vec<Change> = changes(&r, d, &w)?.into_iter().filter(|c| matches!(c, Change::MakeNfs(_) | Change::SetNfs(_) | Change::DropNfs(_) | Change::Grant { .. })).collect();
         self.change(&all).await.0
     }
 
@@ -378,6 +394,17 @@ impl Session {
         let smb = self.rows::<Smb>("sharing.smb.query", json!([])).await?;
         let nfs = self.rows::<Nfs>("sharing.nfs.query", json!([])).await?;
         let on = self.rows::<Row>("service.query", json!([])).await?.into_iter().filter(|s| s.state == "RUNNING").map(|s| s.service).collect();
+        // (only good to know, so a TrueNAS that does not tell is no problem)
+        let text = |v: &Value| v.as_str().map(String::from);
+        let mut guests = vec![];
+        for g in self.rows::<Value>("nfs.get_nfs3_clients", json!([])).await.unwrap_or_default() {
+            guests.extend(text(&g["ip"]).map(|ip| (ip, text(&g["export"]).map(|p| p.split_once(':').map_or(p.clone(), |(_, p)| p.into())))));
+        }
+        for g in self.rows::<Value>("nfs.get_nfs4_clients", json!([])).await.unwrap_or_default() {
+            guests.extend(text(&g["info"]["address"]).and_then(|a| crate::core::nas::guest(&a)).map(|ip| (ip, None)));
+        }
+        guests.sort();
+        guests.dedup();
         let users = self.rows::<Row>("user.query", json!([[["local", "=", true]]])).await?;
         let keys = users.iter().find(|u| u.username == user).and_then(|u| u.sshpubkey.clone()).unwrap_or_default();
         let mut people: Vec<Person> = users
@@ -386,7 +413,7 @@ impl Session {
             .filter_map(|u| Some(Person { id: u.id.as_i64()?, group: u.group["bsdgrp_group"].as_str().unwrap_or_default().into(), uid: u.uid, name: u.username }))
             .collect();
         people.sort_by_key(|p| p.name.to_lowercase());
-        Ok(Reading { version, datasets, smb, nfs, on, people, pools, keys })
+        Ok(Reading { version, datasets, smb, nfs, on, people, pools, keys, guests })
     }
 
     /// Makes the NFS shares of these folders again what they were, so that no server loses its
@@ -800,17 +827,22 @@ impl Session {
             }
             return Err(format!("{why} {name} keeps the old number."));
         }
+        let whom = match (user, group) {
+            (Some(u), _) => (Who::Person(number), Who::Person(u.uid)),
+            (None, Some(g)) => (Who::Group(number), Who::Group(g.gid)),
+            _ => return Ok(()),
+        };
+        for path in paths {
+            let acl = self.any_acl(path).await?;
+            let level = acl.level(whom.1);
+            if level == Level::None || acl.is_off() {
+                continue;
+            }
+            self.set_acl(path, &acl, &[(whom.0, level), (whom.1, Level::None)], true).await.map_err(|why| format!("{} still names {old}, because its permissions could not be changed. {why}", path.trim_start_matches("/mnt/")))?;
+        }
         if let Some(u) = user {
             self.call("user.delete", json!([u.id, { "delete_group": true }])).await?;
         } else if let Some(g) = group {
-            for path in paths {
-                let acl = self.any_acl(path).await?;
-                let level = acl.level(Who::Group(g.gid));
-                if level == Level::None || acl.is_off() {
-                    continue;
-                }
-                self.set_acl(path, &acl, &[(Who::Group(number), level), (Who::Group(g.gid), Level::None)], true).await.map_err(|why| format!("{} still names {old}, because its permissions could not be changed. {why}", path.trim_start_matches("/mnt/")))?;
-            }
             self.call("group.delete", json!([g.id, { "delete_users": false }])).await?;
         }
         Ok(())
@@ -939,6 +971,8 @@ mod tests {
 
     fn there(method: &str) -> Value {
         match method {
+            "nfs.get_nfs3_clients" => json!([{ "ip": "192.168.1.8", "export": "192.168.1.8:/mnt/tank/music" }]),
+            "nfs.get_nfs4_clients" => json!([{ "id": "4", "info": { "address": "192.168.1.9:790", "status": "confirmed" }, "states": [] }]),
             "auth.login_ex" => json!({ "response_type": "SUCCESS" }),
             "system.info" => json!({ "version": "TrueNAS-25.10.1" }),
             "pool.dataset.query" => json!([
@@ -964,6 +998,8 @@ mod tests {
                     seen.lock().unwrap().push((method.into(), p.clone()));
                     json!({ "id": 5 })
                 }
+                "pool.dataset.get_quota" if p[1] == "GROUP" => json!([]),
+                "pool.dataset.get_quota" => json!([{ "quota_type": "USER", "id": 4001, "name": null, "used_bytes": 9, "obj_used": 7 }]),
                 "service.control" => json!(33),
                 "core.get_jobs" => {
                     assert_eq!(p, &json!([[["id", "=", 33]]]));
@@ -985,7 +1021,9 @@ mod tests {
         assert_eq!(r.version, "25.10.1");
         assert_eq!(r.datasets.iter().map(|d| (d.name(), d.used, d.locked)).collect::<Vec<_>>(), [("music", 5, false), ("secret", 7, true)]);
         assert_eq!((r.on.len(), r.people.len(), r.people[0].group.as_str()), (1, 1, "media"));
-        let w = Wish { smb: true, nfs: true, network: "192.168.1.0/24".into(), owner: Some((SERVERS.into(), SERVERS.into())), ..Default::default() };
+        assert_eq!(r.guests, [("192.168.1.8".to_string(), Some("/mnt/tank/music".to_string())), ("192.168.1.9".into(), None)]);
+        assert_eq!(nas.files(&["/mnt/tank/music".into()]).await.unwrap(), [Files { number: 4001, dataset: "tank/music".into(), files: 7 }]);
+        let w = Wish { smb: true, nfs: true, all: Level::Read, network: "192.168.1.0/24".into(), owner: Some((SERVERS.into(), SERVERS.into())), ..Default::default() };
         let all = changes(&r, &r.datasets[0], &w).unwrap();
         let (ok, now) = nas.change(&all).await;
         assert_eq!(ok, Ok(()));
@@ -1029,8 +1067,10 @@ mod tests {
         let (ok, r) = nas.set_up_ssh("ssh-ed25519 AAA me\n").await;
         assert_eq!((ok, r.unwrap().pools), (Ok(()), vec!["tank".to_string()]));
         assert_eq!(nas.set_up_ssh("ssh-rsa BBB me").await.0, Ok(()));
-        assert_eq!(nas.allow("/mnt/tank/music/", "Web.lan").await, Ok(()));
-        assert!(nas.allow("/mnt/tank/none", "web.lan").await.is_err());
+        // (reading is open to all there)
+        assert_eq!(nas.allow("/mnt/tank/music/", "Web.lan", false).await, Ok(()));
+        assert_eq!(nas.allow("/mnt/tank/music/", "Web.lan", true).await, Ok(()));
+        assert!(nas.allow("/mnt/tank/none", "web.lan", true).await.is_err());
         assert_eq!(nas.make_dataset("tank/new", "SMB").await.0, Ok(()));
         let done = done.lock().unwrap();
         assert_eq!(done.iter().map(|d| d.0.as_str()).collect::<Vec<_>>(), ["user.update", "service.update", "service.update", "sharing.nfs.create", "filesystem.setacl", "pool.dataset.create"]);
@@ -1255,6 +1295,7 @@ mod tests {
                     groups.retain(|g| json!(g.0) != p[0]);
                     json!(1)
                 }
+                "filesystem.getacl" if dacl.lock().unwrap().is_array() => json!({ "path": p[0], "acltype": "NFS4", "acl": *dacl.lock().unwrap() }),
                 "filesystem.getacl" => json!({ "path": p[0], "acltype": "NFS4", "acl": [{ "tag": "GROUP", "id": 3001, "type": "ALLOW", "perms": { "BASIC": "MODIFY" }, "flags": { "BASIC": "INHERIT" } }] }),
                 "filesystem.setacl" => {
                     *dacl.lock().unwrap() = p[0]["dacl"].clone();
@@ -1278,7 +1319,13 @@ mod tests {
         assert!(nas.deed(&person("alex", ""), &[]).await.0.unwrap_err().contains("Type a password"));
         assert!(nas.deed(&person("media", "pw"), &[]).await.0.unwrap_err().contains("by NFS"));
         assert_eq!(*all.lock().unwrap(), start);
-        assert_eq!(nas.deed(&person("alex", "pw"), &[]).await.0, Ok(()));
+        let Deed::Renumber(alex, _) = person("alex", "pw") else { unreachable!() };
+        let set = |v: Value| *dacl.lock().unwrap() = v;
+        set(json!([{ "tag": "USER", "type": "ALLOW", "perms": { "BASIC": "READ" }, "flags": { "BASIC": "INHERIT" }, "id": 3000 }]));
+        assert_eq!(nas.deed(&Deed::Renumber(alex, vec!["/mnt/tank/music".into()]), &[]).await.0, Ok(()));
+        // what they had directly goes along
+        assert!(dacl.lock().unwrap().as_array().unwrap().iter().any(|e| e["tag"] == "USER" && e["id"] == 4000) && !dacl.lock().unwrap().to_string().contains("3000"));
+        set(Value::Null);
         // still in its group, and nothing of the old one is left
         assert_eq!(*all.lock().unwrap(), (vec![(2, 3002, "media".into()), (99, 4000, "alex".into())], vec![(11, 3001, "family".into(), vec![2, 99]), (12, 4000, "alex".into(), vec![])]));
         let team = Deed::Renumber(Box::new(Deed::Team { group: Join { name: "family".into(), gid: 4001 }, join: vec!["alex".into()], leave: vec![] }), vec!["/mnt/tank/music".into()]);

@@ -12,6 +12,7 @@ use crawlspace::core::appearance::palette;
 use crawlspace::core::create::{demo_places, mac_of};
 use crawlspace::core::icon::{icon_style, ICONS};
 use crawlspace::core::pattern::Pattern;
+use crawlspace::core::rights::{Level, Who};
 use crawlspace::core::machines::{demo, Action, Link, Progress};
 use crawlspace::net::create::Making;
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
@@ -107,8 +108,9 @@ fn people(g: &People, name: &str) {
         g.set_form(f);
         g.set_name(name.into());
     };
-    let levels = |all: Vec<(crawlspace::core::rights::Who, String)>, of: &str| {
-        g.set_levels(ModelRc::new(VecModel::from(all.into_iter().map(|(w, n)| LevelRow { name: n.into(), level: r.acls.get(of).map_or(0, |a| a.level(w) as i32) }).collect::<Vec<_>>())));
+    let levels = |some: Vec<(Option<Who>, String)>, of: &str| {
+        let picked: Vec<_> = some.into_iter().map(|(w, n)| (w, n, w.zip(r.acls.get(of)).map_or(Level::None, |(w, a)| a.level(w)))).collect();
+        g.set_levels(ModelRc::new(VecModel::from(view::levels(&all, "truenas.home.arpa", of, &picked))));
     };
     match name {
         "people-add" => {
@@ -134,10 +136,15 @@ fn people(g: &People, name: &str) {
             form(5, "");
             g.set_picks(picks(&[("tank/archive", "Servers by NFS (media) may read", true), ("tank/photos", "family may read and change", false)]));
             g.set_changed_picks(true);
-            levels(crawlspace::core::accounts::everyone(&all).into_iter().map(|n| (crawlspace::core::rights::Who::Everybody, n)).collect(), "");
+            levels(crawlspace::core::accounts::everyone(&all).into_iter().map(|n| (None, n)).collect(), "");
+        }
+        "people-numbers" => {
+            form(6, "");
+            let files = [("truenas.home.arpa".to_string(), Ok(vec![crawlspace::core::accounts::Files { number: 4000, dataset: "tank/photos".into(), files: 312 }])), ("truenas-2.home.arpa".to_string(), Ok(vec![]))].into();
+            view::numbers(g, &all, &files, &[4000, 4001]);
         }
         "people-rights" => {
-            levels(r.whom("/mnt/tank/videos"), "/mnt/tank/videos");
+            levels(r.whom("/mnt/tank/videos").into_iter().map(|(w, n)| (Some(w), n)).collect(), "/mnt/tank/videos");
             g.set_all_files(true);
             g.set_levels_warning("Servers change files here by NFS as media. Without Read and Change, the apps on them can't.".into());
             g.set_changed_levels(true);
@@ -154,21 +161,30 @@ fn truenas(g: &Shares, name: &str) {
     let row = view::nas_row("truenas.home.arpa", Some(&r), "", false, |d| if d.name() == "videos" { 2 } else { 0 });
     view::nas(g, vec![NasRow { ssh: "Set Up SSH".into(), ..row }]);
     let d = &r.datasets[2];
-    let w = Wish { smb: true, nfs: true, writers: vec!["media-server.home.arpa".into()], network: "192.168.1.0/24".into(), owner: Some(("media".into(), "media".into())), ..Default::default() };
+    let w = Wish { smb: true, nfs: true, writers: vec!["media-server.home.arpa".into()], owner: Some(("media".into(), "media".into())), ..Default::default() };
     let row = |(t, d): (String, String)| ChangeRow { title: t.into(), details: d.into() };
     let mut rows: Vec<ChangeRow> = changes(&r, d, &w).unwrap().iter().map(|c| row(c.text())).collect();
     rows.push(row(("Mount It on media-server".into(), "At /mnt/audio, read and change, now and at each start".into())));
     g.set_changes(ModelRc::new(VecModel::from(rows)));
     g.set_smb(true);
     g.set_nfs(true);
-    g.set_network(w.network.as_str().into());
+    g.set_network("192.168.1.0/24".into());
     g.set_new_network(true);
     g.set_owners(view::strings(["Automatic (servers)", "The User on the Server", "alex", "media"].into_iter()));
     g.set_owner(3);
-    let server = |n: &str, d: &str, how| MountRow { name: n.into(), details: d.into(), how };
+    let server = |n: &str, d: &str, how| MountRow { name: n.into(), details: d.into(), how, other: false };
     g.set_servers(ModelRc::new(VecModel::from(vec![server("media-server", "VM 101 on pve", 2), server("web", "Not checked, so Crawlspace does not know what it mounts", 0)])));
     if name == "shares-open" {
         g.set_opened("truenas.home.arpa/tank/audio".into());
+    }
+    if name == "shares-closing" {
+        g.set_opened("truenas.home.arpa/tank/audio".into());
+        g.set_closing("Mounted now on media-server. What you pick below for them stays allowed. Not checked: web. If one of them uses it, pick that below, or it loses it. Also connected to this TrueNAS: 192.168.1.77. If it uses this dataset, pick that below, too.".into());
+        let strange = MountRow { other: true, ..server("192.168.1.77", "Connected to this TrueNAS by NFS now, but Crawlspace can't see what it uses", 0) };
+        g.set_servers(ModelRc::new(VecModel::from(g.get_servers().iter().chain([strange]).collect::<Vec<_>>())));
+        let d = &r.datasets[4];
+        let w = Wish { all: Default::default(), readers: vec!["web.home.arpa".into()], ..Wish::of(&r, d) };
+        g.set_changes(ModelRc::new(VecModel::from(changes(&r, d, &w).unwrap().iter().map(|c| row(c.text())).collect::<Vec<_>>())));
     }
     if name == "shares-found" {
         g.set_opened("truenas.home.arpa/tank/audio".into());
@@ -312,6 +328,7 @@ fn main() {
             ("shares", 7, &hosts, "", 0, 1040, 760),
             ("shares-open", 7, &hosts, "", 0, 1040, 1100),
             ("shares-found", 7, &hosts, "", 0, 1040, 760),
+            ("shares-closing", 7, &hosts, "", 0, 1040, 1000),
             ("shares-add", 7, &hosts, "", 0, 780, 480),
             ("shares-none", 7, &hosts, "", 0, 1040, 480),
             ("people", 8, &hosts, "", 0, 1040, 900),
@@ -319,7 +336,8 @@ fn main() {
             ("people-person", 8, &hosts, "", 0, 1040, 600),
             ("people-group", 8, &hosts, "", 0, 1040, 600),
             ("people-rights", 8, &hosts, "", 0, 1040, 760),
-            ("people-reset", 8, &hosts, "", 0, 1040, 900),
+            ("people-reset", 8, &hosts, "", 0, 1040, 1100),
+            ("people-numbers", 8, &hosts, "", 0, 1040, 760),
             ("updates", 9, &hosts, "", 0, 1040, 760),
             ("new-machine", 0, &hosts, "", 0, 1040, 1650),
             ("new-machine-small", 0, &hosts, "", 0, 780, 600),

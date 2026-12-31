@@ -1,5 +1,5 @@
 //! Who may do what in the datasets of a TrueNAS: its access lists, of both kinds, read as three
-//! levels for each group, and changed for one group at a time.
+//! levels for each person and group, and changed for one of them at a time.
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -28,6 +28,8 @@ impl Level {
 /// Whom an entry is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Who {
+    /// By its number on the system (uid). What its groups may do comes on top.
+    Person(i64),
     /// By its number on the system (gid).
     Group(i64),
     Everybody,
@@ -88,6 +90,9 @@ impl Acl {
         match who {
             Who::Everybody => tag == "everyone@" || tag == "OTHER",
             Who::Group(g) => tag == "GROUP" && e["id"].as_i64() == Some(g) || self.gid == Some(g) && (tag == "group@" || tag == "GROUP_OBJ"),
+            // (whoever owns the dataset has an entry without a name)
+            Who::Person(u) if self.uid == Some(u) && (tag == "owner@" || tag == "USER_OBJ") => true,
+            Who::Person(u) => tag == "USER" && e["id"].as_i64() == Some(u),
             // (their own entry; of the older kind, the owner has no other)
             Who::Servers(u, _) if !self.is_nfs4() && self.uid == Some(u) => tag == "USER_OBJ",
             Who::Servers(u, _) => tag == "USER" && e["id"].as_i64() == Some(u),
@@ -132,6 +137,8 @@ impl Acl {
         let (servers, others): (Vec<_>, Vec<_>) = new.iter().copied().partition(|(w, _)| matches!(w, Who::Servers(..)));
         let mut now = Acl { acl: Some(self.set(&others)), ..self.clone() };
         for (who, level) in servers {
+            // (a person can be that user, too)
+            let level = others.iter().filter(|(w, _)| matches!((w, who), (Who::Person(a), Who::Servers(b, _)) if *a == b)).map(|o| o.1).fold(level, Level::max);
             if now.level(who) != level {
                 now.acl = Some(now.set(&[(who, level)]));
             }
@@ -147,6 +154,12 @@ impl Acl {
             ["USER_OBJ", "GROUP_OBJ", "OTHER"].map(|t| (t, t != "OTHER")).map(|(t, on)| json!({ "tag": t, "default": false, "perms": { "READ": on, "WRITE": on, "EXECUTE": on }, "id": null })).to_vec()
         };
         Acl { acltype: self.acltype.clone(), uid: Some(0), gid: Some(0), acl: Some(start) }.with(new)
+    }
+
+    /// The entry of a person counts alone, without what the groups may do: so it is in the older
+    /// kind.
+    pub fn alone(&self, uid: i64) -> bool {
+        self.acltype == "POSIX1E" && self.entries().iter().any(|e| e["default"] != true && self.about(e, Who::Person(uid)))
     }
 
     /// The dataset has no list at all: that is turned off there.
@@ -167,7 +180,7 @@ impl Acl {
         if self.is_nfs4() {
             for (who, level) in new {
                 let at = all.iter().position(|e| self.about(e, *who)).unwrap_or(all.len());
-                let special = all.iter().any(|e| self.about(e, *who) && e["tag"] == "group@");
+                let special = all.iter().any(|e| self.about(e, *who) && (e["tag"] == "group@" || e["tag"] == "owner@"));
                 all.retain(|e| !self.about(e, *who));
                 if *level == Level::None {
                     continue;
@@ -176,7 +189,8 @@ impl Acl {
                     Who::Everybody => ("everyone@", Value::Null),
                     Who::Group(_) if special => ("group@", Value::Null),
                     Who::Group(g) => ("GROUP", json!(g)),
-                    Who::Servers(u, _) => ("USER", json!(u)),
+                    Who::Person(_) if special => ("owner@", Value::Null),
+                    Who::Person(u) | Who::Servers(u, _) => ("USER", json!(u)),
                 };
                 let perms = if *level == Level::Change { "MODIFY" } else { "READ" };
                 all.insert(at.min(all.len()), json!({ "tag": tag, "type": "ALLOW", "perms": { "BASIC": perms }, "flags": { "BASIC": "INHERIT" }, "id": id }));
@@ -191,19 +205,19 @@ impl Acl {
         }
         for (who, level) in new {
             let perms = json!({ "READ": *level != Level::None, "WRITE": *level == Level::Change, "EXECUTE": *level != Level::None });
-            let owner = matches!(who, Who::Group(g) if self.gid == Some(*g)) || matches!(who, Who::Servers(u, _) if self.uid == Some(*u));
+            let owner = matches!(who, Who::Group(g) if self.gid == Some(*g)) || matches!(who, Who::Person(u) | Who::Servers(u, _) if self.uid == Some(*u));
             for default in [false, true] {
                 let tag = match who {
                     Who::Everybody => "OTHER",
                     Who::Group(_) if owner => "GROUP_OBJ",
                     Who::Group(_) => "GROUP",
-                    Who::Servers(..) if owner => "USER_OBJ",
-                    Who::Servers(..) => "USER",
+                    Who::Person(_) | Who::Servers(..) if owner => "USER_OBJ",
+                    Who::Person(_) | Who::Servers(..) => "USER",
                 };
                 all.retain(|e| !(e["default"] == default && self.about(e, *who)));
                 if !["GROUP", "USER"].contains(&tag) || *level != Level::None {
                     let id = match who {
-                        Who::Group(n) | Who::Servers(n, _) if !owner => json!(n),
+                        Who::Group(n) | Who::Person(n) | Who::Servers(n, _) if !owner => json!(n),
                         _ => Value::Null,
                     };
                     all.push(json!({ "tag": tag, "default": default, "perms": perms, "id": id }));
@@ -314,6 +328,7 @@ impl Rights {
     /// Whom the user can pick a level for in a dataset. (Root may do everything anyway.)
     pub fn whom(&self, path: &str) -> Vec<(Who, String)> {
         let mut all: Vec<(Who, String)> = self.servers_of(path).filter_map(|s| Some((s.who().filter(|w| !matches!(w, Who::Servers(0, _)))?, s.name()))).collect();
+        all.extend(self.members.iter().filter(|m| m.smb && !m.admin).map(|m| (Who::Person(m.uid), m.name.clone())));
         all.extend(self.groups.iter().map(|g| (Who::Group(g.gid), g.name.clone())));
         all.push((Who::Group(SMB_USERS), super::accounts::EVERY_SMB.into()));
         all.push((Who::Everybody, super::accounts::EVERYBODY.into()));
@@ -442,6 +457,31 @@ mod tests {
     }
 
     #[test]
+    fn a_person_has_an_entry_of_their_own() {
+        let alex = Who::Person(3101);
+        for kind in ["NFS4", "POSIX1E"] {
+            let empty = Acl { acltype: kind.into(), uid: Some(0), gid: Some(0), acl: Some(vec![]) };
+            let with = |a: &Acl, l: &[(Who, Level)]| Acl { acl: Some(a.with(l)), ..a.clone() };
+            let start = Acl { acl: Some(empty.fresh(&[(alex, Level::Read), (Who::Group(3101), Level::None)])), ..empty.clone() };
+            assert_eq!((start.level(alex), start.level(Who::Person(3102)), start.level(Who::Everybody)), (Level::Read, Level::None, Level::None));
+            assert!(start.entries().iter().any(|e| e["tag"] == "USER" && e["id"] == 3101));
+            // a group is another matter, and only the older kind looks no further
+            let more = with(&start, &[(Who::Group(3001), Level::Change)]);
+            assert_eq!((more.level(alex), more.alone(3101)), (Level::Read, kind == "POSIX1E"));
+            let none = with(&more, &[(alex, Level::None)]);
+            assert_eq!((none.level(alex), none.alone(3101), none.level(Who::Group(3001))), (Level::None, false, Level::Change));
+            // servers that are this person by NFS take nothing from them
+            let both = with(&start, &[(alex, Level::Change), (Who::Servers(3101, 3101), Level::Read)]);
+            assert_eq!(both.level(alex), Level::Change);
+            // whoever owns the dataset has it by that, and loses it by that
+            let own = Acl { uid: Some(3101), ..start.clone() };
+            assert_eq!(own.level(alex), Level::Change);
+            assert_eq!(with(&own, &[(alex, Level::Read)]).level(alex), Level::Read);
+            assert_eq!(with(&own, &[(alex, Level::None)]).level(alex), Level::None);
+        }
+    }
+
+    #[test]
     fn servers_by_nfs_count_as_one_user_and_one_group() {
         let media = Who::Servers(3102, 3103);
         let start = |kind: &str, e: Vec<Value>| Acl { acltype: kind.into(), uid: Some(0), gid: Some(0), acl: Some(e) };
@@ -510,7 +550,7 @@ mod tests {
         let r = demo();
         assert_eq!(r.summary("/mnt/tank/videos"), "Servers by NFS (media) may read and change, family may read and change, guests may read");
         assert_eq!(r.summary("/mnt/tank/apps"), "Only its owner and admins");
-        assert_eq!((r.whom("/mnt/tank/apps").len(), r.whom("/mnt/tank/videos").len()), (4, 5));
+        assert_eq!((r.whom("/mnt/tank/apps").len(), r.whom("/mnt/tank/videos").len()), (6, 7));
         assert_eq!(name_problem(&r, "kim"), None);
         for bad in ["", "Kim", "a b", "1x", "alex", "family", "@x"] {
             assert!(name_problem(&r, bad).is_some(), "{bad}");

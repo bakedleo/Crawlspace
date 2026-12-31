@@ -7,7 +7,7 @@ A Windows tray app that looks after the virtual machines on your Proxmox servers
 - See the machines of one or more Proxmox servers, and start, shut down, restart or force them to stop
 - Open an SSH session in PowerShell with one click
 - Share the datasets of a TrueNAS (25.04 or later) by SMB and NFS, and mount them on the Ubuntu servers you pick
-- Look after the users and groups of the TrueNAS, and what each group may do in a dataset
+- Look after the users and groups of the TrueNAS, and what each person and group may do in a dataset
 - Set up SSH on the TrueNAS and open it with one click
 - Open Remote Desktop to a Windows machine with one click
 - Create an SSH key for the PC and put it on a server, where your user can then also use sudo without a password

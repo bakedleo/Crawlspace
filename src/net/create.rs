@@ -211,15 +211,18 @@ async fn run(m: &mut Making, step: Step, client: &Client, shell: &Arc<dyn Ssh>, 
             let target = target(&plan)?;
             m.no_shares.clear();
             for s in &plan.shares {
-                // (of a TrueNAS that is connected here, the machine gets the right to change files)
-                let known = nas.iter().find(|n| n.host().eq_ignore_ascii_case(&s.server)).filter(|_| !s.read_only);
-                if let Some(Err(why)) = match known {
-                    Some(n) => Some(n.allow(&s.path, &plan.dns).await),
+                // (a TrueNAS that is connected here has to let the machine in first)
+                let known = nas.iter().find(|n| n.host().eq_ignore_ascii_case(&s.server));
+                let not_let_in = match known {
+                    Some(n) => n.allow(&s.path, &plan.dns, !s.read_only).await.err(),
                     None => None,
-                } {
-                    m.no_shares.push(format!("{}: This machine may only read it. {why}", s.name));
+                };
+                let mounted = mount(shell, &target, s).await;
+                // (a share that was made in another way may let it read all the same)
+                if let Some(why) = not_let_in.filter(|_| !s.read_only || mounted.is_err()) {
+                    m.no_shares.push(format!("{}: The TrueNAS did not let this machine {} it. {why}", s.name, if s.read_only { "read" } else { "change" }));
                 }
-                if let Err(why) = mount(shell, &target, s).await {
+                if let Err(why) = mounted {
                     m.no_shares.push(format!("{}: {why}", s.name));
                 }
             }

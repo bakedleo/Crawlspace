@@ -1,7 +1,7 @@
 //! The page of the people and groups, the same on all TrueNAS servers.
 
 use super::*;
-use crate::{LevelRow, People, PickRow};
+use crate::{People, PickRow};
 use crawlspace::core::accounts::{self, Account, All};
 use crawlspace::core::rights::{Level, Member, Rights, Who};
 use crawlspace::net::nas::{Deed, Join};
@@ -20,6 +20,8 @@ pub struct State {
     /// levels are also for the reset, which has only names.
     open: (String, String),
     picked: Vec<(Option<Who>, String, Level)>,
+    /// Whose files there are on each TrueNAS, for the numbers of deleted ones, and why not.
+    files: BTreeMap<String, Result<Vec<accounts::Files>, String>>,
     /// Which of the people or groups were on when the page was opened.
     before: Vec<bool>,
 }
@@ -34,6 +36,8 @@ struct Work {
 
 /// The page that resets permissions (People.form).
 const RESET: i32 = 5;
+/// The one with the numbers of deleted people and groups.
+const NUMBERS: i32 = 6;
 
 impl State {
     pub fn is_busy(&self) -> bool {
@@ -43,6 +47,7 @@ impl State {
 
 pub enum Done {
     Read(String, Result<Box<Rights>, String>),
+    Files(String, Result<Vec<accounts::Files>, String>),
     /// What was done on this server or why not, and what there is now.
     Did(String, Result<(), String>, Option<Box<Rights>>),
 }
@@ -60,6 +65,8 @@ pub enum Click {
     Renumber,
     DropMember(String),
     DropGroup(String),
+    /// Lets a number be given again.
+    Free(i32),
     CloseNotice,
 }
 
@@ -72,6 +79,7 @@ pub fn wire(w: &MainWindow) {
     g.on_start(move |f, name| send(Click::Start(f, name.into())));
     g.on_save(move || send(Click::Save));
     g.on_renumber(move || send(Click::Renumber));
+    g.on_free(move |n| send(Click::Free(n)));
     g.on_reset(move || send(Click::Reset));
     g.on_drop_member(move |name| send(Click::DropMember(name.into())));
     g.on_drop_group(move |name| send(Click::DropGroup(name.into())));
@@ -140,7 +148,12 @@ impl App {
             g.set_opened(open.into());
         }
         view::people(&g, &p.all);
-        let rows: Vec<LevelRow> = p.picked.iter().map(|(_, n, l)| LevelRow { name: n.as_str().into(), level: *l as i32 }).collect();
+        let gone = accounts::gone(&p.all, self.given());
+        g.set_gone(gone.len() as i32);
+        if g.get_form() == NUMBERS {
+            view::numbers(&g, &p.all, &p.files, &gone);
+        }
+        let rows = view::levels(&p.all, &p.open.0, &p.open.1, &p.picked);
         if !g.get_levels().iter().eq(rows.iter().cloned()) {
             g.set_levels(ModelRc::new(VecModel::from(rows)));
         }
@@ -148,6 +161,28 @@ impl App {
         let picked: Vec<(Who, Level)> = p.picked.iter().filter_map(|(w, _, l)| Some(((*w)?, *l))).collect();
         g.set_levels_warning(r.and_then(|r| r.warning(&p.open.1, &picked)).unwrap_or_default().into());
         g.set_changed_levels(r.and_then(|r| r.acls.get(&p.open.1)).is_some_and(|a| picked.iter().any(|(w, l)| a.level(*w) != *l)));
+    }
+
+    fn given(&self) -> accounts::Given<'_> {
+        accounts::Given { last_person: self.settings.last_number, last_group: self.settings.last_group, freed: &self.settings.freed }
+    }
+
+    /// Asks every TrueNAS whose files it has.
+    fn count_files(&mut self) {
+        self.people.files.clear();
+        for on in self.people.all.keys().cloned().collect::<Vec<_>>() {
+            if self.demo {
+                let some = accounts::Files { number: accounts::FIRST, dataset: "tank/photos".into(), files: 312 };
+                self.people.files.insert(on.clone(), Ok(if on == "truenas.home.arpa" { vec![some] } else { vec![] }));
+                continue;
+            }
+            let paths = self.paths(&on);
+            let Some(client) = self.nas.list.get(&on).map(|o| o.client.clone()) else { continue };
+            self.rt.spawn(async move {
+                let r = client.files(&paths).await;
+                push(Cmd::People(Done::Files(on, r)));
+            });
+        }
     }
 
     fn open_rights(&mut self, key: String) {
@@ -205,6 +240,9 @@ impl App {
                         }
                     }
                 }
+            }
+            Done::Files(on, r) => {
+                self.people.files.insert(on, r);
             }
             Done::Did(on, done, r) => {
                 if let Some(r) = r {
@@ -267,7 +305,7 @@ impl App {
                 let Some(acl) = self.people.all.get(&on).and_then(|r| r.acls.get(&path)) else { return };
                 let picked: Vec<(Who, Level)> = self.people.picked.iter().filter_map(|(w, _, l)| Some(((*w)?, *l))).collect();
                 let changed = picked.iter().any(|(w, l)| acl.level(*w) != *l);
-                // (the servers always, so that they keep theirs when the groups change)
+                // (the servers always, so that they keep theirs when others change)
                 let new: Vec<(Who, Level)> = picked.into_iter().filter(|(w, l)| acl.level(*w) != *l || matches!(w, Who::Servers(..))).collect();
                 let all = self.main.as_ref().is_some_and(|w| w.global::<People>().get_all_files());
                 // (also without a change: files from before may not have these permissions yet)
@@ -284,6 +322,13 @@ impl App {
                 }
             }
             Click::Reset => self.reset_rights(),
+            Click::Free(n) => {
+                if accounts::gone(&self.people.all, self.given()).contains(&(n as i64)) {
+                    self.settings.freed.push(n as i64);
+                    self.save();
+                }
+                self.show_people();
+            }
             Click::Save => self.save_account(false),
             Click::Renumber => self.save_account(true),
             Click::DropMember(name) => {
@@ -307,6 +352,9 @@ impl App {
     }
 
     fn start_form(&mut self, form: i32, name: &str) {
+        if form == NUMBERS {
+            self.count_files();
+        }
         let Some(w) = &self.main else { return };
         let g = w.global::<People>();
         let all = &self.people.all;
@@ -383,7 +431,7 @@ impl App {
         if problem.is_some() {
             return;
         }
-        let number = accounts::next_number(all, self.settings.last_number);
+        let number = accounts::next_number(all, self.given(), form == 1 || form == 3);
         let now = if form == 3 { &people } else { &groups }.iter().find(|a| a.name == name && !new);
         if !new && now.is_none() {
             return;
@@ -423,8 +471,10 @@ impl App {
             said += &format!(" It is still missing on {}. Save it with the password to make it there too.", left_out.join(" and "));
         }
         if new || renumber {
-            // (never given again, even when this one is deleted: files keep the number)
-            self.settings.last_number = number;
+            // (not given again when this one is deleted, until the user says so: files keep the number)
+            let last = if form == 1 || form == 3 { &mut self.settings.last_number } else { &mut self.settings.last_group };
+            *last = number.max(*last);
+            self.settings.freed.retain(|n| *n != number);
             self.save();
         }
         self.do_deeds(deeds, said);
