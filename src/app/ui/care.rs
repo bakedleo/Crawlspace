@@ -86,6 +86,7 @@ impl App {
             _ if waiting => (1, "Waiting…"),
             _ if !c.problem.is_empty() => (2, "Problem"),
             (_, None) => (3, "Not checked"),
+            (_, Some(r)) if r.upgrading => (1, "Upgrading"),
             (_, Some(r)) if r.updates.is_none() => (2, "Problem"),
             (_, Some(r)) if r.updates > Some(0) => (1, "Updates"),
             (_, Some(r)) if r.restart => (1, "Restart"),
@@ -134,6 +135,8 @@ impl App {
             checked: report.is_some(),
             own: s.id == OWN,
             action: if updates > Some(0) { "Update Now" } else if report.is_some_and(|r| r.restart) { "Restart" } else { "" }.into(),
+            next: report.map(|r| r.next.as_str()).unwrap_or_default().into(),
+            about_next: report.map(|r| r.about_next((s.id != OWN).then_some(!self.settings.no_snapshots))).unwrap_or_default().into(),
             shares: ModelRc::new(VecModel::from(report.map(|r| r.mounts.iter().map(share).collect::<Vec<_>>()).unwrap_or_default())),
             differences: ModelRc::new(VecModel::from(report.map(list).unwrap_or_default())),
             fstab: report.map(|r| r.fstab.as_str()).unwrap_or_default().into(),
@@ -178,6 +181,7 @@ impl App {
             fstab: care.report.as_ref().map(|r| r.fstab.clone()).unwrap_or_default(),
             machine,
             snapshot: !self.settings.no_snapshots,
+            mounted: care.report.iter().flat_map(|r| &r.mounts).filter(|m| m.state == MountState::Mounted).map(|m| m.target.clone()).collect(),
             ssh: Arc::new(sys::WindowsSsh),
         };
         self.rt.spawn(async move {
@@ -252,6 +256,12 @@ impl App {
             ServerClick::Act(id, vmid) => {
                 let updates = self.target(&id, vmid).and_then(|t| self.care.get(&t)?.report.as_ref()?.updates);
                 self.start_job(&id, vmid, if updates > Some(0) { Job::Update } else { Job::Restart });
+            }
+            ServerClick::Upgrade(id, vmid) => {
+                let next = self.target(&id, vmid).and_then(|t| self.care.get(&t)?.report.as_ref().map(|r| r.next.clone())).unwrap_or_default();
+                if !next.is_empty() {
+                    self.start_job(&id, vmid, Job::Upgrade(next));
+                }
             }
             ServerClick::Share(id, vmid, target, action) => {
                 let job = match action.as_str() {
@@ -387,6 +397,7 @@ pub enum ServerClick {
     CheckAll,
     UpdateAll,
     Act(String, u32),
+    Upgrade(String, u32),
     Share(String, u32, String, String),
     Apply(String, u32, i32),
     Mount(String, u32),
@@ -403,6 +414,7 @@ pub fn wire(w: &MainWindow) {
     g.on_check_all(move || send(ServerClick::CheckAll));
     g.on_update_all(move || send(ServerClick::UpdateAll));
     g.on_act(move |id, vmid| send(ServerClick::Act(id.into(), vmid as u32)));
+    g.on_upgrade(move |id, vmid| send(ServerClick::Upgrade(id.into(), vmid as u32)));
     g.on_share(move |id, vmid, t, a| send(ServerClick::Share(id.into(), vmid as u32, t.into(), a.into())));
     g.on_apply(move |id, vmid, i| send(ServerClick::Apply(id.into(), vmid as u32, i)));
     g.on_mount(move |id, vmid| send(ServerClick::Mount(id.into(), vmid as u32)));

@@ -46,6 +46,10 @@ pub struct Report {
     pub ubuntu: bool,
     /// None if apt could not tell.
     pub updates: Option<u32>,
+    /// The next release for the long term, such as "26.04.1 LTS", if Ubuntu offers it already.
+    pub next: String,
+    /// It is on its way there now.
+    pub upgrading: bool,
     pub security: u32,
     /// The package lists could not be fetched, so there may be more.
     pub stale: bool,
@@ -79,7 +83,10 @@ export LC_ALL=C DEBIAN_FRONTEND=noninteractive
 . /etc/os-release
 echo "system=$PRETTY_NAME"; echo "id=$ID"
 has() { [ "$(dpkg-query -W -f '${db:Status-Status}' "$1" 2>/dev/null)" = installed ]; }
-if command -v apt-get >/dev/null; then
+if systemctl is-active -q crawlspace-upgrade; then
+  # (asking apt now could stop it)
+  echo upgrading=1
+elif command -v apt-get >/dev/null; then
   # (without that mode apt is content when nothing could be fetched)
   timeout 300 apt-get -q -o DPkg::Lock::Timeout=120 -o APT::Update::Error-Mode=any update >/dev/null 2>&1 || echo stale=1
   if list=$(apt-get -s --with-new-pkgs upgrade 2>/dev/null); then
@@ -90,6 +97,7 @@ if command -v apt-get >/dev/null; then
   has nfs-common && echo nfs=1
   has qemu-guest-agent && echo agent=1
   for p in @PACKAGES@; do has "$p" || echo "missing=$p"; done
+  command -v do-release-upgrade >/dev/null && timeout 60 do-release-upgrade -c 2>/dev/null | sed -n "s/^New release '\(.* LTS\)' available.*/next=\1/p"
 fi
 systemd-detect-virt -q --vm && echo vm=1
 [ -e /var/run/reboot-required ] && echo restart=1
@@ -126,6 +134,8 @@ pub fn read_report(text: &str) -> Option<Report> {
             "id" => r.ubuntu = v == "ubuntu",
             "updates" => r.updates = v.parse().ok(),
             "security" => r.security = v.parse().unwrap_or(0),
+            "next" => r.next = v.chars().filter(|c| c.is_ascii_alphanumeric() || " .".contains(*c)).take(30).collect(),
+            "upgrading" => r.upgrading = true,
             "stale" => r.stale = true,
             "restart" => r.restart = true,
             "zone" => r.zone = v.into(),
@@ -155,7 +165,7 @@ pub fn read_report(text: &str) -> Option<Report> {
 impl Report {
     pub fn differences(&self, s: &Setup) -> Vec<Difference> {
         let mut d = vec![];
-        if !self.ubuntu {
+        if !self.ubuntu || self.upgrading {
             return d;
         }
         if self.virtual_machine && !self.agent {
@@ -180,8 +190,21 @@ impl Report {
         d
     }
 
+    /// What the button for the next release does. `snapshot`: None if it is not on Proxmox.
+    pub fn about_next(&self, snapshot: Option<bool>) -> String {
+        let first = match snapshot {
+            Some(true) => "First a snapshot, then all updates.",
+            Some(false) => "There will be no snapshot, because that is turned off. All updates come first.",
+            None => "It is not on Proxmox, so there will be no snapshot: make a backup first. All updates come first.",
+        };
+        format!("{first} It takes up to an hour and ends with a restart. Settings files that somebody changed stay, and programs that are not from Ubuntu may need attention afterwards")
+    }
+
     /// The line under the server's name.
     pub fn about(&self) -> String {
+        if self.upgrading {
+            return "The upgrade to a new release is running. Don't turn it off".into();
+        }
         let mut parts = vec![match (self.updates, self.security) {
             (None, _) => "The updates could not be listed. Open SSH and run sudo apt upgrade to see why".to_string(),
             (Some(0), _) => "Up to date".into(),
@@ -249,18 +272,71 @@ pub const UPDATE_RUNS: i32 = 40;
 
 /// Installs all updates. systemd runs them, so that they also end well when the connection or
 /// the PC goes away in between.
-pub fn update_script() -> String {
+/// `full`: also those that remove another package, which the next release asks for.
+pub fn update_script(full: bool) -> String {
     r#"{
 systemctl is-active -q crawlspace-update && exit 40
 systemd-run -q --unit=crawlspace-update --collect --wait --setenv=DEBIAN_FRONTEND=noninteractive /bin/sh -c '
   apt="apt-get -q -y -o DPkg::Lock::Timeout=900 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
-  $apt update && $apt --with-new-pkgs upgrade'
+  $apt update && $apt @HOW@'
 r=$?
 [ $r = 0 ] || journalctl -q -u crawlspace-update -n 25 -o cat --no-pager >&2
 exit $r
 } </dev/null
 "#
-    .into()
+    .replace("@HOW@", if full { "dist-upgrade" } else { "--with-new-pkgs upgrade" })
+}
+
+/// Starts Ubuntu's own upgrade to the next release and comes back at once. How it ended is in a
+/// file, as the connection can drop meanwhile. (needrestart would restart it halfway.)
+pub const UPGRADE: &str = r#"{
+systemctl is-active -q crawlspace-upgrade && exit 0
+systemctl is-active -q crawlspace-update && exit 40
+command -v do-release-upgrade >/dev/null || exit 41
+rm -f /var/lib/crawlspace-upgrade
+systemd-run -q --unit=crawlspace-upgrade --collect --setenv=HOME=/root --setenv=LC_ALL=C.UTF-8 --setenv=DEBIAN_FRONTEND=noninteractive --setenv=NEEDRESTART_SUSPEND=1 /bin/sh -c '
+  do-release-upgrade -f DistUpgradeViewNonInteractive -m server >/var/log/crawlspace-upgrade.log 2>&1
+  echo $? >/var/lib/crawlspace-upgrade' || exit 1
+} </dev/null
+"#;
+
+/// How far it is, and which release this is.
+pub const UPGRADE_STATE: &str = r#"{
+. /etc/os-release; echo "release=$VERSION_ID"
+if systemctl is-active -q crawlspace-upgrade; then echo state=on
+elif [ -e /var/lib/crawlspace-upgrade ]; then echo "state=$(cat /var/lib/crawlspace-upgrade)"
+else echo state=gone; fi
+[ -e /var/run/reboot-required ] && echo restart=1
+echo "error=$(grep -h ' ERROR ' /var/log/dist-upgrade/main.log 2>/dev/null | tail -n 1 | cut -c1-300)"
+echo end=1
+} </dev/null
+"#;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Upgrade {
+    pub release: String,
+    pub running: bool,
+    /// How it ended. None: it did not say.
+    pub code: Option<i32>,
+    pub restart: bool,
+    pub error: String,
+}
+
+pub fn read_upgrade(text: &str) -> Option<Upgrade> {
+    let mut u = Upgrade::default();
+    let mut whole = false;
+    for (k, v) in text.lines().filter_map(|l| l.split_once('=')) {
+        match k {
+            "release" => u.release = v.trim().into(),
+            "state" => (u.running, u.code) = (v == "on", v.trim().parse().ok()),
+            "restart" => u.restart = true,
+            // ("2026-12-31 10:00:00,123 ERROR what is wrong")
+            "error" => u.error = v.split_once(" ERROR ").map_or("", |e| e.1).trim().trim_matches('\'').into(),
+            "end" => whole = true,
+            _ => {}
+        }
+    }
+    whole.then_some(u)
 }
 
 // ---------------------------------------------------------------- fstab
@@ -436,6 +512,7 @@ pub fn why(code: Option<i32>) -> &'static str {
     match code {
         Some(255) | None => "The server does not answer over SSH.",
         Some(UPDATE_RUNS) => "An update is running on this server already.",
+        Some(41) => "Ubuntu's own program for this is not on the server. Install ubuntu-release-upgrader-core and try again.",
         Some(30) => "The file /etc/fstab changed in the meantime. Press Check Now and try again.",
         Some(31) => "The new /etc/fstab has a mistake, so nothing was changed.",
         Some(32) => "The NAS did not give this share. Check the path, and that the NAS allows this server. Nothing else was changed.",

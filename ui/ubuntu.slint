@@ -12,6 +12,8 @@ export struct ServerRow {
     busy: bool, checked: bool, own: bool,
     // "Update Now", "Restart" or ""
     action: string,
+    // the newer release that Ubuntu offers, or ""
+    next: string, about-next: string,
     shares: [ShareRow], differences: [DifferenceRow], fstab: string,
 }
 
@@ -33,6 +35,7 @@ export global Servers {
     callback check-all();
     callback update-all();
     callback act(string, int);
+    callback upgrade(string, int);
     callback share(string, int, string, string);
     callback apply(string, int, int);
     callback mount(string, int);
@@ -55,6 +58,16 @@ component ServerPage inherits Page {
         bad: root.r.problem != "";
         Mid { Button { text: "Check Now"; accessible-label: "Check " + root.r.name; enabled: !root.r.busy; clicked => { Servers.check(root.r.host, root.r.vmid); } } }
         if root.r.action != "": Mid { Button { text: root.r.action; accessible-label: root.r.action + " " + root.r.name; primary: true; enabled: !root.r.busy; clicked => { Servers.act(root.r.host, root.r.vmid); } } }
+    }
+    if root.r.next != "": AskRow {
+        icon: Ic.server;
+        name: "Ubuntu " + root.r.next;
+        about: root.r.about-next + ".";
+        action: "Upgrade";
+        label: "Upgrade " + root.r.name;
+        question: "Upgrade " + root.r.name + " to Ubuntu " + root.r.next + " now? What it runs stops for up to an hour.";
+        ready: !root.r.busy;
+        act => { Servers.upgrade(root.r.host, root.r.vmid); }
     }
     if root.r.checked: Gap { }
     if root.r.checked: Heading { text: "Standard Setup"; hint: root.r.differences.length == 0 ? "It has the whole standard setup" : "What differs here. Nothing changes until you press Apply"; }

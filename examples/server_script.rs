@@ -11,7 +11,7 @@ fn main() {
     let report = |file: &str| read_report(&std::fs::read_to_string(file).unwrap()).expect("not a whole answer");
     let script = match a[..] {
         ["check"] => check_script(&setup.packages),
-        ["update"] => update_script(),
+        ["update"] => update_script(false),
         ["show", file] => format!("{:#?}\n{:?}\n", report(file), report(file).differences(&setup)),
         ["apply", file, n] => report(file).differences(&setup)[n.parse::<usize>().unwrap()].script(&setup),
         ["mount", target] => mount_script(target),

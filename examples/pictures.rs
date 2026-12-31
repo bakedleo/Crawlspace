@@ -87,7 +87,7 @@ fn servers(g: &Servers) {
     ];
     let differences = vec![DifferenceRow { title: "Time zone".into(), change: "Etc/UTC becomes Europe/Amsterdam".into() }];
     g.set_rows(ModelRc::new(VecModel::from(vec![
-        ServerRow { shares: ModelRc::new(VecModel::from(shares)), differences: ModelRc::new(VecModel::from(differences)), ..row(101, "media-server", "Ubuntu 26.04 LTS. 12 updates, 3 of them for security. Checked 21:05", 1, "Updates", "Update Now") },
+        ServerRow { shares: ModelRc::new(VecModel::from(shares)), differences: ModelRc::new(VecModel::from(differences)), next: "26.04.1 LTS".into(), about_next: "First a snapshot, then all updates. It takes up to an hour and ends with a restart. Settings files that somebody changed stay, and programs that are not from Ubuntu may need attention afterwards".into(), ..row(101, "media-server", "Ubuntu 24.04.3 LTS. 12 updates, 3 of them for security. Checked 21:05", 1, "Updates", "Update Now") },
         row(102, "web", "Ubuntu 24.04.3 LTS. No updates. Checked 21:05", 0, "Up to date", ""),
         ServerRow { own: true, checked: false, ..row(0, "garage-pi", "alex@garage-pi.home.arpa. Not on Proxmox", 3, "Not checked", "") },
     ])));

@@ -18,6 +18,8 @@ pub enum Job {
     Check,
     Update,
     Restart,
+    /// To this release.
+    Upgrade(String),
     Apply(Difference),
     Add(Share),
     Mount(String),
@@ -31,6 +33,7 @@ impl Job {
             Job::Check => "Checking…".into(),
             Job::Update => "Installing updates…".into(),
             Job::Restart => "Restarting…".into(),
+            Job::Upgrade(to) => format!("Upgrading to {to}…"),
             Job::Apply(d) => format!("{}…", d.title()),
             Job::Add(s) => format!("Mounting {}…", s.target()),
             Job::Mount(t) => format!("Mounting {t}…"),
@@ -56,6 +59,8 @@ pub struct Around {
     pub fstab: String,
     pub machine: Option<Machine>,
     pub snapshot: bool,
+    /// The shares that were mounted at the last check.
+    pub mounted: Vec<String>,
     pub ssh: Arc<dyn Ssh>,
 }
 
@@ -73,7 +78,13 @@ pub async fn run(job: Job, a: &Around, say: impl Fn(String) + Send + Sync) -> (R
         say(Job::Check.busy());
     }
     match check(a).await {
-        Ok(r) => (done, Some(r)),
+        Ok(r) => {
+            let lost: Vec<&str> = r.mounts.iter().filter(|m| m.state != MountState::Mounted && a.mounted.contains(&m.target)).map(|m| m.target.as_str()).collect();
+            match (&job, &done) {
+                (Job::Upgrade(_), Ok(())) if !lost.is_empty() => (Err(format!("The upgrade is done, but {} did not come back. Press Mount below.", lost.join(" and "))), Some(r)),
+                _ => (done, Some(r)),
+            }
+        }
         Err(why) => (done.and(Err(why)), None),
     }
 }
@@ -87,9 +98,10 @@ async fn act(job: &Job, a: &Around, say: &(impl Fn(String) + Send + Sync)) -> Re
                 say("Taking a snapshot…".into());
                 m.snapshot().await?;
             }
-            update_script()
+            update_script(false)
         }
-        Job::Restart => return restart(a, say).await,
+        Job::Restart => return restart(a, say, 5).await,
+        Job::Upgrade(to) => return upgrade(a, to, say).await,
         Job::Apply(d) => d.script(&a.setup),
         Job::Add(s) => edit(Some(add(&a.fstab, s)?), Change::Add, &s.target())?,
         Job::Mount(t) => mount_script(t),
@@ -128,7 +140,7 @@ async fn check(a: &Around) -> Result<Report, String> {
     Ok(r)
 }
 
-async fn restart(a: &Around, say: &(impl Fn(String) + Send + Sync)) -> Result<(), String> {
+async fn restart(a: &Around, say: &(impl Fn(String) + Send + Sync), minutes: u64) -> Result<(), String> {
     say(Job::Restart.busy());
     let started = || talk(&a.ssh, ssh::run_args(&a.target, "cat /proc/sys/kernel/random/boot_id"), String::new());
     let before = started().await?;
@@ -136,14 +148,63 @@ async fn restart(a: &Around, say: &(impl Fn(String) + Send + Sync)) -> Result<()
         return Err(why(before.code).into());
     }
     root(a, "systemd-run -q --on-active=1 systemctl reboot </dev/null\n".into()).await?;
-    for _ in 0..60 {
+    for _ in 0..minutes * 12 {
         tokio::time::sleep(Duration::from_secs(5)).await;
         let now = started().await?;
         if now.code == Some(0) && now.output != before.output {
             return Ok(());
         }
     }
-    Err("The server did not come back within five minutes. Open Console shows what it does.".into())
+    Err(format!("The server did not come back within {minutes} minutes. Open Console shows what it does."))
+}
+
+/// To the next release: a snapshot, all updates, Ubuntu's own upgrade, and a restart.
+async fn upgrade(a: &Around, to: &str, say: &(impl Fn(String) + Send + Sync)) -> Result<(), String> {
+    let state = || async { read_upgrade(&root(a, UPGRADE_STATE.into()).await?).ok_or("The server gave an answer that Crawlspace does not understand.".to_string()) };
+    let mut before = state().await?;
+    // (one that runs already is only followed)
+    if !before.running {
+        if let (Some(m), true) = (&a.machine, a.snapshot) {
+            say("Taking a snapshot…".into());
+            m.snapshot().await?;
+        }
+        say(Job::Update.busy());
+        root(a, update_script(true)).await?;
+        before = state().await?;
+        if before.restart {
+            restart(a, say, 10).await?;
+        }
+        root(a, UPGRADE.into()).await?;
+    }
+    say(Job::Upgrade(to.into()).busy());
+    let start = tokio::time::Instant::now();
+    let mut heard = start;
+    let end = loop {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        // (SSH and sudo are replaced on the way, so both may fail for a while)
+        match state().await {
+            Ok(u) if !u.running => break u,
+            Ok(_) => heard = tokio::time::Instant::now(),
+            Err(why) if heard.elapsed() > Duration::from_secs(20 * 60) => return Err(format!("The server has not answered for 20 minutes during the upgrade. {why} Open Console shows what it does.")),
+            Err(_) => {}
+        }
+        if start.elapsed() > Duration::from_secs(4 * 3600) {
+            return Err("The upgrade has run for four hours. It goes on, so look at it with Open Console.".into());
+        }
+    };
+    if end.code == Some(0) && end.release != before.release {
+        return restart(a, say, 10).await;
+    }
+    log::warn!("{}: upgrade ended with {:?} at {}", a.target, end.code, end.release);
+    let why = match end.error.as_str() {
+        "" => "The files in /var/log/dist-upgrade on the server say why.".to_string(),
+        e => format!("Ubuntu says: {e}."),
+    };
+    Err(if end.release == before.release {
+        format!("The upgrade stopped, and the server is still on {}. {why}", end.release)
+    } else {
+        format!("The upgrade stopped halfway. Go back to the snapshot in Proxmox, or finish it by SSH with sudo apt --fix-broken install. {why}")
+    })
 }
 
 impl Machine {
@@ -198,6 +259,7 @@ pub fn demo(target: &str, setup: &Setup) -> Report {
             m.state = s;
         }
         (r.auto, r.unused) = (false, 30 << 30);
+        (r.system, r.next) = ("Ubuntu 24.04.3 LTS".into(), "26.04.1 LTS".into());
     } else {
         (r.updates, r.security, r.restart) = (Some(0), 0, target.contains("web"));
     }
@@ -210,6 +272,10 @@ pub fn made_up(r: &mut Report, job: &Job, setup: &Setup) {
         Job::Check => {}
         Job::Update => (r.updates, r.security, r.restart) = (Some(0), 0, true),
         Job::Restart => r.restart = false,
+        Job::Upgrade(to) => {
+            (r.system, r.updates, r.security, r.restart) = (format!("Ubuntu {to}"), Some(0), 0, false);
+            r.next.clear();
+        }
         Job::Apply(Difference::GuestAgent) => r.agent = true,
         Job::Apply(Difference::NfsSupport) => r.nfs = true,
         Job::Apply(Difference::SecurityUpdates) => r.auto = true,
@@ -280,7 +346,7 @@ mod tests {
     }
 
     fn around(shell: &Arc<Shell>, machine: Option<Machine>) -> Around {
-        Around { target: "alex@x".into(), setup: Setup::default(), fstab: "a:/b /mnt/b nfs ro 0 0\n".into(), machine, snapshot: true, ssh: shell.clone() }
+        Around { target: "alex@x".into(), setup: Setup::default(), fstab: "a:/b /mnt/b nfs ro 0 0\n".into(), machine, snapshot: true, mounted: vec![], ssh: shell.clone() }
     }
 
     #[tokio::test]
@@ -315,5 +381,70 @@ mod tests {
         let shell = Arc::new(Shell::default());
         assert!(run(Job::Remove("/mnt/b".into()), &around(&shell, None), |_| {}).await.0.is_err());
         assert_eq!(shell.ran.lock().unwrap().len(), 1);
+    }
+
+    /// A server on its way to the next release, by the scripts that it gets.
+    struct Upgrading {
+        end: &'static str,
+        asked: Mutex<u32>,
+        boots: Mutex<u32>,
+        ran: Mutex<Vec<&'static str>>,
+    }
+
+    impl Ssh for Upgrading {
+        fn run(&self, args: &[String], input: &str) -> std::io::Result<Said> {
+            let said = |code, output: String| Ok(Said { code: Some(code), messages: String::new(), output });
+            let step = |s| self.ran.lock().unwrap().push(s);
+            if args.iter().any(|a| a.contains("boot_id")) {
+                return said(0, self.boots.lock().unwrap().to_string());
+            }
+            if input.contains("PRETTY_NAME") {
+                let fstab = base64::engine::general_purpose::STANDARD.encode("a:/b /mnt/b nfs ro 0 0\n");
+                return said(0, format!("id=ubuntu\nupdates=0\nfstab={fstab}\nmount=off /mnt/b\nend=1\n"));
+            }
+            if input == UPGRADE_STATE {
+                let mut n = self.asked.lock().unwrap();
+                *n += 1;
+                return match *n {
+                    1 | 2 => said(0, format!("release=24.04\nstate=gone\n{}error=\nend=1\n", if *n == 2 { "restart=1\n" } else { "" })),
+                    3 => said(0, "release=24.04\nstate=on\nerror=\nend=1\n".into()),
+                    // (sshd restarts)
+                    4 => said(255, String::new()),
+                    _ => said(0, self.end.into()),
+                };
+            }
+            if input.contains("systemctl reboot") {
+                step("restart");
+                *self.boots.lock().unwrap() += 1;
+            } else if input == UPGRADE {
+                step("upgrade");
+            } else if input.contains("dist-upgrade'") {
+                step("updates");
+            }
+            said(0, String::new())
+        }
+        fn known(&self, _: &str) -> bool {
+            true
+        }
+        fn forget(&self, _: &str) {}
+    }
+
+    async fn upgraded(end: &'static str) -> (String, Vec<&'static str>) {
+        let shell = Arc::new(Upgrading { end, asked: Mutex::new(0), boots: Mutex::new(0), ran: Mutex::default() });
+        let a = Around { target: "alex@x".into(), setup: Setup::default(), fstab: String::new(), machine: None, snapshot: true, mounted: vec!["/mnt/b".into()], ssh: shell.clone() };
+        let (done, _) = run(Job::Upgrade("26.04.1 LTS".into()), &a, |_| {}).await;
+        let ran = shell.ran.lock().unwrap().clone();
+        (done.err().unwrap_or_default(), ran)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upgrades_to_the_next_release() {
+        let (why, ran) = upgraded("release=26.04\nstate=0\nerror=\nend=1\n").await;
+        assert_eq!(ran, ["updates", "restart", "upgrade", "restart"]);
+        assert_eq!(why, "The upgrade is done, but /mnt/b did not come back. Press Mount below.");
+        let (why, ran) = upgraded("release=24.04\nstate=1\nerror=2026-12-31 10:00:00,1 ERROR Not enough free disk space\nend=1\n").await;
+        assert_eq!((why.as_str(), ran.len()), ("The upgrade stopped, and the server is still on 24.04. Ubuntu says: Not enough free disk space.", 3));
+        let (why, _) = upgraded("release=26.04\nstate=1\nerror=\nend=1\n").await;
+        assert!(why.starts_with("The upgrade stopped halfway. Go back to the snapshot"), "{why}");
     }
 }

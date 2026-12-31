@@ -38,6 +38,13 @@ function Find($name, $tries = 20) {
   }
   throw "not found: $name"
 }
+function Gone($name) {
+  for ($n = 0; $n -lt 40; $n++) {
+    try { [void](Find $name 1) } catch { return }
+    Start-Sleep -Milliseconds 250
+  }
+  throw "still there: $name"
+}
 function Press($name) {
   [void](Find $name)
   $of = New-Object System.Windows.Automation.PropertyCondition($auto::ProcessIdProperty, $p.Id)
@@ -140,6 +147,10 @@ try {
   Press "Mount"
   [void](Find "/mnt/photos" 40)
   Shot "6-ubuntu-server-share"
+  Scroll "Crawlspace" 40 264
+  Press "Upgrade media-server"
+  Press "Upgrade"               # asked once more
+  Gone "Upgrade media-server"
   Press "Shares"
   Shot "6-shares"
   Press "Open archive"
