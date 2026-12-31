@@ -78,6 +78,8 @@ function Choose($name, $keys) {
   if (-not $e) { Reach $name; $e = $auto::RootElement.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $is) }
   if (-not $e) { throw "no list: $name" }
   $b = $e.Current.BoundingRectangle
+  # (the window can be larger than the screen, and the mouse can't go there)
+  for ($n = 0; $n -lt 10 -and $b.Y + $b.Height -gt 700; $n++) { Scroll "Crawlspace" -1 264; $b = $e.Current.BoundingRectangle }
   [void][W]::SetCursorPos([int]($b.X + $b.Width / 2), [int]($b.Y + $b.Height / 2))
   Start-Sleep -Milliseconds 200
   [W]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [W]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
