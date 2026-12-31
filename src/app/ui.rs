@@ -30,6 +30,8 @@ mod import;
 mod nas;
 mod people;
 mod tidy;
+mod updates;
+pub use updates::{leave, start_updates};
 
 /// Everything that can happen.
 pub enum Cmd {
@@ -56,6 +58,9 @@ pub enum Cmd {
     Entry(entry::Done),
     Nas(nas::Done),
     People(people::Done),
+    Update(crate::app::updater::UpdateMsg),
+    UpdateTick,
+    Install(String),
     /// The addresses of hosts, by Place::key.
     Own(Vec<(String, std::net::Ipv4Addr)>),
     /// What an address that was typed for a new machine belongs to.
@@ -82,6 +87,10 @@ pub enum Click {
     Entry(entry::Click),
     Nas(nas::Click),
     People(people::Click),
+    SaveUpdates,
+    CheckUpdates,
+    InstallUpdate,
+    Licenses,
     HostSsh(String),
     Ssh(String, u32),
     Desktop(String, u32),
@@ -216,6 +225,7 @@ struct App {
     tidy: tidy::Tidy,
     nas: nas::All,
     people: people::State,
+    update: updates::State,
     /// By connection: whether the server lets the app set processor affinity.
     affinity: HashMap<String, bool>,
     /// The connections whose token the server refuses.
@@ -281,6 +291,7 @@ impl App {
             tidy: Default::default(),
             nas: Default::default(),
             people: Default::default(),
+            update: Default::default(),
             affinity: HashMap::new(),
             bad_token: vec![],
             care: HashMap::new(),
@@ -632,6 +643,7 @@ impl App {
         w.set_dns_pattern(self.settings.names.dns.as_str().into());
         w.set_pattern_hint(view::pattern_hint(&self.settings.names).into());
         view::appearance(w, &self.settings.appearance);
+        self.show_updates();
         self.show_state();
         self.restyle();
         let w = self.main.as_ref().unwrap();
@@ -1447,6 +1459,9 @@ impl App {
             Cmd::Entry(d) => self.on_entry(d),
             Cmd::Nas(d) => self.on_nas(d),
             Cmd::People(d) => self.on_people(d),
+            Cmd::Update(m) => self.on_update(m),
+            Cmd::UpdateTick => self.update_tick(),
+            Cmd::Install(v) => self.install_update(&v),
             Cmd::IpChecked(ip, taken) => {
                 if let Some(w) = self.new.as_ref().filter(|w| w.get_ip().trim() == ip) {
                     w.set_ip_bad(taken.is_some());
@@ -1506,6 +1521,13 @@ impl App {
             Click::Entry(c) => self.on_entry_click(c),
             Click::Nas(c) => self.on_nas_click(c),
             Click::People(c) => self.on_people_click(c),
+            Click::SaveUpdates => self.save_updates(),
+            Click::CheckUpdates => self.check_updates(),
+            Click::InstallUpdate => self.update_now(),
+            Click::Licenses => match sys::exe_dir().join("LICENSE") {
+                f if f.exists() => sys::open_in_notepad(&f),
+                _ => sys::open_url("https://github.com/bakedleo/Crawlspace/blob/main/LICENSE"),
+            },
             Click::HostSsh(name) => self.open_host(&name),
             Click::Ssh(id, vmid) => self.open_ssh(&id, vmid),
             Click::Desktop(id, vmid) => self.open_desktop(&id, vmid),
@@ -1811,6 +1833,9 @@ impl App {
     fn appearance_changed(&mut self) {
         self.save();
         theme::set_appearance(&self.settings.appearance);
+        if !self.demo {
+            crate::app::shortcuts::sync(theme::icon());
+        }
         if let Some(w) = &self.main {
             view::appearance(w, &self.settings.appearance);
         }
@@ -1883,6 +1908,8 @@ fn wire_main(w: &MainWindow) {
     care::wire(w);
     nas::wire(w);
     people::wire(w);
+    updates::wire(w);
+    w.on_open_licenses(|| click(Click::Licenses));
     tidy::wire_main(w);
     w.on_save_unifi(|| click(Click::SaveUnifi));
     w.on_remove_unifi(|| click(Click::RemoveUnifi));

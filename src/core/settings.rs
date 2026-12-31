@@ -118,6 +118,33 @@ pub struct Settings {
     /// What every new Ubuntu server gets.
     pub setup: Setup,
     pub appearance: Appearance,
+    pub updates: Updates,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum UpdateMode {
+    #[default]
+    Automatic,
+    Notify,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    PreRelease,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Updates {
+    pub mode: UpdateMode,
+    pub channel: UpdateChannel,
+    /// Versions that failed to start once; never installed again automatically.
+    pub bad_versions: Vec<String>,
 }
 
 impl Settings {

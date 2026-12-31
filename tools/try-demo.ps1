@@ -115,6 +115,9 @@ try {
   Fill "Name in DNS" "*-#.home.arpa"
   [void](Find "vm-photos-1 is photos-1.home.arpa")
   Shot "6-general"
+  Press "Updates"
+  Press "Check Now"
+  Shot "6-updates"
   Press "Ubuntu Servers"
   Start-Sleep 2
   Shot "6-ubuntu-servers"

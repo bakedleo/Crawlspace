@@ -1,6 +1,6 @@
 # Crawlspace
 
-A Windows tray app that looks after the virtual machines on your Proxmox servers and the Ubuntu servers in them. It talks only to your own servers: no cloud, no telemetry.
+A Windows tray app that looks after the virtual machines on your Proxmox servers and the Ubuntu servers in them. It talks only to your own servers and, for updates, to GitHub: no cloud, no telemetry.
 
 **Work in progress.** There is no release yet. What works now:
 
@@ -14,11 +14,9 @@ A Windows tray app that looks after the virtual machines on your Proxmox servers
 - Create a machine: pick its disk, memory, processors and the ones it runs on. Ubuntu gets your user, your key and the same standard setup every time; other systems start from an installer on the server
 - Light and dark, and 15 icons with matching colors
 
-Planned next: Ubuntu updates and mounted shares, TrueNAS shares, and TrueNAS users and groups.
-
 ## Try it
 
-Every build on the [Actions page](https://github.com/bakedleo/Crawlspace/actions) has a file named Crawlspace with the program in it. `crawlspace.exe --demo` shows it with made-up servers and saves nothing.
+Every build on the [Actions page](https://github.com/bakedleo/Crawlspace/actions) has an installer in it. It is not signed; those of the releases will be. It installs for your Windows account, without administrator rights, and keeps the settings of a copy you used before. `Crawlspace.exe --demo` shows the app with made-up servers and saves nothing.
 
 To use it with your servers, open Connections and press Copy Command. The command makes a Proxmox user and a token with only the rights the app needs. It is written for Proxmox VE 9. A cluster needs the command and the connection only once: the app shows the machines of all its hosts, and goes on through another host when the connected one is off. After an update of the app, run it again if the app says that a right is missing.
 
@@ -43,6 +41,8 @@ Creating Ubuntu machines also needs a storage that may hold system images: on th
 Rust on Windows: `cargo build --release`. The core and the Proxmox connection also build and test on Linux: `cargo test --lib`.
 
 `cargo run --release --example pictures -- pictures` draws every window into picture files, without a screen.
+
+`tools/release.ps1` makes the installer and the files for updates (Inno Setup 6.6 or later), signs them and puts them on GitHub. With `-Unsigned` it only packs what is built.
 
 ## License
 

@@ -92,6 +92,15 @@ fn roots() -> Arc<RootCertStore> {
     Arc::new(RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect() })
 }
 
+/// For web sites, as a browser does it.
+pub fn web_config() -> ClientConfig {
+    ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .expect("tls versions")
+        .with_root_certificates(roots())
+        .with_no_client_auth()
+}
+
 /// TLS config for a server, with pinning.
 pub fn pinned_config(state: Arc<Mutex<PinState>>) -> Arc<ClientConfig> {
     let provider = provider();

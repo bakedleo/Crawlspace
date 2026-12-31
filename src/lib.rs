@@ -8,10 +8,12 @@ pub mod core {
     pub mod machines;
     pub mod nas;
     pub mod pattern;
+    pub mod problem;
     pub mod rights;
     pub mod settings;
     pub mod ssh;
     pub mod ubuntu;
+    pub mod update;
 }
 
 pub mod net {

@@ -18,6 +18,12 @@ pub struct State {
     picked: Vec<(Who, String, Level)>,
 }
 
+impl State {
+    pub fn is_busy(&self) -> bool {
+        self.busy
+    }
+}
+
 pub enum Done {
     Read(String, Result<Box<Rights>, String>),
     /// What was done, for the user, or why not, and what there is now.

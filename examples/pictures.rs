@@ -194,6 +194,7 @@ fn main() {
             ("shares-none", 7, &hosts, "", 0, 1040, 500),
             ("people", 8, &hosts, "", 0, 1040, 1300),
             ("people-small", 8, &hosts, "", 0, 780, 1300),
+            ("updates", 9, &hosts, "", 0, 1040, 760),
             ("connect-truenas", 2, &hosts, "", 0, 1040, 1400),
             ("small", 0, &hosts, "attic/101", 0, 780, 480),
         ] {
@@ -222,6 +223,12 @@ fn main() {
             if name != "shares-none" {
                 truenas(&w.global::<Shares>(), name);
                 people(&w.global::<People>(), name);
+                if name == "updates" {
+                    let g = w.global::<Updates>();
+                    g.set_ready(true);
+                    g.set_status("Version 1.2.4 is available. You have 1.2.3.".into());
+                    g.set_notes("\u{2022} The first change\n\u{2022} The second one".into());
+                }
             }
             view::appearance_lists(&w);
             view::appearance(&w, &Default::default());

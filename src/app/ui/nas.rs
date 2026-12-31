@@ -26,6 +26,12 @@ pub struct All {
     apply: Option<Apply>,
 }
 
+impl All {
+    pub fn is_busy(&self) -> bool {
+        self.apply.is_some() || self.list.values().any(|o| o.busy)
+    }
+}
+
 /// The dataset that is open, and what the user picked.
 struct Edit {
     nas: String,

@@ -44,6 +44,12 @@ pub struct Tidy {
     left_busy: bool,
 }
 
+impl Tidy {
+    pub fn is_busy(&self) -> bool {
+        self.cleaning.is_some() || self.left_busy
+    }
+}
+
 fn told(c: Click) {
     super::click(super::Click::Tidy(c));
 }

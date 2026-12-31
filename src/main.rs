@@ -11,10 +11,12 @@ slint::include_modules!();
 
 #[cfg(windows)]
 mod app {
+    pub mod shortcuts;
     pub mod sys;
     pub mod theme;
     pub mod tray;
     pub mod ui;
+    pub mod updater;
     pub mod view;
 }
 
@@ -37,6 +39,9 @@ fn main() {
     let has = |a: &str| args.iter().any(|x| x == a);
     // --demo shows made-up servers and leaves the settings alone; it can run beside the real one
     let demo = has("--demo");
+    let after = |a: &str| args.iter().position(|x| x == a).and_then(|i| args.get(i + 1));
+    // started by the version before, which waits for word that this one runs
+    let after_update: Option<u32> = after("--after-update").and_then(|p| p.parse().ok());
     log::info!("Crawlspace {} starting{}", crawlspace::VERSION, if demo { " (demo)" } else { "" });
 
     if !demo {
@@ -44,7 +49,7 @@ fn main() {
         let name = sys::wide("Local\\CrawlspaceSingleInstance");
         unsafe {
             let m = CreateMutexW(None, false, PCWSTR(name.as_ptr()));
-            if GetLastError() == ERROR_ALREADY_EXISTS {
+            if GetLastError() == ERROR_ALREADY_EXISTS && after_update.is_none() {
                 let class = sys::wide("CrawlspaceTray");
                 if let Ok(h) = FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) {
                     let _ = AllowSetForegroundWindow(ASFW_ANY);
@@ -54,6 +59,9 @@ fn main() {
             }
             std::mem::forget(m);
         }
+        app::updater::cleanup_old();
+        app::shortcuts::update_uninstaller();
+        sys::sync_installed_version();
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio runtime");
@@ -63,6 +71,8 @@ fn main() {
     }
     tray::create();
     ui::start(demo, !has("--autostart"), rt.handle().clone());
+    // (--install is for the test in tools/try-installer.ps1: a version that lies ready)
+    ui::start_updates(after_update, after("--install").cloned());
     if let Err(e) = slint::run_event_loop_until_quit() {
         log::error!("event loop: {e}");
     }

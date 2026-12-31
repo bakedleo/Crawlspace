@@ -16,6 +16,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const WM_TRAY: u32 = WM_APP + 10;
 /// Sent by a second Crawlspace start: open the main window.
 pub const WM_SHOW: u32 = WM_APP + 11;
+/// Sent by the installer: quit. Answers 1 when the app is in the middle of something.
+const WM_LEAVE: u32 = WM_APP + 12;
 const TRAY_ID: u32 = 1;
 /// NIN_SELECT by keyboard (the windows crate has no name for it).
 const NIN_KEY_SELECT: u32 = NIN_SELECT | 1;
@@ -195,6 +197,23 @@ pub fn icon_changed() {
     });
 }
 
+/// A balloon / toast from the tray icon.
+pub fn notify(title: &str, body: &str) {
+    TRAY.with(|t| {
+        if let Some(t) = t.borrow().as_ref() {
+            let mut d = t.data();
+            d.uFlags = NIF_INFO;
+            copy_into(&mut d.szInfoTitle, title);
+            copy_into(&mut d.szInfo, body);
+            d.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
+            d.hBalloonIcon = app_icon(32);
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
+            }
+        }
+    });
+}
+
 pub fn remove() {
     TRAY.with(|t| {
         if let Some(t) = t.borrow_mut().take() {
@@ -231,6 +250,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             push(Cmd::Show);
             LRESULT(0)
         }
+        WM_LEAVE => LRESULT(!crate::app::ui::leave() as isize),
         WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED | WM_THEMECHANGED => {
             push(Cmd::ThemeChanged);
             DefWindowProcW(hwnd, msg, wp, lp)

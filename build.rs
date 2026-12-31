@@ -63,6 +63,11 @@ fn main() {
         let ico = out.join("crawlspace.ico");
         let file = icon::ico_file(&icon::ICONS[0], &icon::ICO_SIZES, &png_of(&icon::ICONS[0], 256));
         std::fs::write(&ico, &file).unwrap();
+        // (for the installer)
+        let asset = std::path::Path::new("assets/crawlspace.ico");
+        if std::fs::read(asset).ok().as_deref() != Some(&file[..]) {
+            std::fs::write(asset, &file).unwrap();
+        }
         let manifest = out.join("crawlspace.manifest");
         std::fs::write(&manifest, MANIFEST).unwrap();
         let ver = std::env::var("CARGO_PKG_VERSION").unwrap();

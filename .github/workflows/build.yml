@@ -28,6 +28,12 @@ jobs:
         run: ./target/release/examples/pictures.exe pictures
       - name: Try the demo
         run: ./tools/try-demo.ps1 -Exe target/release/crawlspace.exe -Out pictures/real
+      - name: Make the installer
+        run: |
+          choco upgrade innosetup -y --no-progress | Select-Object -Last 3
+          ./tools/release.ps1 -Unsigned
+      - name: Try the installer and updates
+        run: ./tools/try-installer.ps1
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -36,7 +42,5 @@ jobs:
           if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         with:
-          name: Crawlspace
-          path: |
-            target/release/crawlspace.exe
-            LICENSE
+          name: Crawlspace installer (unsigned)
+          path: dist/crawlspace-setup-x64.exe

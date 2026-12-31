@@ -5,7 +5,7 @@ use base64::Engine;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use windows::core::{HSTRING, PCWSTR};
@@ -42,6 +42,10 @@ pub fn data_dir() -> PathBuf {
     let d = base.join("Crawlspace");
     let _ = std::fs::create_dir_all(&d);
     d
+}
+
+pub fn exe_dir() -> PathBuf {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())).unwrap_or_else(|| PathBuf::from("."))
 }
 
 // ---------------------------------------------------------------- logging
@@ -157,6 +161,14 @@ pub fn open_url(url: &str) {
     }
 }
 
+/// For a text file without an extension, which Windows would ask about.
+pub fn open_in_notepad(path: &Path) {
+    let notepad = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows")).join("System32").join("notepad.exe");
+    if let Err(e) = std::process::Command::new(notepad).arg(path).spawn() {
+        log::warn!("open {}: {e}", path.display());
+    }
+}
+
 fn reg_read_string(key: HKEY, name: &str) -> Option<String> {
     unsafe {
         let mut len = 0u32;
@@ -167,6 +179,61 @@ fn reg_read_string(key: HKEY, name: &str) -> Option<String> {
         let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         Some(String::from_utf16_lossy(&buf[..n]))
     }
+}
+
+const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{C20706E6-D810-42CC-BAA9-0D2F5E752ABD}_is1";
+
+/// When this copy was put in place by the installer, keeps the version shown in
+/// Apps and Features in step after a self-update (the updater swaps files in the install folder).
+pub fn sync_installed_version() {
+    if set_uninstall_values(&[("DisplayVersion", crawlspace::VERSION), ("DisplayName", "Crawlspace")]) {
+        log::info!("Apps and Features entry now shows {}", crawlspace::VERSION);
+        // Windows caches an exe's icon by path: after an update it must look again
+        if let Ok(exe) = std::env::current_exe() {
+            crate::app::shortcuts::refresh(&exe);
+            crate::app::shortcuts::refresh_all();
+        }
+    }
+}
+
+/// The icon of Crawlspace in the list of installed apps.
+pub fn set_installed_icon(ico: &std::path::Path) {
+    set_uninstall_values(&[("DisplayIcon", &ico.to_string_lossy())]);
+}
+
+/// The uninstaller Windows starts for this copy.
+pub fn installed_uninstaller() -> Option<PathBuf> {
+    let s = reg_string(HKEY_CURRENT_USER, UNINSTALL_KEY, "UninstallString")?;
+    let p = PathBuf::from(s.trim().trim_matches('"'));
+    let ours = p.file_name()?.to_string_lossy().to_lowercase();
+    (ours.starts_with("unins") && ours.ends_with(".exe")).then_some(p)
+}
+
+/// True when this exe is the one the installer put on this PC.
+pub fn is_installed_copy() -> bool {
+    let Some(loc) = reg_string(HKEY_CURRENT_USER, UNINSTALL_KEY, "InstallLocation").filter(|l| !l.is_empty()) else { return false };
+    PathBuf::from(loc.trim_end_matches('\\')).canonicalize().ok() == exe_dir().canonicalize().ok()
+}
+
+/// Writes values of the installer's entry in Windows; only from the installed copy, and only when
+/// one differs. True when written.
+fn set_uninstall_values(values: &[(&str, &str)]) -> bool {
+    if !is_installed_copy() || values.iter().all(|(n, v)| reg_string(HKEY_CURRENT_USER, UNINSTALL_KEY, n).as_deref() == Some(*v)) {
+        return false;
+    }
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(UNINSTALL_KEY), 0, KEY_SET_VALUE, &mut key).is_err() {
+            return false;
+        }
+        for (name, value) in values {
+            let v = wide(value);
+            let bytes = std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2);
+            let _ = RegSetValueExW(key, &HSTRING::from(*name), 0, REG_SZ, Some(bytes));
+        }
+        let _ = RegCloseKey(key);
+    }
+    true
 }
 
 /// Reads a string value under `root\path` (None if missing).

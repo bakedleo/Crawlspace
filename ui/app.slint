@@ -9,6 +9,8 @@ import { Shares, SharesPage, NasRow, DatasetRow, MountRow, ChangeRow, FoundRow }
 export { Shares, NasRow, DatasetRow, MountRow, ChangeRow, FoundRow }
 import { People, PeoplePage, RightsRow, LevelRow, MemberRow, GroupRow, PickRow } from "people.slint";
 export { People, RightsRow, LevelRow, MemberRow, GroupRow, PickRow }
+import { Updates, UpdatesPage } from "updates.slint";
+export { Updates }
 import { GeneralPage, FirstIp } from "general.slint";
 export { FirstIp } from "general.slint";
 import { ConnectionsPage, ConnectionRow, LeftoverRow } from "connections.slint";
@@ -211,6 +213,7 @@ component AboutPage inherits Page {
     in property <string> version;
     callback open-link(string);
     callback open-logs();
+    callback open-licenses();
     title: "About";
     Card {
         HorizontalLayout {
@@ -222,7 +225,7 @@ component AboutPage inherits Page {
                 alignment: center;
                 spacing: 2px;
                 Text { text: "Crawlspace " + root.version; color: Look.text; font-size: 16px; font-weight: 600; }
-                Text { text: "Looks after your Proxmox machines, Ubuntu servers and TrueNAS shares. Talks only to your own servers. No cloud, no telemetry."; wrap: word-wrap; color: Look.text-dim; font-size: 12px; }
+                Text { text: "Looks after your Proxmox machines, Ubuntu servers and TrueNAS shares. Talks only to your own servers and, for updates, to GitHub. No cloud, no telemetry."; wrap: word-wrap; color: Look.text-dim; font-size: 12px; }
                 Text { text: "Copyright © 2026 Zehner Software and contributors"; wrap: word-wrap; color: Look.text-dim; font-size: 12px; }
             }
             Mid { Button { text: "Source Code"; clicked => { root.open-link("https://github.com/bakedleo/Crawlspace"); } } }
@@ -230,7 +233,7 @@ component AboutPage inherits Page {
     }
     SettingCard { icon: "\u{ED15}"; title: "Report a Problem"; description: "Opens Crawlspace’s issues page on GitHub. Everyone can read it, so take addresses and device names out of logs you post."; control-width: 120px; Button { text: "Report"; clicked => { root.open-link("https://github.com/bakedleo/Crawlspace/issues"); } } }
     SettingCard { icon: "\u{E9F9}"; title: "Logs"; description: "Useful when something doesn’t work. They never contain tokens, keys or passwords."; control-width: 120px; Button { text: "Open Folder"; clicked => { root.open-logs(); } } }
-    SettingCard { icon: "\u{E8A5}"; title: "Licenses"; description: "Crawlspace’s own license"; control-width: 120px; Button { text: "Open"; clicked => { root.open-link("https://github.com/bakedleo/Crawlspace/blob/main/LICENSE"); } } }
+    SettingCard { icon: "\u{E8A5}"; title: "Licenses"; description: "Crawlspace’s own license, and those of everything in it"; control-width: 120px; Button { text: "Open"; clicked => { root.open-licenses(); } } }
     Gap { }
     SectionTitle { text: "Credits"; }
     CreditCard { slint-logo: true; title: "Slint"; description: "By its developers. Draws the windows of this app"; link: "https://slint.dev"; open(to) => { root.open-link(to); } }
@@ -247,7 +250,7 @@ export component MainWindow inherits Window {
     min-width: 780px;
     min-height: 480px;
     background: Look.page;
-    // 0 machines, 1 SSH keys, 2 connections, 3 general, 4 appearance, 5 about, 6 Ubuntu servers, 7 shares, 8 users and groups
+    // 0 machines, 1 SSH keys, 2 connections, 3 general, 4 appearance, 5 about, 6 Ubuntu servers, 7 shares, 8 users and groups, 9 updates
     in-out property <int> page;
     in property <bool> demo;
     // the machine that is open on the first page
@@ -340,6 +343,7 @@ export component MainWindow inherits Window {
 
     in property <string> version;
     callback open-link(string);
+    callback open-licenses();
     callback open-logs();
 
     HorizontalLayout {
@@ -373,6 +377,7 @@ export component MainWindow inherits Window {
                 NavItem { icon: Ic.plug; text: "Connections"; selected: root.page == 2; clicked => { root.page = 2; } }
                 NavItem { icon: Ic.gear; text: "General"; selected: root.page == 3; clicked => { root.page = 3; } }
                 NavItem { icon: Ic.color; text: "Appearance"; selected: root.page == 4; clicked => { root.page = 4; } }
+                NavItem { icon: Ic.sync; text: "Updates"; selected: root.page == 9; clicked => { root.page = 9; } }
                 NavItem { icon: Ic.info; text: "About"; selected: root.page == 5; clicked => { root.page = 5; } }
                 Rectangle { vertical-stretch: 1; }
                 HorizontalLayout {
@@ -479,7 +484,8 @@ export component MainWindow inherits Window {
             }
             if root.page == 7: SharesPage { connections => { root.page = 2; } }
             if root.page == 8: PeoplePage { connections => { root.page = 2; } }
-            if root.page == 5: AboutPage { version: root.version; open-link(to) => { root.open-link(to); } open-logs => { root.open-logs(); } }
+            if root.page == 9: UpdatesPage { version: root.version; }
+            if root.page == 5: AboutPage { version: root.version; open-licenses => { root.open-licenses(); } open-link(to) => { root.open-link(to); } open-logs => { root.open-logs(); } }
         }
     }
 }
