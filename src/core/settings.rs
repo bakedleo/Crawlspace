@@ -144,6 +144,9 @@ pub struct Settings {
     pub last_group: i64,
     /// Those of deleted ones that may be given again.
     pub freed: Vec<i64>,
+    /// Whom the last reset of permissions was for, by name: 1 may read, 2 also change. It is only
+    /// offered again, and never given to anybody by itself.
+    pub usual: std::collections::BTreeMap<String, i32>,
     /// What every new Ubuntu server gets.
     pub setup: Setup,
     pub appearance: Appearance,

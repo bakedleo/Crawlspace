@@ -202,7 +202,7 @@ try {
   Reach "/mnt/backup"
   Reach "Mount a Share"
   Press "Mount a Share"
-  Choose "Share" "{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{ENTER}"   # the last one: to type it
+  Choose "Share" "{DOWN 14}{ENTER}"   # the last one: to type it
   Fill "NAS" "truenas.home.arpa"
   Fill "Path on the NAS" "/mnt/tank/photos"
   Fill "Name on the Server" "photos"
@@ -256,7 +256,8 @@ try {
   Press "OK"
   Press "Open videos"
   Press "NFS for videos"
-  [void](Find "Add the servers that may use it, or switch NFS off.")
+  [void](Find "None yet, so no server can open it. Press Add to mount it on one, or pick it on the page of a server.")
+  [void](Find "No server can use it until you add one")
   Press "Cancel"                # forgets the switch
   Scroll "Crawlspace" -40 264
   Press "Open backup"
@@ -285,12 +286,36 @@ try {
   [void](Find "SMB for 2 Datasets")
   Shot "6-shares-several"
   Press "Back"
+  Press "Select"                # all of one TrueNAS, and people for all of them
+  Press "All of truenas.home.arpa"
+  Press "All of truenas.home.arpa"       # and none again
+  [void](Find "Pick the datasets that you want to change together.")
+  Press "archive"
+  Press "audio"
+  Press "Reset Permissions Selected"
+  [void](Find "Nobody can open archive from Windows then. Press Add to let somebody in.")
+  Press "Add People"
+  Press "alex"
+  Press "Add People"
+  [void](Find "alex in 2 Datasets")
+  Gone "Nobody can open archive from Windows then. Press Add to let somebody in."
+  Shot "6-shares-reset-several"
+  Press "Reset the Permissions of 2 Datasets"
+  [void](Find "The permissions of archive and audio are reset. alex can read them. A snapshot from before is on the TrueNAS." 40)
+  Press "OK"
+  Press "Open archive"
+  [void](Find "alex in archive")
+  Press "Back"
+  Press "Open apps"             # nobody yet: the same as before with one click
+  Press "Use the Access of Your Last Reset"
+  [void](Find "alex in apps")
+  Press "Cancel"
   Press "Open archive"
   Reach "Open Reset Permissions"
   Press "Open Reset Permissions"
   Shot "6-shares-reset"
   Press "Reset the Permissions of archive"
-  [void](Find "The permissions of archive are reset. TrueNAS has a snapshot from before, with crawlspace-before in its name." 40)
+  [void](Find "The permissions of archive are reset. alex can read it. A snapshot from before is on the TrueNAS." 40)
   Press "OK"
   Scroll "Crawlspace" 40 264
   Press "Set Up SSH to truenas.home.arpa"

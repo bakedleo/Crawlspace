@@ -284,14 +284,16 @@ impl Nas {
         Ok(all)
     }
 
-    /// Lets one more server use a dataset that is shared by NFS.
+    /// Lets one more server use a dataset, and turns NFS on for it if that is off: for this server
+    /// alone.
     pub async fn allow(&self, path: &str, server: &str, write: bool) -> Said<()> {
         let r = self.read().await?;
         let path = path.trim_end_matches('/');
         let Some(d) = r.datasets.iter().find(|d| d.path == path) else { return Err("The TrueNAS has no dataset there any more. Press Refresh on the Shares page.".into()) };
         let mut w = Wish::of(&r, d);
-        if !w.nfs {
-            return Err("The TrueNAS does not share it by NFS any more.".into());
+        let off = !w.nfs;
+        if off {
+            (w.nfs, w.owner) = (true, r.usual_owner());
         }
         let named = |all: &[String]| all.iter().any(|h| h.eq_ignore_ascii_case(server));
         if w.all == Level::Change || named(&w.writers) || (!write && (w.all == Level::Read || named(&w.readers))) {
@@ -301,7 +303,7 @@ impl Nas {
         }
         if write { &mut w.writers } else { &mut w.readers }.push(server.to_lowercase());
         // (what else could be put right there is not what was asked for)
-        let all: Vec<Change> = changes(&r, d, &w)?.into_iter().filter(|c| matches!(c, Change::MakeNfs(_) | Change::SetNfs(_) | Change::DropNfs(_) | Change::Grant { .. })).collect();
+        let all: Vec<Change> = changes(&r, d, &w)?.into_iter().filter(|c| off || matches!(c, Change::MakeNfs(_) | Change::SetNfs(_) | Change::DropNfs(_) | Change::Grant { .. })).collect();
         self.change(&all, &r.nfs).await.0
     }
 
@@ -870,13 +872,17 @@ impl Session {
                     Box::pin(self.mend(d)).await?;
                     match (Box::pin(self.deed(d)).await, d) {
                         (Ok(()), _) => {}
-                        (Err(why), Deed::Rights(path, _)) => problems.push(format!("{}: {why}", path.trim_start_matches("/mnt/"))),
-                        // (it names the dataset itself)
-                        (Err(why), Deed::Reset(..)) => problems.push(why),
+                        (Err(why), Deed::Rights(path, _)) => problems.push((path.trim_start_matches("/mnt/").to_string(), why)),
+                        (Err(why), Deed::Reset(paths, _)) => {
+                            // (it names the dataset itself)
+                            let name = paths.iter().map(|p| p.trim_start_matches("/mnt/")).collect::<Vec<_>>().join(", ");
+                            let why = why.strip_prefix(&format!("{name}: ")).map(String::from).unwrap_or(why);
+                            problems.push((name, why));
+                        }
                         (Err(why), _) => return Err(why),
                     }
                 }
-                return if problems.is_empty() { Ok(()) } else { Err(problems.join(" ")) };
+                return if problems.is_empty() { Ok(()) } else { Err(by_reason(problems)) };
             }
             Deed::Person { name, full_name, uid, smb, password, join, leave } => {
                 let (users, mut groups) = self.accounts().await?;
@@ -1253,6 +1259,18 @@ impl Session {
     }
 }
 
+/// A line for each reason, with the datasets that it is about: many often have the same one.
+fn by_reason(all: Vec<(String, String)>) -> String {
+    let mut lines: Vec<(String, Vec<String>)> = vec![];
+    for (name, why) in all {
+        match lines.iter_mut().find(|l| l.0 == why) {
+            Some(l) => l.1.push(name),
+            None => lines.push((why, vec![name])),
+        }
+    }
+    lines.into_iter().map(|(why, names)| format!("{}: {why}", names.join(", "))).collect::<Vec<_>>().join("\n")
+}
+
 /// What an NFS share is made of. The path of one that is there stays.
 fn form(s: &Nfs, new: bool) -> Value {
     let name = |n: &Option<String>| n.clone().filter(|n| !n.is_empty());
@@ -1457,6 +1475,33 @@ pub(super) mod tests {
         assert_eq!(done[2], ("service.update".into(), json!(["nfs", { "enable": true }])));
         let acl = &done[3].1[0];
         assert_eq!((&acl["dacl"][1]["tag"], &acl["dacl"][1]["perms"]["BASIC"], &acl["options"]["recursive"]), (&json!("USER"), &json!("READ"), &json!(true)));
+    }
+
+    #[tokio::test]
+    async fn turns_nfs_on_for_one_server() {
+        let made: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let seen = made.clone();
+        let nas = server(move |method, p| {
+            Ok(match method {
+                "sharing.nfs.query" => json!([]),
+                "sharing.nfs.create" => {
+                    seen.lock().unwrap().push(p[0].clone());
+                    json!({ "id": 5 })
+                }
+                "service.update" | "sharing.smb.update" | "group.create" | "user.create" | "pool.snapshot.create" => json!({ "id": 5 }),
+                "service.control" | "filesystem.setacl" => json!(33),
+                "user.query" => json!([{ "id": 70, "uid": 3900, "username": SERVERS, "group": { "bsdgrp_group": SERVERS } }]),
+                "group.query" => json!([{ "id": 90, "gid": 3900, "name": SERVERS, "group": SERVERS }]),
+                "core.get_jobs" => json!([{ "id": 33, "state": "SUCCESS", "error": null }]),
+                "filesystem.getacl" => json!({ "path": p[0], "acltype": "NFS4", "acl": [] }),
+                m => there(m),
+            })
+        })
+        .await;
+        assert_eq!(nas.allow("/mnt/tank/music", "Web.lan", true).await, Ok(()));
+        let made = made.lock().unwrap();
+        assert_eq!(made.len(), 1);
+        assert_eq!((&made[0]["hosts"], &made[0]["networks"], &made[0]["ro"], &made[0]["mapall_user"]), (&json!(["web.lan"]), &json!([]), &json!(false), &json!(SERVERS)));
     }
 
     #[tokio::test]
@@ -1679,7 +1724,7 @@ pub(super) mod tests {
         // several datasets: each says why, and an account that can't be changed stops the rest
         let more = |first| Deed::Several(vec![first, Deed::Reset(vec!["/mnt/tank/films".into()], vec![])]);
         let why = nas(false).await.deed(&more(rights), &[]).await.0.unwrap_err();
-        assert!(why.starts_with("tank/music: There is no snapshot") && why.contains("tank/films: There is no snapshot"), "{why}");
+        assert!(why.starts_with("tank/music, tank/films: There is no snapshot"), "{why}");
         let why = nas(false).await.deed(&more(Deed::DropPerson("daemon".into())), &[]).await.0.unwrap_err();
         assert!(!why.contains("tank/films"), "{why}");
     }

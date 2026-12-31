@@ -18,7 +18,7 @@ export struct MachineRow {
 // a new machine that was not finished
 export struct UnfinishedRow { mac: string, name: string, details: string, busy: bool }
 // id: the connection that answers. whole: the same for all connections to a cluster
-export struct HostRow { id: string, whole: string, name: string, summary: string, note: string, memory: string, failed: bool, ssh: string, machines: [MachineRow] }
+export struct HostRow { id: string, whole: string, name: string, summary: string, note: string, memory: string, failed: bool, ssh: string, machines: [MachineRow], picked: bool, can-pick: bool }
 
 // What both windows show, and what a click asks for.
 export global Machines {
@@ -83,6 +83,9 @@ export global Machines {
     callback select(bool);
     callback select-all();
     callback pick(string, bool);
+    // all below one heading: the row of the server, or "own" without a name
+    callback pick-all(string, string, bool);
+    in property <bool> own-picked;
     callback start-bulk(string);
     // puts the key of this PC on a server, and lets the user use sudo there
     callback put-key(string, int);
@@ -392,12 +395,16 @@ component MachineList inherits Page {
             add: Machines.selecting ? "" : "Add";
             label: "Add a Machine on " + h.name;
             act => { Machines.create(h.id, h.name); }
+            selecting: Machines.selecting && h.machines.length > 0;
+            picked: h.picked;
+            can-pick: h.can-pick;
+            pick(on) => { Machines.pick-all(h.whole, h.name, on); }
             if h.ssh != "" && !Machines.selecting: Mid { Button { text: "Open SSH"; accessible-label: "Open SSH to " + h.name; clicked => { Machines.host-ssh(h.ssh); } } }
         }
         for m in h.machines: MachineCard { host: h.id; whole: h.whole; m: m; asked <=> root.asked; }
     }
     Gap { }
-    Heading { text: "Not on Proxmox"; hint: Machines.own.length == 0 ? "Ubuntu servers that run somewhere else" : ""; add: Machines.selecting ? "" : "Add"; label: "Add a Server"; act => { Servers.opened = "add"; } }
+    Heading { text: "Not on Proxmox"; hint: Machines.own.length == 0 ? "Ubuntu servers that run somewhere else" : ""; add: Machines.selecting ? "" : "Add"; label: "Add a Server"; act => { Servers.opened = "add"; } selecting: Machines.selecting && Machines.own.length > 0; picked: Machines.own-picked; pick(on) => { Machines.pick-all("own", "", on); } }
     for m in Machines.own: MachineCard { host: "own"; whole: "own"; own: true; m: m; asked <=> root.asked; }
     Gap { }
     Heading { text: "For All Ubuntu Servers"; }

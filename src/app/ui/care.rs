@@ -82,6 +82,7 @@ impl App {
         if let Some(all) = view::renew(&m.get_own(), own, |a, b| a.vmid == b.vmid, |_, r| r) {
             m.set_own(all);
         }
+        m.set_own_picked(view::all_picked(slint::Model::iter(&m.get_own()).map(|o| o.picked)));
         self.show_picked_machines(&m);
         let g = w.global::<Servers>();
         let servers = self.servers();
@@ -485,6 +486,10 @@ impl App {
         let g = w.global::<Servers>();
         g.set_compared_bad(false);
         let Some((at, share)) = self.new_share() else { return g.set_compared(SharedString::new()) };
+        let off = self.nas.readings().find(|(a, _)| super::nas::host_of(a).eq_ignore_ascii_case(&share.server)).is_some_and(|(_, r)| r.datasets.iter().any(|d| d.path == share.path && !r.is_nfs(d)));
+        if off {
+            return g.set_compared("NFS is off for it now. Save turns it on, for this server only. The two can't be compared before that.".into());
+        }
         g.set_compared("Comparing the two…".into());
         let key = format!("{target} {at} {}:{}", share.server, share.path);
         if self.demo {
@@ -567,6 +572,10 @@ impl App {
                     self.warn(&target);
                 }
                 self.server_done(&target, &done);
+                if matches!(job, Job::Add(_) | Job::Replace(..)) && !self.demo {
+                    // (the TrueNAS let it in, or got NFS turned on)
+                    self.read_nas();
+                }
                 match &job {
                     Job::Update if self.updating.is_empty() || done.is_err() => self.tell(&target, &job, &done),
                     Job::Upgrade(_) => self.tell(&target, &job, &done),
@@ -678,6 +687,16 @@ impl App {
             Pick::Bulk(what) => return self.bulk_machines(&what),
             Pick::Select(on) => self.picked = on.then(BTreeSet::new),
             Pick::All => self.picked = Some(self.all_pickable()),
+            Pick::Part(whole, name, on) => {
+                let Some(w) = &self.main else { return };
+                let m = w.global::<Machines>();
+                let rows = if whole == OWN { Some(m.get_own()) } else { slint::Model::iter(&m.get_hosts()).find(|h| h.whole == whole.as_str() && h.name == name.as_str()).map(|h| h.machines) };
+                let below: BTreeSet<(String, u32)> = rows.iter().flat_map(slint::Model::iter).map(|r| (whole.clone(), r.vmid as u32)).collect();
+                let can = self.all_pickable();
+                if let Some(p) = &mut self.picked {
+                    if on { p.extend(below.intersection(&can).cloned()) } else { p.retain(|one| !below.contains(one)) };
+                }
+            }
             Pick::One(key, on) => {
                 let one = key.rsplit_once('/').and_then(|(whole, n)| Some((whole.to_string(), n.parse().ok()?)));
                 if let (Some(p), Some(one)) = (&mut self.picked, one) {
@@ -830,6 +849,8 @@ pub enum Pick {
     Select(bool),
     All,
     One(String, bool),
+    /// All below one heading.
+    Part(String, String, bool),
     Bulk(String),
 }
 
@@ -839,6 +860,7 @@ pub fn wire_machines(m: &Machines) {
     m.on_select(move |on| send(Pick::Select(on)));
     m.on_select_all(move || send(Pick::All));
     m.on_pick(move |key, on| send(Pick::One(key.into(), on)));
+    m.on_pick_all(move |whole, name, on| send(Pick::Part(whole.into(), name.into(), on)));
     m.on_start_bulk(move |what| send(Pick::Bulk(what.into())));
     m.on_put_key(|id, vmid| click(Click::PutKey(id.into(), vmid as u32)));
 }
