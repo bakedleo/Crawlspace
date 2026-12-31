@@ -2,14 +2,16 @@
 //! them.
 
 use super::*;
-use crate::{ChangeRow, FoundRow, MountRow, Shares};
+use super::people::made_up;
+use crate::{BulkRow, ChangeRow, FoundRow, PickRow, Shares, WhoRow};
+use crawlspace::core::accounts::{self, listed};
 use crawlspace::core::nas::{self as shares, Change, Dataset, Reading as Read, Wish};
-use crawlspace::core::rights::Level;
+use crawlspace::core::rights::{Level, Who};
 use crawlspace::core::settings::{OpenChange, Truenas};
 use crawlspace::core::ubuntu::{Mount, Share};
-use crawlspace::net::nas::{is_there, Nas, Secret};
+use crawlspace::net::nas::{is_there, Deed, Nas, Secret};
 use crawlspace::net::ubuntu::Job;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub struct One {
     pub client: Arc<Nas>,
@@ -35,8 +37,18 @@ impl One {
 pub struct All {
     /// By address, as in the settings.
     pub list: BTreeMap<String, One>,
-    edit: Option<Edit>,
+    /// The dataset whose page is open, or several that are changed at once.
+    edits: Vec<Edit>,
+    /// What was picked for all of those.
+    many: Option<Many>,
+    /// Those that wait until the one before them is changed, and how it went with the others.
+    queue: VecDeque<Edit>,
+    done: Vec<Outcome>,
     apply: Option<Apply>,
+    /// The datasets that are picked in the list, as TrueNAS and id, while some can be.
+    picked: Option<BTreeSet<(String, String)>>,
+    /// Those that a backup is started for, on the TrueNAS that Copies.of names.
+    pub(super) backing: Vec<String>,
     /// Setting up or changing a copy, which is work on two of them.
     pub(super) copying: bool,
     /// The addresses of the names that servers and TrueNAS go by.
@@ -46,11 +58,12 @@ pub struct All {
 impl All {
     /// A dataset is open.
     pub fn is_open(&self) -> bool {
-        self.edit.is_some()
+        !self.edits.is_empty()
     }
 
     pub fn close(&mut self) {
-        self.edit = None;
+        self.edits.clear();
+        self.many = None;
     }
 
     pub fn readings(&self) -> impl Iterator<Item = (&String, &Read)> {
@@ -69,7 +82,7 @@ impl All {
 
     /// What such a reading found. False: something else happened in the meantime, so it is old.
     pub fn heard(&mut self, address: &str, was: Option<Read>, r: Result<Box<Read>, String>) -> bool {
-        let busy = self.is_busy() || self.edit.is_some();
+        let busy = self.is_busy() || self.is_open();
         let Some(o) = self.list.get_mut(address).filter(|o| !busy && o.reading == was) else { return false };
         match r {
             Ok(r) => {
@@ -94,11 +107,40 @@ struct Edit {
     read: Wish,
     /// The same, or what taking over begins with.
     base: Wish,
+    /// What the page began with.
+    start: Wish,
     wish: Wish,
     /// By user@host, or by the host alone for one that Crawlspace does not look after: 0 not
     /// mounted, 1 read only, 2 read and change.
     servers: BTreeMap<String, i32>,
+    /// By name, where it is not as before.
+    people: BTreeMap<String, Level>,
+    /// The servers get what they need in all of its folders.
+    mend: bool,
     plan: Plan,
+}
+
+impl Edit {
+    fn is_touched(&self) -> bool {
+        self.wish != self.start || !self.servers.is_empty() || !self.people.is_empty() || self.mend
+    }
+}
+
+/// What was picked for several datasets. What is not in it stays as it is in each of them.
+#[derive(Default)]
+struct Many {
+    smb: Option<bool>,
+    nfs: Option<bool>,
+    servers: BTreeMap<String, i32>,
+    people: BTreeMap<String, Level>,
+}
+
+/// How it went with one of them.
+struct Outcome {
+    nas: String,
+    name: String,
+    problems: Vec<String>,
+    notes: Vec<String>,
 }
 
 #[derive(Default)]
@@ -111,9 +153,16 @@ struct Plan {
     problem: String,
 }
 
+impl Plan {
+    fn is_empty(&self) -> bool {
+        self.off.is_empty() && self.changes.is_empty() && self.on.is_empty()
+    }
+}
+
 struct Apply {
     nas: String,
     path: String,
+    name: String,
     /// The servers whose jobs still run.
     waiting: Vec<String>,
     changes: Vec<Change>,
@@ -161,9 +210,23 @@ pub enum What {
 
 pub enum Click {
     Open(String, String),
-    Smb(String, String, bool),
-    Nfs(String, String, bool),
+    Smb(bool),
+    Nfs(bool),
     Edited,
+    /// The person or group, and which of the levels in its list.
+    Person(String, i32),
+    /// The servers get into the folders that are closed to them.
+    Mend,
+    /// People (1) or servers (2) are added.
+    StartAdd(i32),
+    PickAdd(i32, bool),
+    Add,
+    Reset,
+    Select(bool),
+    SelectAll,
+    Pick(String, String, bool),
+    Bulk(String),
+    BackUp,
     /// The server by its user@host or its host, and what it may do.
     Server(String, i32),
     /// Undoes the change that was interrupted, or leaves all as it is now.
@@ -188,8 +251,19 @@ pub fn wire(w: &MainWindow) {
     let g = w.global::<Shares>();
     let send = |c| click(super::Click::Nas(c));
     g.on_open(move |n, d| send(Click::Open(n.into(), d.into())));
-    g.on_switch_smb(move |n, d, on| send(Click::Smb(n.into(), d.into(), on)));
-    g.on_switch_nfs(move |n, d, on| send(Click::Nfs(n.into(), d.into(), on)));
+    g.on_switch_smb(move |on| send(Click::Smb(on)));
+    g.on_switch_nfs(move |on| send(Click::Nfs(on)));
+    g.on_person_how(move |key, how| send(Click::Person(key.into(), how)));
+    g.on_mend(move || send(Click::Mend));
+    g.on_start_add(move |what| send(Click::StartAdd(what)));
+    g.on_pick_add(move |i, on| send(Click::PickAdd(i, on)));
+    g.on_add(move || send(Click::Add));
+    g.on_reset(move || send(Click::Reset));
+    g.on_select(move |on| send(Click::Select(on)));
+    g.on_select_all(move || send(Click::SelectAll));
+    g.on_pick(move |n, d, on| send(Click::Pick(n.into(), d.into(), on)));
+    g.on_start_bulk(move |what| send(Click::Bulk(what.into())));
+    g.on_back_up(move || send(Click::BackUp));
     g.on_edited(move || send(Click::Edited));
     g.on_server_how(move |key, how| send(Click::Server(key.into(), how)));
     g.on_put_back(move || send(Click::PutBack));
@@ -271,8 +345,8 @@ impl App {
 
     /// Only plans it, like everything else on the page: Save does it.
     fn take_over(&mut self) {
-        let Some(mut wish) = self.nas.edit.as_ref().filter(|e| e.wish.over.is_none()).and_then(|e| self.offer(e)?.ok()) else { return };
-        let Some(e) = &mut self.nas.edit else { return };
+        let Some(mut wish) = self.nas.edits.first().filter(|e| e.wish.over.is_none()).and_then(|e| self.offer(e)?.ok()) else { return };
+        let Some(e) = self.nas.edits.first_mut() else { return };
         // (what was picked for SMB stays)
         wish.smb = e.wish.smb;
         e.base = Wish { smb: e.base.smb, ..wish.clone() };
@@ -348,10 +422,8 @@ impl App {
             .list
             .iter()
             .map(|(address, o)| {
-                let mounted = |d: &Dataset| self.care.values().filter_map(|c| c.report()).filter(|r| self.mount_of(&r.mounts, address, &d.path).is_some()).count();
                 let ready = o.reading.as_ref().map(|r| r.on.iter().any(|s| s == "ssh") && (self.demo || shares::has_key(&r.keys, &key)));
-                let row = view::nas_row(address, o.reading.as_ref(), &o.problem, o.busy, mounted);
-                let row = self.with_backups(address, row);
+                let row = view::nas_row(address, o.reading.as_ref(), &o.problem, o.busy, |r, d| self.about(address, r, d));
                 crate::NasRow { ssh: match ready { Some(true) => "Open SSH", Some(false) => "Set Up SSH", None => "" }.into(), ..row }
             })
             .collect();
@@ -361,8 +433,91 @@ impl App {
             let who = if c.lines.is_empty() { String::new() } else { format!(", and {} its mount", c.lines.iter().map(|l| self.servers().into_iter().find(|s| s.target == l.0).map_or(l.0.clone(), |s| s.name)).collect::<Vec<_>>().join(" and ")) };
             format!("The last change of {} on {} was not finished. Put Back gives it the NFS shares from before{who}.", c.path, c.nas)
         }).unwrap_or_default().into());
+        self.show_picked();
         self.show_edit();
         self.show_copy();
+    }
+
+    /// What the list says about a dataset.
+    fn about(&self, nas: &str, r: &Read, d: &Dataset) -> view::About {
+        let base = Wish::of(r, d);
+        let mut who: Vec<(String, Level)> = vec![];
+        let rights = self.people.all.get(nas);
+        if let Some(r) = rights {
+            who.extend(r.people(&d.path).into_iter().map(|(_, n, l)| (n, l)));
+        }
+        let mounted: Vec<(String, i32)> = self.servers().iter().map(|s| (s.name.clone(), self.has(nas, &base, &d.path, &s.target))).filter(|s| s.1 > 0).collect();
+        who.extend(mounted.iter().map(|(n, how)| (n.clone(), Level::from_index(*how))));
+        if base.all != Level::None {
+            who.push(("every server".into(), base.all));
+        }
+        let closed = rights.is_some_and(|r| r.short(&d.path).is_some()) || self.people.closed.get(nas).is_some_and(|all| all.contains(&d.path));
+        let names: Vec<String> = mounted.into_iter().map(|m| m.0).collect();
+        view::About {
+            who: match accounts::who_can(&who) {
+                t if t.is_empty() && rights.is_some_and(|r| r.acls.contains_key(&d.path)) => "Nobody has access".into(),
+                t => t,
+            },
+            trouble: if closed { format!("{} can\u{2019}t open some folders in it. Open it to solve that", if names.is_empty() { "Servers".into() } else { listed(&names) }) } else { String::new() },
+            working: self.people.is_resetting(nas, &d.path),
+            picked: self.nas.picked.as_ref().is_some_and(|p| p.contains(&(nas.to_string(), d.id.clone()))),
+        }
+    }
+
+    // ---- several at once
+
+    /// How many are picked, and what can be done with all of them.
+    fn show_picked(&self) {
+        let Some(w) = &self.main else { return };
+        let g = w.global::<Shares>();
+        let Some(picked) = &self.nas.picked else { return g.set_selecting(false) };
+        let there: Vec<&(String, String)> = picked.iter().filter(|(nas, id)| self.dataset(nas, id).is_some()).collect();
+        g.set_selected(if there.is_empty() { "Pick the datasets that you want to change together.".into() } else { format!("{} selected", there.len()) }.into());
+        let mut all = vec![];
+        if !there.is_empty() {
+            all.push("Change");
+            if self.nas.list.len() > 1 && there.iter().all(|(nas, id)| *nas == there[0].0 && self.copy_of(nas, id).is_none()) {
+                all.push("Back Up");
+            }
+            if there.iter().all(|(nas, id)| self.dataset(nas, id).is_some_and(|(_, d)| self.people.all.get(nas).is_some_and(|r| r.acls.contains_key(&d.path)))) {
+                all.push("Reset Permissions");
+            }
+        }
+        // (the same buttons stay, so that none is pressed by mistake)
+        use slint::Model;
+        if g.get_bulk().iter().map(|b| b.text.to_string()).ne(all.iter().map(|t| t.to_string())) {
+            g.set_bulk(ModelRc::new(VecModel::from(all.into_iter().map(|t| BulkRow { text: t.into(), ..Default::default() }).collect::<Vec<_>>())));
+        }
+        g.set_selecting(true);
+    }
+
+    fn bulk(&mut self, what: &str) {
+        let Some(picked) = self.nas.picked.take() else { return };
+        let all: Vec<(String, String)> = picked.into_iter().filter(|(nas, id)| self.dataset(nas, id).is_some()).collect();
+        match what {
+            "Back Up" => {
+                if let Some((nas, _)) = all.first().cloned() {
+                    self.on_copy_click(super::copies::Click::BackUp(nas, all.into_iter().map(|a| a.1).collect()));
+                }
+            }
+            "Change" => self.open_datasets(all, false),
+            _ => self.open_datasets(all, true),
+        }
+        self.show_nas();
+    }
+
+    /// A dataset by its name, and more of it where another one has the same.
+    fn called(&self, nas: &str, id: &str) -> String {
+        let last = |id: &str| id.rsplit('/').next().unwrap_or_default().to_string();
+        let name = last(id);
+        let same: Vec<&String> = self.nas.readings().flat_map(|(a, r)| r.datasets.iter().map(move |d| (a, d))).filter(|(_, d)| last(&d.id) == name).map(|(a, _)| a).collect();
+        let place = host_of(nas).split('.').next().unwrap_or_default();
+        match same.iter().filter(|a| **a == nas).count() {
+            _ if same.len() < 2 => name,
+            0 | 1 => format!("{name} on {place}"),
+            _ if self.nas.list.len() > 1 => format!("{id} on {place}"),
+            _ => id.into(),
+        }
     }
 
     pub(super) fn say_nas(&self, text: &str, bad: bool) {
@@ -379,11 +534,8 @@ impl App {
         Some((r, r.datasets.iter().find(|d| d.id == id)?))
     }
 
-    fn open_dataset(&mut self, nas: String, id: String) {
-        if self.nas.edit.as_ref().is_some_and(|e| e.nas == nas && e.id == id) {
-            return;
-        }
-        let Some((r, d)) = self.dataset(&nas, &id) else { return };
+    fn begin(&self, nas: String, id: String) -> Option<Edit> {
+        let (r, d) = self.dataset(&nas, &id)?;
         let base = Wish::of(r, d);
         let mut wish = base.clone();
         if !base.nfs {
@@ -394,8 +546,32 @@ impl App {
         if base.all == Level::None && (!base.nfs || r.access(d).is_some()) {
             wish.network = self.usual_network(r);
         }
-        self.nas.edit = Some(Edit { nas, id, read: base.clone(), base, wish, servers: BTreeMap::new(), plan: Plan::default() });
+        Some(Edit { nas, id, read: base.clone(), base, start: wish.clone(), wish, servers: BTreeMap::new(), people: BTreeMap::new(), mend: false, plan: Plan::default() })
+    }
+
+    /// Opens the page of one, or the one that changes several. `reset`: that of the reset.
+    fn open_datasets(&mut self, all: Vec<(String, String)>, reset: bool) {
+        if all.len() == 1 && self.nas.many.is_none() && self.nas.edits.first().is_some_and(|e| (&e.nas, &e.id) == (&all[0].0, &all[0].1)) {
+            return;
+        }
+        let edits: Vec<Edit> = all.into_iter().filter_map(|(nas, id)| self.begin(nas, id)).collect();
+        if edits.is_empty() {
+            return;
+        }
+        self.nas.many = (edits.len() > 1).then(Many::default);
+        self.nas.edits = edits;
         self.look_up_places();
+        if let Some(w) = &self.main {
+            let g = w.global::<Shares>();
+            g.set_smb_pick(0);
+            g.set_nfs_pick(0);
+            g.set_inside(if reset { 4 } else { 0 });
+            g.set_straight(reset);
+            g.set_reset_message(SharedString::new());
+            // (the lists of the one before)
+            g.set_people(ModelRc::default());
+            g.set_servers(ModelRc::default());
+        }
         self.fill_edit();
         self.check_servers(false);
     }
@@ -403,24 +579,27 @@ impl App {
     /// Puts what was picked into the text boxes and lists.
     fn fill_edit(&mut self) {
         self.plan_edit();
-        let (Some(w), Some(e)) = (&self.main, &self.nas.edit) else { return };
+        let (Some(w), Some(e)) = (&self.main, self.nas.edits.first()) else { return };
         let g = w.global::<Shares>();
-        let owners = self.owners();
-        g.set_owner(owners.iter().position(|(_, o)| o.as_ref().map(|o| &o.0) == e.wish.owner.as_ref().map(|o| &o.0)).unwrap_or(0) as i32);
-        g.set_owners(view::strings(owners.into_iter().map(|o| o.0)));
-        g.set_network(e.wish.network.as_str().into());
-        g.set_new_network(e.base.all == Level::None || e.wish.over.as_ref().is_some_and(|o| o.networks.is_empty()));
-        g.set_all(e.wish.all as i32);
-        g.set_smb(e.wish.smb);
-        g.set_nfs(e.wish.nfs);
-        g.set_opened(format!("{}/{}", e.nas, e.id).into());
+        let many = self.nas.many.is_some();
+        if !many {
+            let owners = self.owners();
+            g.set_owner(owners.iter().position(|(_, o)| o.as_ref().map(|o| &o.0) == e.wish.owner.as_ref().map(|o| &o.0)).unwrap_or(0) as i32);
+            g.set_owners(view::strings(owners.into_iter().map(|o| o.0)));
+            g.set_network(e.wish.network.as_str().into());
+            g.set_new_network(e.base.all == Level::None || e.wish.over.as_ref().is_some_and(|o| o.networks.is_empty()));
+            g.set_all(e.wish.all as i32);
+            g.set_smb(e.wish.smb);
+            g.set_nfs(e.wish.nfs);
+        }
+        g.set_opened(if many { "many".into() } else { format!("{}/{}", e.nas, e.id) }.into());
         self.show_edit();
     }
 
     /// The users that files can belong to, with their groups. Nothing has to be picked: the first
     /// is made when it is needed.
     fn owners(&self) -> Vec<(String, Option<(String, String)>)> {
-        let Some(e) = &self.nas.edit else { return vec![] };
+        let Some(e) = self.nas.edits.first() else { return vec![] };
         let mut all: Vec<(String, String)> = self.nas.list.get(&e.nas).and_then(|o| o.reading.as_ref()).into_iter().flat_map(|r| &r.people).map(|p| (p.name.clone(), p.group.clone())).filter(|p| ![shares::SERVERS, shares::ADMIN, "root", "apps"].contains(&p.0.as_str())).collect();
         all.extend(e.base.owner.clone().filter(|(u, _)| u != shares::SERVERS && !all.iter().any(|a| a.0 == *u)));
         let first = [("Automatic (servers)".to_string(), Some((shares::SERVERS.into(), shares::SERVERS.into()))), ("The User on the Server".to_string(), None)];
@@ -428,12 +607,12 @@ impl App {
     }
 
     /// How a server has it now: 0 not mounted, 1 read only, 2 read and change.
-    fn has(&self, e: &Edit, path: &str, target: &str) -> i32 {
+    fn has(&self, nas: &str, base: &Wish, path: &str, target: &str) -> i32 {
         let host = target.split('@').nth(1).unwrap_or_default();
-        let mount = self.care.get(target).and_then(|c| c.report()).and_then(|r| self.mount_of(&r.mounts, &e.nas, path));
+        let mount = self.care.get(target).and_then(|c| c.report()).and_then(|r| self.mount_of(&r.mounts, nas, path));
         match mount {
             None => 0,
-            Some(m) if !m.read_only && (e.base.all == Level::Change || e.base.writers.iter().any(|w| w.eq_ignore_ascii_case(host))) => 2,
+            Some(m) if !m.read_only && (base.all == Level::Change || base.writers.iter().any(|w| w.eq_ignore_ascii_case(host))) => 2,
             Some(_) => 1,
         }
     }
@@ -475,23 +654,61 @@ impl App {
         }
         let (known, unknown): (Vec<_>, Vec<_>) = self.servers().into_iter().partition(|s| self.care.get(&s.target).is_some_and(|c| c.report().is_some()));
         let names = |all: Vec<String>| all.join(", ");
-        let now: Vec<String> = known.iter().filter(|s| self.has(e, path, &s.target) > 0).map(|s| s.name.clone()).collect();
-        let mut text = if now.is_empty() { "None of the servers that Crawlspace checked mounts it now.".to_string() } else { format!("Mounted now on {}. What you pick below for them stays allowed.", names(now)) };
+        let now: Vec<String> = known.iter().filter(|s| self.has(&e.nas, &e.base, path, &s.target) > 0).map(|s| s.name.clone()).collect();
+        let mut text = if now.is_empty() { "None of the servers that Crawlspace checked mounts it now.".to_string() } else { format!("Mounted now on {}. They stay allowed, unless you pick No Access for them.", names(now)) };
         if !unknown.is_empty() {
-            text += &format!(" Not checked: {}. If one of them uses it, pick that below, or it loses it.", names(unknown.into_iter().map(|s| s.name).collect()));
+            text += &format!(" Not checked: {}. If one of them uses it, press Add for it, or it loses the share.", names(unknown.into_iter().map(|s| s.name).collect()));
         }
         let strange: Vec<String> = self.others(e).into_iter().filter(|(h, how, _)| *how == 0 && !e.servers.contains_key(h)).map(|o| o.0).collect();
         if !strange.is_empty() {
-            text += &format!(" Also connected to this TrueNAS: {}. If it uses this dataset, pick that below, too.", names(strange));
+            text += &format!(" Also connected to this TrueNAS: {}. If it uses this dataset, press Add for it, too.", names(strange));
         }
         text
     }
 
     /// Works out what has to be done.
-    fn plan_edit(&mut self) {
-        let Some(e) = &self.nas.edit else { return };
-        let Some((r, d)) = self.dataset(&e.nas, &e.id) else { return };
+    pub fn plan_edit(&mut self) {
+        if let Some(m) = &self.nas.many {
+            for e in &mut self.nas.edits {
+                (e.wish.smb, e.wish.nfs) = (m.smb.unwrap_or(e.base.smb), m.nfs.unwrap_or(e.base.nfs));
+                (e.servers, e.people) = (m.servers.clone(), m.people.clone());
+            }
+        }
+        let plans: Vec<Plan> = self.nas.edits.iter().map(|e| self.plan_of(e)).collect();
+        self.nas.edits.iter_mut().zip(plans).for_each(|(e, p)| e.plan = p);
+    }
+
+    /// Other levels for people, and for servers that can't open some folders.
+    fn rights_of(&self, e: &Edit, d: &Dataset) -> Result<Option<Change>, String> {
+        if e.people.is_empty() && !e.mend {
+            return Ok(None);
+        }
+        let Some((r, acl)) = self.people.all.get(&e.nas).and_then(|r| Some((r, r.acls.get(&d.path)?))) else {
+            return Err(format!("{} did not say who has access to {} yet.", e.nas, d.name()));
+        };
+        let known = r.people(&d.path);
+        let mut new = vec![];
+        for (name, level) in &e.people {
+            match known.iter().find(|k| k.1 == *name) {
+                Some((who, _, now)) if now != level => new.push((*who, name.clone(), *level)),
+                Some(_) => {}
+                // (they would get nothing there, and nobody would be told)
+                None if *level != Level::None => return Err(format!("{} does not have {name} yet. Open {name} on the page Users and Groups and press Save, to have it there too.", e.nas)),
+                None => {}
+            }
+        }
+        if new.is_empty() && !e.mend {
+            return Ok(None);
+        }
+        match acl.problem() {
+            Some(why) => Err(format!("{why} Or use Reset Permissions, which starts clean with the access on this page.")),
+            None => Ok(Some(Change::Rights { path: d.path.clone(), new })),
+        }
+    }
+
+    fn plan_of(&self, e: &Edit) -> Plan {
         let mut p = Plan::default();
+        let Some((r, d)) = self.dataset(&e.nas, &e.id) else { return p };
         let mut wish = e.wish.clone();
         let nas_host = host_of(&e.nas).to_string();
         // (shares that others made are left alone until they are taken over)
@@ -514,7 +731,7 @@ impl App {
         }
         for s in self.servers() {
             let host = s.target.split('@').nth(1).unwrap_or_default().to_lowercase();
-            let now = self.has(e, &d.path, &s.target);
+            let now = self.has(&e.nas, &e.base, &d.path, &s.target);
             let how = match (wish.nfs, e.base.nfs) {
                 (true, _) => e.servers.get(&s.target).copied().unwrap_or(now),
                 (false, true) => 0,
@@ -522,6 +739,13 @@ impl App {
                 (false, false) => now,
             };
             let mount = self.care.get(&s.target).and_then(|c| c.report()).and_then(|r| self.mount_of(&r.mounts, &e.nas, &d.path));
+            if self.nas.many.is_some() && e.servers.get(&s.target).is_some_and(|h| *h != now) {
+                if !wish.nfs && e.servers[&s.target] > 0 {
+                    p.problem = format!("NFS is off for {}, so no server can mount it. Pick On for NFS.", d.name());
+                } else if wish.nfs && !ours {
+                    p.problem = format!("The NFS shares of {} were not made by Crawlspace. Open it on its own and press Take Over first.", d.name());
+                }
+            }
             if wish.nfs && ours && (how != now || e.servers.contains_key(&s.target)) {
                 set(&mut wish, &host, how);
             }
@@ -574,60 +798,290 @@ impl App {
                     p.changes.extend(wish.grant(d));
                 }
             }
+            Err(why) if self.nas.many.is_some() && why.starts_with("Add the servers") => p.problem = format!("NFS would be on for {}, and no server has access to it. Add one, or pick Off for NFS.", d.name()),
             Err(why) => p.problem = why.into(),
+        }
+        match self.rights_of(e, d) {
+            Ok(Some(c)) => {
+                // (it gives the servers what they need, too)
+                p.changes.retain(|c| !matches!(c, Change::Grant { .. }));
+                p.changes.push(c);
+            }
+            Ok(None) => {}
+            Err(why) => p.problem = why,
+        }
+        if self.people.is_busy() && !p.is_empty() {
+            p.problem = "Permissions are being changed now. Wait until that is done.".into();
         }
         if self.settings.open_change.is_some() && self.nas.apply.is_none() {
             p.problem = "A change before this one was interrupted. Go back to the list, and press Put Back or Leave It there first.".into();
         }
-        if let Some(e) = &mut self.nas.edit {
-            e.plan = p;
+        p
+    }
+
+    /// Hosts that are let in by name.
+    fn lets_in(e: &Edit, host: &str) -> i32 {
+        let is = |all: &[String]| all.iter().any(|h| h.eq_ignore_ascii_case(host));
+        if !e.base.nfs || e.base.all != Level::None { 0 } else if is(&e.base.writers) { 2 } else { is(&e.base.readers) as i32 }
+    }
+
+    /// Every server for a dataset, with what it may do, and whether its page lists it.
+    fn server_rows(&self, e: &Edit, d: &Dataset) -> Vec<(WhoRow, bool)> {
+        let mut out: Vec<(WhoRow, bool)> = self
+            .servers()
+            .iter()
+            .map(|s| {
+                let c = self.care.get(&s.target);
+                let now = self.has(&e.nas, &e.base, &d.path, &s.target);
+                let let_in = Self::lets_in(e, s.target.split('@').nth(1).unwrap_or_default());
+                let picked = e.servers.get(&s.target).copied();
+                let details = match c.and_then(|c| c.report()) {
+                    _ if picked.is_some_and(|h| h > 0) && now == 0 => "Gets it when you press Save".into(),
+                    Some(_) if let_in > 0 && now == 0 => "Allowed to use it, but it does not mount it".into(),
+                    Some(_) if now > 0 => format!("{}. Mounted", s.place),
+                    Some(_) => s.place.clone(),
+                    None if c.is_some_and(|c| c.is_busy()) => "Checking what it mounts\u{2026}".into(),
+                    None => "Not checked, so Crawlspace does not know what it mounts".into(),
+                };
+                let level = picked.unwrap_or(now.max(let_in));
+                (WhoRow { key: s.target.as_str().into(), name: s.name.as_str().into(), details: details.into(), kind: 2, level, by: Default::default() }, picked.is_some() || now > 0 || let_in > 0)
+            })
+            .collect();
+        out.extend(self.others(e).into_iter().map(|(h, how, line)| {
+            let listed = how > 0 || e.servers.contains_key(&h);
+            (WhoRow { key: h.as_str().into(), name: h.into(), details: line.into(), kind: 2, level: how, by: Default::default() }, listed)
+        }));
+        out
+    }
+
+    /// Everybody for a dataset, with the level that is picked.
+    fn levels(&self, e: &Edit, path: &str) -> Vec<(Who, String, Level)> {
+        let mut all = self.people.all.get(&e.nas).map(|r| r.people(path)).unwrap_or_default();
+        all.iter_mut().for_each(|p| p.2 = e.people.get(&p.1).copied().unwrap_or(p.2));
+        all
+    }
+
+    /// What each has now in several datasets, such as "Read only in videos".
+    fn spread(names: &[(String, i32)], total: usize) -> String {
+        let one = |how: i32, what: &str| {
+            let all: Vec<String> = names.iter().filter(|n| n.1 == how).map(|n| n.0.clone()).collect();
+            match all.len() {
+                0 => None,
+                n if n == total => Some(format!("{what} in all {total}")),
+                _ => Some(format!("{what} in {}", listed(&all))),
+            }
+        };
+        let text = [one(2, "read and change"), one(1, "read only")].into_iter().flatten().collect::<Vec<_>>().join(", ");
+        let mut c = text.chars();
+        c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+    }
+
+    /// The people of the page and those that can be added to it.
+    fn people_rows(&self) -> (Vec<WhoRow>, Vec<PickRow>) {
+        let all = &self.people.all;
+        let Some(m) = &self.nas.many else {
+            let Some((e, (_, d))) = self.nas.edits.first().and_then(|e| Some((e, self.dataset(&e.nas, &e.id)?))) else { return Default::default() };
+            let levels = self.levels(e, &d.path);
+            return view::who(all, &e.nas, &d.path, &levels, |n, l| l != Level::None || e.people.contains_key(n));
+        };
+        // (by name; a group comes before the people)
+        let mut found: BTreeMap<(bool, usize, String), Vec<(String, i32)>> = BTreeMap::new();
+        for e in &self.nas.edits {
+            let Some((r, (_, d))) = all.get(&e.nas).zip(self.dataset(&e.nas, &e.id)) else { continue };
+            for (i, (who, name, now)) in r.people(&d.path).into_iter().enumerate() {
+                found.entry((matches!(who, Who::Person(_)), if name == accounts::EVERY_SMB || name == accounts::EVERYBODY { i } else { 0 }, name)).or_default().push((self.called(&e.nas, &e.id), now as i32));
+            }
         }
+        let members = view::members(all);
+        let (mut rows, mut adds) = (vec![], vec![]);
+        for ((person, _, name), each) in found {
+            let has: Vec<(String, i32)> = each.into_iter().filter(|e| e.1 > 0).collect();
+            let kind = !person as i32;
+            if has.is_empty() && !m.people.contains_key(&name) {
+                adds.push(PickRow { key: name.as_str().into(), head: Default::default(), details: members(&name).into(), name: name.into(), kind, on: false });
+            } else {
+                let details = if has.is_empty() { "Added now. Gets it when you press Save".into() } else { Self::spread(&has, self.nas.edits.len()) };
+                rows.push(WhoRow { key: name.as_str().into(), details: details.into(), kind, level: m.people.get(&name).map_or(0, |l| *l as i32 + 1), name: name.into(), by: Default::default() });
+            }
+        }
+        view::heads(&mut adds);
+        (rows, adds)
+    }
+
+    /// The same for the servers.
+    fn mount_rows(&self) -> (Vec<WhoRow>, Vec<PickRow>) {
+        let pick = |r: WhoRow| PickRow { key: r.key, head: Default::default(), name: r.name, details: r.details, kind: 2, on: false };
+        let edits: Vec<(&Edit, &Dataset)> = self.nas.edits.iter().filter_map(|e| Some((e, self.dataset(&e.nas, &e.id)?.1))).collect();
+        let Some(m) = &self.nas.many else {
+            let Some((e, d)) = edits.first() else { return Default::default() };
+            let (on, off): (Vec<_>, Vec<_>) = self.server_rows(e, d).into_iter().partition(|r| r.1);
+            return (on.into_iter().map(|r| r.0).collect(), off.into_iter().map(|r| pick(r.0)).collect());
+        };
+        let (mut rows, mut adds) = (vec![], vec![]);
+        for s in self.servers() {
+            let has: Vec<(String, i32)> = edits.iter().map(|(e, d)| (self.called(&e.nas, &e.id), self.has(&e.nas, &e.base, &d.path, &s.target).max(Self::lets_in(e, s.target.split('@').nth(1).unwrap_or_default())))).filter(|h| h.1 > 0).collect();
+            let known = self.care.get(&s.target).and_then(|c| c.report()).is_some();
+            let row = WhoRow { key: s.target.as_str().into(), name: s.name.as_str().into(), details: if known { s.place.as_str() } else { "Not checked, so Crawlspace does not know what it mounts" }.into(), kind: 2, level: m.servers.get(&s.target).map_or(0, |h| h + 1), by: Default::default() };
+            if has.is_empty() && !m.servers.contains_key(&s.target) {
+                adds.push(pick(row));
+            } else {
+                let details = if has.is_empty() { "Added now. Gets it when you press Save".into() } else { Self::spread(&has, edits.len()) };
+                rows.push(WhoRow { details: details.into(), ..row });
+            }
+        }
+        (rows, adds)
+    }
+
+    /// What one plan does, line by line.
+    fn lines(&self, e: &Edit) -> Vec<(String, String)> {
+        let name = |target: &str| self.servers().into_iter().find(|s| s.target == target).map_or(target.to_string(), |s| s.name);
+        let mut rows: Vec<(String, String)> = e.plan.off.iter().map(|(t, at)| (format!("Take It Off {}", name(t)), format!("Out of fstab, and no longer mounted at {at}"))).collect();
+        for c in &e.plan.changes {
+            match c {
+                Change::Rights { path, new } => {
+                    let own = self.people.all.get(&e.nas).is_some_and(|r| r.unknown_servers(path)) && new.iter().any(|n| n.2 != Level::Change);
+                    let more = if own { ". Servers use this by NFS as their own users, so apps on them can lose access, too" } else { "" };
+                    for (_, who, level) in new {
+                        rows.push((match level {
+                            Level::None => format!("Take Away the Access of {who}"),
+                            Level::Read => format!("Let {who} Read It"),
+                            Level::Change => format!("Let {who} Read and Change It"),
+                        }, format!("Also the files and folders that are there now{more}")));
+                    }
+                    if e.mend {
+                        rows.push(("Open All Folders to the Servers".into(), "What their shares let them do, they can do in each folder then".into()));
+                    }
+                }
+                Change::DropNfs(_) if e.wish.over.is_some() => rows.push((c.text().0, "The files stay, and its servers get in by the new ones. They may wait for a moment".into())),
+                c => rows.push(c.text()),
+            }
+        }
+        for (t, at, s) in &e.plan.on {
+            rows.push((format!("{} on {}", if at.is_some() { "Mount It Again" } else { "Mount It" }, name(t)), format!("At {}, {}, now and at each start", s.target(), if s.read_only { "read only" } else { "read and change" })));
+        }
+        rows
     }
 
     fn show_edit(&self) {
         let Some(w) = &self.main else { return };
         let g = w.global::<Shares>();
-        let Some(e) = &self.nas.edit else {
+        let Some(e) = self.nas.edits.first() else {
+            g.set_inside(0);
+            g.set_touched(false);
             return g.set_opened(SharedString::new());
         };
         let Some((_, d)) = self.dataset(&e.nas, &e.id) else { return };
-        let name = |target: &str| self.servers().into_iter().find(|s| s.target == target).map_or(target.to_string(), |s| s.name);
-        let let_in = |host: &str| e.base.nfs && e.base.all == Level::None && e.base.readers.iter().chain(&e.base.writers).any(|h| h.eq_ignore_ascii_case(host));
-        let mut servers: Vec<MountRow> = self
-            .servers()
-            .iter()
-            .map(|s| {
-                let c = self.care.get(&s.target);
-                let details = match c.and_then(|c| c.report()) {
-                    Some(_) if let_in(s.target.split('@').nth(1).unwrap_or_default()) && self.has(e, &d.path, &s.target) == 0 => format!("{}. Allowed to use it, but it does not mount it", s.place),
-                    Some(_) => s.place.clone(),
-                    None if c.is_some_and(|c| c.is_busy()) => "Checking what it mounts…".into(),
-                    None => "Not checked, so Crawlspace does not know what it mounts".into(),
-                };
-                MountRow { key: s.target.as_str().into(), name: s.name.as_str().into(), details: details.into(), how: e.servers.get(&s.target).copied().unwrap_or_else(|| self.has(e, &d.path, &s.target)), other: false }
-            })
-            .collect();
-        servers.extend(self.others(e).into_iter().map(|(h, how, line)| MountRow { key: h.as_str().into(), name: h.into(), details: line.into(), how, other: true }));
-        g.set_closing(self.closing(e, &d.path).into());
-        let mut rows: Vec<ChangeRow> = vec![];
-        for (t, at) in &e.plan.off {
-            rows.push(ChangeRow { title: format!("Take It Off {}", name(t)).into(), details: format!("Out of fstab, and no longer mounted at {at}").into() });
+        let many = self.nas.many.as_ref();
+        let names: Vec<String> = self.nas.edits.iter().map(|e| self.called(&e.nas, &e.id)).collect();
+        let total = names.len();
+        g.set_many(many.is_some());
+        g.set_locked(d.locked || d.path.is_empty());
+        g.set_working(self.nas.edits.iter().any(|e| self.nas.list.get(&e.nas).is_some_and(|o| o.busy)));
+        g.set_touched(if let Some(m) = many { m.smb.is_some() || m.nfs.is_some() || !m.servers.is_empty() || !m.people.is_empty() } else { e.is_touched() });
+        let is_on = |all: Vec<bool>| match all.iter().filter(|o| **o).count() {
+            0 => format!("Off for all {total}"),
+            n if n == total => format!("On for all {total}"),
+            _ => format!("On for {}", listed(&names.iter().zip(&all).filter(|n| *n.1).map(|n| n.0.clone()).collect::<Vec<_>>())),
+        };
+        if many.is_some() {
+            g.set_title(format!("{total} Datasets").into());
+            g.set_line(format!("{}. What you leave on Don\u{2019}t Change stays as it is in each of them.", listed(&names)).into());
+            g.set_smb_text(is_on(self.nas.edits.iter().map(|e| e.base.smb).collect()).into());
+            g.set_nfs_text(is_on(self.nas.edits.iter().map(|e| e.base.nfs).collect()).into());
+            g.set_nfs(self.nas.edits.iter().any(|e| e.wish.nfs));
+        } else {
+            g.set_title(d.name().into());
+            g.set_line(format!("{} on {}, {}{}", d.id, e.nas, machines::size(d.used), if d.locked { ". Locked" } else { "" }).into());
+            let (action, text) = self.backup_of(&e.nas, &e.id);
+            g.set_backup(action.into());
+            g.set_backup_text(text.into());
         }
-        rows.extend(e.plan.changes.iter().map(|c| match c {
-            Change::DropNfs(_) if e.wish.over.is_some() => (c.text().0, "The files stay, and its servers get in by the new ones. They may wait for a moment".into()),
-            c => c.text(),
-        }).map(|(t, d)| ChangeRow { title: t.into(), details: d.into() }));
-        for (t, at, s) in &e.plan.on {
-            rows.push(ChangeRow { title: format!("{} on {}", if at.is_some() { "Mount It Again" } else { "Mount It" }, name(t)).into(), details: format!("At {}, {}, now and at each start", s.target(), if s.read_only { "read only" } else { "read and change" }).into() });
+        // people
+        let (rows, _) = self.people_rows();
+        if let Some(all) = view::renew(&g.get_people(), rows, |a, b| a.key == b.key, |_, r| r) {
+            g.set_people(all);
         }
-        if let Some(all) = view::renew(&g.get_servers(), servers, |a, b| a.key == b.key, |_, r| r) {
+        let known = |e: &Edit| self.dataset(&e.nas, &e.id).is_some_and(|(_, d)| self.people.all.get(&e.nas).is_some_and(|r| r.acls.contains_key(&d.path)));
+        let ready = self.nas.edits.iter().all(known);
+        let without = self.nas.edits.iter().find(|e| !known(e));
+        g.set_people_ready(ready);
+        g.set_people_hint(match without {
+            Some(e) if self.people.is_reading(&e.nas) || self.nas.list.get(&e.nas).is_some_and(|o| o.busy) => "Asking the TrueNAS\u{2026}".into(),
+            Some(_) => String::new(),
+            None if many.is_some() => "Who can open at least one of them from Windows".into(),
+            None if !e.wish.smb => "Who can open it from Windows. SMB is off now, so nobody can".into(),
+            None => "Who can open it from Windows".into(),
+        }.into());
+        let problem = match without {
+            Some(e) => self.people.problems.get(&e.nas).cloned().unwrap_or_default(),
+            None if many.is_none() => {
+                let r = &self.people.all[&e.nas];
+                r.strangers(&d.path).map(|s| format!("Also {s}, which nobody has here. That is left from a deleted account, or came with drives from another TrueNAS. Reset Permissions clears it.")).unwrap_or_default()
+            }
+            None => String::new(),
+        };
+        g.set_people_problem(problem.into());
+        // servers
+        let (rows, _) = self.mount_rows();
+        if let Some(all) = view::renew(&g.get_servers(), rows, |a, b| a.key == b.key, |_, r| r) {
             g.set_servers(all);
         }
+        g.set_servers_hint(if many.is_some() { "Each is mounted at /mnt, under its own name".to_string() } else { format!("Where it is mounted, at /mnt/{}", d.name()) }.into());
+        let about = self.dataset(&e.nas, &e.id).map(|(r, d)| self.about(&e.nas, r, d).trouble).unwrap_or_default();
+        g.set_closed(match (many, about.is_empty()) {
+            (None, false) if e.mend => "They open when you press Save".into(),
+            (None, false) => about.replace(". Open it to solve that", ""),
+            _ => String::new(),
+        }.into());
+        g.set_mending(e.mend);
+        g.set_closing(if many.is_some() { String::new() } else { self.closing(e, &d.path) }.into());
+        let owner = match &e.wish.owner {
+            Some((u, _)) => format!("What they write belongs to {u}"),
+            None => "What they write belongs to the user on the server".into(),
+        };
+        g.set_options_text(format!("{}. {owner}", match e.wish.all {
+            Level::None => "Only the servers above can connect",
+            Level::Read => "Every server in the network can read it",
+            Level::Change => "Every server in the network can read and change it",
+        }).into());
+        // what comes of it: the same for several datasets is one line
+        let mut rows: Vec<(String, Vec<(String, String)>)> = vec![];
+        for (e, name) in self.nas.edits.iter().zip(&names) {
+            for (title, details) in self.lines(e) {
+                match rows.iter_mut().find(|r| r.0 == title) {
+                    Some(r) if many.is_some() => r.1.push((name.clone(), details)),
+                    _ => rows.push((title, vec![(name.clone(), details)])),
+                }
+            }
+        }
+        let rows: Vec<ChangeRow> = rows.into_iter().map(|(title, each)| {
+            let mut names: Vec<String> = each.iter().map(|e| e.0.clone()).collect();
+            names.dedup();
+            let same = each.iter().all(|e| e.1 == each[0].1);
+            let of = if names.len() == total { format!("All {total}") } else { listed(&names) };
+            let details = if many.is_none() { each[0].1.clone() } else if same { format!("{of}. {}", each[0].1) } else { of };
+            ChangeRow { title: title.into(), details: details.into() }
+        }).collect();
         if let Some(all) = view::renew(&g.get_changes(), rows, |a, b| a.title == b.title, |_, r| r) {
             g.set_changes(all);
         }
-        g.set_message(e.plan.problem.as_str().into());
-        let offer = if e.wish.over.is_some() { None } else { self.offer(e) };
+        g.set_message(self.nas.edits.iter().map(|e| e.plan.problem.as_str()).find(|p| !p.is_empty()).unwrap_or_default().into());
+        // the reset
+        g.set_reset_title(if many.is_some() { listed(&names) } else { d.name().into() }.into());
+        g.set_reset_who(if many.is_some() {
+            "The people and servers there keep what they have now. Everybody else loses access".into()
+        } else {
+            let mut who: Vec<(String, Level)> = self.levels(e, &d.path).into_iter().map(|(_, n, l)| (n, l)).collect();
+            if e.wish.nfs {
+                who.extend(self.server_rows(e, d).into_iter().filter(|r| r.1).map(|(r, _)| (r.name.into(), Level::from_index(r.level))));
+            }
+            match accounts::who_can(&who) {
+                t if t.is_empty() => "Nobody has access then. Add people on its page first, if somebody should".into(),
+                t => format!("{t}. Everybody else loses access"),
+            }
+        }.into());
+        // about shares that others made
+        let offer = if e.wish.over.is_some() || many.is_some() { None } else { self.offer(e) };
         let now = self.dataset(&e.nas, &e.id).map(|(r, d)| shares::who_now(r, d)).unwrap_or_default();
         g.set_can_take_over(matches!(offer, Some(Ok(_))));
         g.set_offer(match offer {
@@ -639,48 +1093,214 @@ impl App {
 
     fn edited(&mut self) {
         let owners = self.owners();
-        let (Some(w), Some(e)) = (&self.main, &mut self.nas.edit) else { return };
+        let Some(w) = &self.main else { return };
         let g = w.global::<Shares>();
-        e.wish.network = g.get_network().trim().into();
-        e.wish.all = Level::from_index(g.get_all());
-        // (by the name, as the list may have changed since it was shown)
-        use slint::Model;
-        if let Some(name) = g.get_owners().row_data(g.get_owner().max(0) as usize) {
-            if let Some(o) = owners.iter().find(|o| name == o.0.as_str()) {
-                e.wish.owner = o.1.clone();
+        if let Some(m) = &mut self.nas.many {
+            let pick = |i: i32| match i { 1 => Some(true), 2 => Some(false), _ => None };
+            (m.smb, m.nfs) = (pick(g.get_smb_pick()), pick(g.get_nfs_pick()));
+        } else if let Some(e) = self.nas.edits.first_mut() {
+            e.wish.network = g.get_network().trim().into();
+            e.wish.all = Level::from_index(g.get_all());
+            // (by the name, as the list may have changed since it was shown)
+            use slint::Model;
+            if let Some(name) = g.get_owners().row_data(g.get_owner().max(0) as usize) {
+                if let Some(o) = owners.iter().find(|o| name == o.0.as_str()) {
+                    e.wish.owner = o.1.clone();
+                }
             }
         }
         self.plan_edit();
         self.show_edit();
     }
 
+    /// `how` is a place in the list of levels: for several, the first is that nothing changes.
+    fn person_how(&mut self, name: String, how: i32) {
+        if let Some(m) = &mut self.nas.many {
+            match how {
+                1.. => m.people.insert(name, Level::from_index(how - 1)),
+                _ => m.people.remove(&name),
+            };
+        } else if let Some((path, nas)) = self.nas.edits.first().and_then(|e| Some((self.dataset(&e.nas, &e.id)?.1.path.clone(), e.nas.clone()))) {
+            let now = self.people.all.get(&nas).and_then(|r| r.people(&path).into_iter().find(|p| p.1 == name)).map(|p| p.2);
+            let level = Level::from_index(how);
+            let e = &mut self.nas.edits[0];
+            if now == Some(level) {
+                e.people.remove(&name);
+            } else {
+                e.people.insert(name, level);
+            }
+        }
+        self.plan_edit();
+        self.show_edit();
+    }
+
+    fn server_how(&mut self, key: String, how: i32) {
+        if let Some(m) = &mut self.nas.many {
+            match how {
+                1.. => m.servers.insert(key, how - 1),
+                _ => m.servers.remove(&key),
+            };
+        } else if let Some(e) = self.nas.edits.first() {
+            let Some((_, d)) = self.dataset(&e.nas, &e.id) else { return };
+            let named = Self::lets_in(e, key.split('@').next_back().unwrap_or_default());
+            let as_before = match key.contains('@') {
+                true => named == 0 && self.has(&e.nas, &e.base, &d.path, &key) == how,
+                false => named == how,
+            };
+            let e = &mut self.nas.edits[0];
+            if as_before {
+                e.servers.remove(&key);
+            } else {
+                e.servers.insert(key, how);
+            }
+        }
+        self.plan_edit();
+        self.show_edit();
+    }
+
+    fn start_add(&mut self, what: i32) {
+        let rows = if what == 1 { self.people_rows().1 } else { self.mount_rows().1 };
+        let Some(w) = &self.main else { return };
+        let g = w.global::<Shares>();
+        g.set_adds(ModelRc::new(VecModel::from(rows)));
+        g.set_adds_count(0);
+        g.set_add_level(0);
+        g.set_inside(what);
+    }
+
+    fn add(&mut self) {
+        use slint::Model;
+        let Some(w) = &self.main else { return };
+        let g = w.global::<Shares>();
+        let (people, how) = (g.get_inside() == 1, g.get_add_level() + 1);
+        let keys: Vec<String> = g.get_adds().iter().filter(|a| a.on).map(|a| a.key.into()).collect();
+        g.set_adds_count(0);
+        g.set_inside(0);
+        for key in keys {
+            match &mut self.nas.many {
+                Some(m) if people => _ = m.people.insert(key, Level::from_index(how)),
+                Some(m) => _ = m.servers.insert(key, how),
+                None => {
+                    let Some(e) = self.nas.edits.first_mut() else { return };
+                    if people {
+                        e.people.insert(key, Level::from_index(how));
+                    } else {
+                        e.servers.insert(key, how);
+                    }
+                }
+            }
+        }
+        self.plan_edit();
+        self.show_edit();
+    }
+
+    /// Clean permissions for the open datasets, with the access that is on their pages.
+    fn reset(&mut self) {
+        let Some(w) = &self.main else { return };
+        let g = w.global::<Shares>();
+        let say = |why: String| g.set_reset_message(why.into());
+        if self.nas.is_busy() || self.people.is_busy() {
+            return say("Something else is being changed now. Wait until that is done.".into());
+        }
+        let mut each: BTreeMap<String, Vec<Deed>> = BTreeMap::new();
+        let (mut paths, mut lost) = (vec![], vec![]);
+        for e in &self.nas.edits {
+            if e.wish != e.start || !e.servers.is_empty() {
+                return say(format!("Press Save on the page of {} first, for the shares and servers that you changed there.", self.called(&e.nas, &e.id)));
+            }
+            // (what is known can have changed since the page was opened)
+            let Some((r, path)) = self.dataset(&e.nas, &e.id).and_then(|(_, d)| Some((self.people.all.get(&e.nas)?, &d.path))).filter(|(r, p)| r.acls.contains_key(*p)) else {
+                return say(format!("{} is not there any more, or its TrueNAS does not answer. Nothing was reset.", self.called(&e.nas, &e.id)));
+            };
+            if r.unknown_servers(path) {
+                // (a new list can only name whom the TrueNAS knows)
+                lost.push(self.called(&e.nas, &e.id));
+            }
+            let levels = self.levels(e, path).into_iter().map(|(w, _, l)| (w, l)).collect();
+            each.entry(e.nas.clone()).or_default().push(Deed::Reset(vec![path.clone()], levels));
+            paths.push((e.nas.clone(), path.clone()));
+        }
+        if !lost.is_empty() {
+            return say(format!("Servers would lose {} by NFS, as the TrueNAS does not know their users. Open its page first, and press Take Over, or pick Automatic (servers) for Files Belong To under NFS Options.", listed(&lost)));
+        }
+        let names: Vec<String> = self.nas.edits.iter().map(|e| self.called(&e.nas, &e.id)).collect();
+        let names = listed(&names);
+        self.nas.close();
+        self.do_deeds(each.into_iter().map(|(on, all)| (on, Deed::Several(all))).collect(), format!("The permissions of {names} are reset. TrueNAS has a snapshot from before, with crawlspace-before in its name."), paths);
+        self.show_nas();
+    }
+
     // ---- applying
 
     fn apply(&mut self) {
-        let busy = |a: &All, n: &str| a.apply.is_some() || a.list.get(n).is_some_and(|o| o.busy);
         self.plan_edit();
-        let Some(e) = self.nas.edit.as_ref().filter(|e| e.plan.problem.is_empty() && !busy(&self.nas, &e.nas)) else { return self.show_edit() };
-        let Some((r, d)) = self.dataset(&e.nas, &e.id) else { return };
-        let (path, seen) = (d.path.clone(), r.nfs.clone());
-        let e = self.nas.edit.take().unwrap();
-        // (written down first, for when the PC goes off in the middle of it)
-        let lines = |(t, at): &(String, String)| Some((t.clone(), at.clone(), crawlspace::core::ubuntu::lines_of(&self.care.get(t)?.report()?.fstab, at)));
-        let gone: Vec<_> = e.plan.off.iter().filter_map(lines).collect();
-        let before: Vec<_> = seen.iter().filter(|s| s.path.trim_end_matches('/') == path).cloned().collect();
-        let nfs = e.plan.changes.iter().any(|c| matches!(c, Change::MakeNfs(_) | Change::SetNfs(_) | Change::DropNfs(_)));
-        self.settings.open_change = (nfs || !gone.is_empty()).then(|| OpenChange { nas: e.nas.clone(), path: path.clone(), shares: before, lines: gone.clone() });
-        self.save();
-        self.nas.apply = Some(Apply { nas: e.nas.clone(), path, waiting: e.plan.off.iter().map(|o| o.0.clone()).collect(), changes: e.plan.changes, seen, on: e.plan.on, gone, step: Phase::LettingGo, problems: vec![], notes: vec![], lost: false });
-        if let Some(o) = self.nas.list.get_mut(&e.nas) {
-            o.busy = true;
+        let busy = self.nas.apply.is_some() || self.nas.edits.iter().any(|e| self.nas.list.get(&e.nas).is_none_or(|o| o.busy));
+        if busy || self.nas.edits.iter().any(|e| !e.plan.problem.is_empty()) {
+            return self.show_edit();
+        }
+        self.nas.queue = self.nas.edits.drain(..).filter(|e| !e.plan.is_empty()).collect();
+        self.nas.many = None;
+        self.nas.done.clear();
+        for e in &self.nas.queue {
+            if let Some(o) = self.nas.list.get_mut(&e.nas) {
+                o.busy = true;
+            }
         }
         self.say_nas("", false);
+        self.begin_next();
         self.show_nas();
-        if e.plan.off.is_empty() {
-            return self.apply_changes();
+    }
+
+    /// Starts on the next one that waits. Each is worked out again, as the one before it changed
+    /// something. When none is left, it says how it went.
+    fn begin_next(&mut self) {
+        while let Some(mut e) = self.nas.queue.pop_front() {
+            let name = self.called(&e.nas, &e.id);
+            let there = self.dataset(&e.nas, &e.id).map(|(r, d)| (Wish::of(r, d) == e.read, d.path.clone(), r.nfs.clone()));
+            e.plan = self.plan_of(&e);
+            let (path, seen) = match there {
+                Some((true, path, seen)) if e.plan.problem.is_empty() => (path, seen),
+                Some((true, ..)) => {
+                    self.nas.done.push(Outcome { nas: e.nas, name, problems: vec![e.plan.problem], notes: vec![] });
+                    continue;
+                }
+                _ => {
+                    self.nas.done.push(Outcome { nas: e.nas, name, problems: vec!["It was changed elsewhere meanwhile, so nothing was done.".into()], notes: vec![] });
+                    continue;
+                }
+            };
+            // (written down first, for when the PC goes off in the middle of it)
+            let lines = |(t, at): &(String, String)| Some((t.clone(), at.clone(), crawlspace::core::ubuntu::lines_of(&self.care.get(t)?.report()?.fstab, at)));
+            let gone: Vec<_> = e.plan.off.iter().filter_map(lines).collect();
+            let before: Vec<_> = seen.iter().filter(|s| s.path.trim_end_matches('/') == path).cloned().collect();
+            let nfs = e.plan.changes.iter().any(|c| matches!(c, Change::MakeNfs(_) | Change::SetNfs(_) | Change::DropNfs(_)));
+            self.settings.open_change = (nfs || !gone.is_empty()).then(|| OpenChange { nas: e.nas.clone(), path: path.clone(), shares: before, lines: gone.clone() });
+            self.save();
+            self.nas.apply = Some(Apply { nas: e.nas.clone(), path, name, waiting: e.plan.off.iter().map(|o| o.0.clone()).collect(), changes: e.plan.changes, seen, on: e.plan.on, gone, step: Phase::LettingGo, problems: vec![], notes: vec![], lost: false });
+            if e.plan.off.is_empty() {
+                return self.apply_changes();
+            }
+            for (target, at) in e.plan.off {
+                self.start_on(&target, Job::Remove(at));
+            }
+            return;
         }
-        for (target, at) in e.plan.off {
-            self.start_on(&target, Job::Remove(at));
+        let done = std::mem::take(&mut self.nas.done);
+        for d in &done {
+            if let Some(o) = self.nas.list.get_mut(&d.nas) {
+                o.busy = false;
+            }
+        }
+        let (good, bad): (Vec<&Outcome>, Vec<&Outcome>) = done.iter().partition(|d| d.problems.is_empty());
+        let mut text = vec![];
+        if !good.is_empty() {
+            let names: Vec<String> = good.iter().map(|d| d.name.clone()).collect();
+            let notes: Vec<String> = good.iter().flat_map(|d| d.notes.clone()).collect();
+            text.push(format!("{} {} changed. {}", listed(&names), if names.len() == 1 { "is" } else { "are" }, notes.join(" ")).trim().to_string());
+        }
+        text.extend(bad.iter().map(|d| format!("{}: {}", d.name, d.problems.join(" "))));
+        if !text.is_empty() {
+            self.say_nas(&text.join("\n"), !bad.is_empty());
         }
     }
 
@@ -689,6 +1309,13 @@ impl App {
             self.start_job(&id, vmid, job);
         } else {
             self.server_done(target, &Err("It is not running any more.".into()));
+        }
+    }
+
+    /// A job on an app ended. The change of a share could not begin on that server meanwhile.
+    pub fn server_was_busy(&mut self, target: &str) {
+        if self.nas.apply.as_ref().is_some_and(|a| a.waiting.iter().any(|t| t == target)) {
+            self.server_done(target, &Err("It was busy with one of its apps. Try again.".into()));
         }
     }
 
@@ -743,7 +1370,7 @@ impl App {
         let Some(c) = self.settings.open_change.clone().filter(|_| self.nas.apply.is_none()) else { return };
         let Some(o) = self.nas.list.get_mut(&c.nas).filter(|o| !o.busy) else { return self.say_nas(&format!("{} is not connected or busy. Try again in a moment.", c.nas), true) };
         o.busy = true;
-        self.nas.apply = Some(Apply { nas: c.nas.clone(), path: c.path.clone(), waiting: vec![], changes: vec![], seen: vec![], on: vec![], gone: c.lines, step: Phase::PuttingBack, problems: vec![], notes: vec![], lost: false });
+        self.nas.apply = Some(Apply { nas: c.nas.clone(), path: c.path.clone(), name: String::new(), waiting: vec![], changes: vec![], seen: vec![], on: vec![], gone: c.lines, step: Phase::PuttingBack, problems: vec![], notes: vec![], lost: false });
         let (client, demo) = (o.client.clone(), self.demo);
         self.rt.spawn(async move {
             let (done, r) = if demo { (Ok(()), None) } else { client.put_back(&c.path, &c.shares).await };
@@ -764,6 +1391,13 @@ impl App {
         if self.demo {
             let mut r = one.reading.clone().unwrap_or_default();
             changes.iter().for_each(|c| shares::made_up(&mut r, c));
+            if let Some(all) = self.people.all.get_mut(&nas) {
+                for c in &changes {
+                    if let Change::Rights { path, new } = c {
+                        made_up(all, &Deed::Rights(path.clone(), new.iter().map(|(w, _, l)| (*w, *l)).collect()));
+                    }
+                }
+            }
             slint::Timer::single_shot(Duration::from_millis(800), move || push(Cmd::Nas(Done::Changed(nas, Ok(()), Some(Box::new(r)), What::Shares))));
             return;
         }
@@ -793,19 +1427,31 @@ impl App {
 
     fn applied(&mut self) {
         let Some(a) = self.nas.apply.take() else { return };
-        if let Some(o) = self.nas.list.get_mut(&a.nas) {
-            o.busy = false;
-        }
-        let back = a.step == Phase::PuttingBack;
         if !a.lost {
             self.settings.open_change = None;
             self.save();
         }
-        if a.problems.is_empty() {
-            self.say_nas(&if back { format!("The shares of {} are as they were before.", a.path) } else { format!("The shares of {} are changed. {}", a.path, a.notes.join(" ")).trim().to_string() }, false);
-        } else {
-            self.say_nas(&a.problems.join("\n"), true);
+        self.read_rights(&a.nas);
+        if a.name.is_empty() {
+            // (one that was interrupted is undone)
+            if let Some(o) = self.nas.list.get_mut(&a.nas) {
+                o.busy = false;
+            }
+            if a.problems.is_empty() {
+                self.say_nas(&format!("The shares of {} are as they were before.", a.path), false);
+            } else {
+                self.say_nas(&a.problems.join("\n"), true);
+            }
+            return self.show_nas();
         }
+        self.nas.done.push(Outcome { nas: a.nas, name: a.name, problems: a.problems, notes: a.notes });
+        if a.lost {
+            for e in std::mem::take(&mut self.nas.queue) {
+                let name = self.called(&e.nas, &e.id);
+                self.nas.done.push(Outcome { nas: e.nas, name, problems: vec!["Not changed, because of that.".into()], notes: vec![] });
+            }
+        }
+        self.begin_next();
         self.show_nas();
     }
 
@@ -861,6 +1507,7 @@ impl App {
             Done::Read(address, r) => {
                 let Some(o) = self.nas.list.get_mut(&address) else { return };
                 o.busy = false;
+                let good = r.is_ok();
                 match r {
                     Ok(r) => {
                         o.reading = Some(*r);
@@ -875,10 +1522,15 @@ impl App {
                     }
                     Err(why) => {
                         log::warn!("TrueNAS: {why}");
-                        o.problem = why;
+                        o.problem = why.clone();
+                        self.people.lost(&address, why);
                     }
                 }
+                if good && self.main.as_ref().is_some_and(|w| matches!(w.get_page(), 7 | 8)) {
+                    self.read_rights(&address);
+                }
                 self.renew_edit();
+                self.show_people();
                 self.show_nas();
                 self.warn("");
             }
@@ -931,31 +1583,70 @@ impl App {
     }
 
     /// The open dataset, after something else was read: what the user picked stays.
-    fn renew_edit(&mut self) {
-        let Some(e) = &self.nas.edit else { return };
-        match self.dataset(&e.nas, &e.id).map(|(r, d)| Wish::of(r, d)) {
-            Some(now) if now == e.read => self.plan_edit(),
+    pub(super) fn renew_edit(&mut self) {
+        let now = |e: &Edit| self.dataset(&e.nas, &e.id).is_some_and(|(r, d)| Wish::of(r, d) == e.read);
+        if self.nas.edits.iter().all(now) {
+            self.plan_edit();
+        } else {
             // (it was changed elsewhere meanwhile)
-            _ => self.nas.edit = None,
+            self.nas.close();
+            self.say_nas("That was changed elsewhere meanwhile, so the page was closed. Nothing of it was saved.", true);
         }
     }
 
     pub fn on_nas_click(&mut self, c: Click) {
         match c {
-            Click::Open(nas, id) => self.open_dataset(nas, id),
-            Click::Smb(nas, id, on) => {
-                self.open_dataset(nas, id);
-                if let Some(e) = &mut self.nas.edit {
+            Click::Open(nas, id) => self.open_datasets(vec![(nas, id)], false),
+            Click::Smb(on) => {
+                if let Some(e) = self.nas.edits.first_mut() {
                     e.wish.smb = on;
                 }
                 self.fill_edit();
             }
-            Click::Nfs(nas, id, on) => {
-                self.open_dataset(nas, id);
-                if let Some(e) = &mut self.nas.edit {
+            Click::Nfs(on) => {
+                if let Some(e) = self.nas.edits.first_mut() {
                     e.wish.nfs = on;
                 }
                 self.fill_edit();
+            }
+            Click::Person(name, how) => self.person_how(name, how),
+            Click::Mend => {
+                if let Some(e) = self.nas.edits.first_mut() {
+                    e.mend = true;
+                }
+                self.plan_edit();
+                self.show_edit();
+            }
+            Click::StartAdd(what) => self.start_add(what),
+            Click::PickAdd(i, on) => {
+                if let Some(w) = &self.main {
+                    let g = w.global::<Shares>();
+                    g.set_adds_count(view::pick(&g.get_adds(), i, on));
+                }
+            }
+            Click::Add => self.add(),
+            Click::Reset => self.reset(),
+            Click::Select(on) => {
+                self.nas.picked = on.then(BTreeSet::new);
+                self.show_nas();
+            }
+            Click::SelectAll => {
+                let all = self.nas.list.iter().filter(|(_, o)| !o.busy).flat_map(|(a, o)| o.reading.iter().flat_map(|r| &r.datasets).filter(|d| !d.locked && !d.path.is_empty() && !self.people.is_resetting(a, &d.path)).map(move |d| (a.clone(), d.id.clone()))).collect();
+                self.nas.picked = Some(all);
+                self.show_nas();
+            }
+            Click::Pick(nas, id, on) => {
+                if let Some(p) = &mut self.nas.picked {
+                    if on { p.insert((nas, id)) } else { p.remove(&(nas, id)) };
+                }
+                self.show_nas();
+            }
+            Click::Bulk(what) => self.bulk(&what),
+            Click::BackUp => {
+                if let Some(e) = self.nas.edits.first() {
+                    let (nas, id) = (e.nas.clone(), e.id.clone());
+                    self.on_copy_click(super::copies::Click::BackUp(nas, vec![id]));
+                }
             }
             Click::Edited => self.edited(),
             Click::PutBack => self.put_back(),
@@ -964,18 +1655,12 @@ impl App {
                 self.save();
                 self.show_nas();
             }
-            Click::Server(key, how) => {
-                if let Some(e) = &mut self.nas.edit {
-                    e.servers.insert(key, how);
-                }
-                self.plan_edit();
-                self.show_edit();
-            }
+            Click::Server(key, how) => self.server_how(key, how),
             Click::TakeOver => self.take_over(),
             Click::Copy(c) => self.on_copy_click(c),
             Click::Apply => self.apply(),
             Click::Cancel => {
-                self.nas.edit = None;
+                self.nas.close();
                 self.show_edit();
             }
             Click::Refresh => {
@@ -1026,7 +1711,7 @@ impl App {
         let ours = self.settings.truenas.iter().any(|t| t.address == address && t.key_ours);
         self.settings.forget_nas(address);
         self.people.forget(address);
-        self.nas.edit = None;
+        self.nas.close();
         if let Some(o) = self.nas.list.remove(address).filter(|_| ours && !self.demo) {
             self.rt.spawn(async move { o.client.drop_key().await });
         }
@@ -1050,7 +1735,7 @@ impl App {
             return push(Cmd::Nas(Done::Changed(address, Ok(()), Some(Box::new(r)), What::Ssh)));
         }
         if key.trim().is_empty() {
-            return self.say_nas("This PC has no SSH key yet. Make one on the SSH Keys page first.", true);
+            return self.say_nas("This PC has no SSH key yet. Make one under Machines, Standard Setup, SSH Key of This PC first.", true);
         }
         o.busy = true;
         let client = o.client.clone();
@@ -1109,7 +1794,7 @@ impl App {
             all.push(match m.address() {
                 Some(a) => (a.to_lowercase(), format!("{}, {}", m.name, m.place())),
                 None if !m.running => (String::new(), format!("{}, {}, is off", m.name, m.place())),
-                None => (String::new(), format!("{}, {}. Give it one on the Virtual Machines page with Set IP and DNS Name", m.name, m.place())),
+                None => (String::new(), format!("{}, {}. Give it one on its page under Machines, with Network", m.name, m.place())),
             });
         }
         if self.demo {

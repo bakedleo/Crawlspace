@@ -130,7 +130,7 @@ pub async fn clean_up(client: &Client, unifi: Option<&Unifi>, name: &str, mac: &
             client.delete(&c.node, c.vmid).await.map_err(told)?;
             log::info!("deleted unfinished machine {} on {}", c.vmid, c.node);
         }
-        [c] => return Err(format!("The machine is called {} by now, so it stays. Remove it on the Virtual Machines page.", c.name)),
+        [c] => return Err(format!("The machine is called {} by now, so it stays. Delete it on its page under Machines.", c.name)),
         _ => return Err("More than one machine has this MAC address, so nothing was deleted.".into()),
     }
     if there.is_empty() {

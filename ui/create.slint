@@ -178,13 +178,13 @@ export component NewPage inherits Rectangle {
     property <string> share-name;
     property <string> share-message;
     if New.waiting != "": Page {
-        of: "Virtual Machines";
+        of: "Machines";
         title: "Add a Machine";
         back => { New.cancel(); }
         Hint { text: New.waiting; font-size: 14px; }
     }
     if New.waiting == "" && New.steps.length > 0 && New.cleaning == 3: Page {
-        of: "Virtual Machines";
+        of: "Machines";
         title: "Deleted";
         back => { New.cancel(); }
         save: "Add a Machine";
@@ -194,7 +194,7 @@ export component NewPage inherits Rectangle {
     }
     if New.waiting == "" && New.steps.length > 0 && New.cleaning != 3: Page {
         property <bool> stuck: New.failed != "" && (New.cleaning == 0 || New.cleaning == 4);
-        of: "Virtual Machines";
+        of: "Machines";
         title: New.made-title;
         back => { New.cancel(); }
         message: New.cleaning == 4 ? New.clean-text : New.failed;
@@ -232,7 +232,7 @@ export component NewPage inherits Rectangle {
                 padding: 14px;
                 padding-left: 18px;
                 padding-right: 18px;
-                Line { icon: Ic.storage; title: "Not All Shares Are Mounted"; description: New.no-shares + "\nOnce that is solved, mount it on the Ubuntu Servers page."; }
+                Line { icon: Ic.storage; title: "Not All Shares Are Mounted"; description: New.no-shares + "\nOnce that is solved, mount it on the page of the machine."; }
             }
         }
         Gap { }
@@ -249,7 +249,7 @@ export component NewPage inherits Rectangle {
         }
     }
     if New.waiting == "" && New.steps.length == 0: Page {
-        of: "Virtual Machines";
+        of: "Machines";
         title: "Add a Machine";
         back => { New.cancel(); }
         message: New.message;

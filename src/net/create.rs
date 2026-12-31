@@ -240,7 +240,7 @@ async fn run(m: &mut Making, step: Step, client: &Client, shell: &Arc<dyn Ssh>, 
             log::warn!("setup ended with {:?}: {}", said.code, end.into_iter().rev().collect::<Vec<_>>().join("\n"));
             Err(match said.code {
                 Some(WRONG_MACHINE) => format!("Another machine answers at {}, so nothing was changed on it. Correct the name in your router.", plan.dns),
-                Some(NO_PACKAGES) => "Ubuntu could not install the packages. Check their names on the Ubuntu Servers page and the machine’s way to the internet.".into(),
+                Some(NO_PACKAGES) => "Ubuntu could not install the packages. Check their names under Machines, Standard Setup, and the machine’s way to the internet.".into(),
                 _ => "The setup did not finish. Logs on the About page say why.".into(),
             })
         }

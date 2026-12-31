@@ -1,5 +1,5 @@
 // The Windows 11 Settings look shared with Porchlight: colors, cards and menu entries.
-import { Button, ScrollView, Switch } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, ScrollView, Switch } from "std-widgets.slint";
 export global Look {
     // the settings window width, so cards can size their control column without a layout loop
     in-out property <length> window-width: 980px;
@@ -170,7 +170,18 @@ export global Ic {
     out property <string> max: "\u{E922}"; out property <string> min: "\u{E921}"; out property <string> resize: "\u{E740}";
     out property <string> tag: "\u{E8EC}"; out property <string> link: "\u{E71B}"; out property <string> lock: "\u{E72E}"; out property <string> wrench: "\u{E90F}";
     out property <string> check: "\u{E73E}"; out property <string> back: "\u{E72B}"; out property <string> next: "\u{E76C}"; out property <string> bin: "\u{E74D}"; out property <string> people: "\u{E716}";
+    // the symbol for a kind of WhoRow
+    public pure function kind(kind: int) -> string { return kind == 0 ? root.person : kind == 1 ? root.people : kind == 2 ? root.server : root.storage; }
 }
+
+// Somebody or something with access, or a dataset that somebody can open.
+// kind: 0 a person, 1 a group, 2 a server, 3 a dataset. level: which one of the list is picked
+// by: it comes from this group, so it is not changed here
+export struct WhoRow { key: string, name: string, details: string, kind: int, level: int, by: string }
+// One that can be added. head: the title above it, if it is the first of its kind
+export struct PickRow { key: string, head: string, name: string, details: string, kind: int, on: bool }
+// What can be done with all that are picked in a list. question: asked before it is done, or ""
+export struct BulkRow { text: string, question: string }
 
 // A round or square button with only a symbol. The label is for screen readers.
 export component IconButton inherits Rectangle {
@@ -213,6 +224,17 @@ export component State inherits HorizontalLayout {
     Text { text: root.text; font-size: 12px; color: Look.text-dim; vertical-alignment: center; }
 }
 
+// A check box that follows what the app says.
+export component Tick inherits Mid {
+    in property <bool> on;
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback switched(bool);
+    changed on => { c.checked = root.on; }
+    init => { c.checked = root.on; }
+    c := CheckBox { accessible-label: root.label; enabled: root.enabled; toggled => { root.switched(self.checked); } }
+}
+
 // A card for one thing in a list: symbol, name, a line about it, its state and its quick buttons.
 // With `opens` a click on it opens its page.
 export component RowCard inherits Card {
@@ -227,13 +249,18 @@ export component RowCard inherits Card {
     in property <bool> opens;
     // the room for the buttons, so that the states of a list are below each other
     in property <length> buttons;
+    // the list is one to pick from: a check box comes first, and a click changes it
+    in property <bool> selecting;
+    in property <bool> picked;
+    in property <bool> can-pick: true;
+    callback pick(bool);
     callback open();
     min-height: 62px;
-    background: root.opens && ta.has-hover ? Look.card-hover : Look.card;
+    background: ta.enabled && ta.has-hover ? Look.card-hover : Look.card;
     property <bool> focused;
     border-width: root.focused ? 2px : 1px;
     border-color: root.focused ? Look.text : Look.card-border;
-    if root.opens: fs := FocusScope {
+    if root.opens && !root.selecting: fs := FocusScope {
         focus-on-click: false;
         accessible-role: button;
         accessible-label: "Open " + root.title;
@@ -244,13 +271,14 @@ export component RowCard inherits Card {
             return reject;
         }
     }
-    ta := TouchArea { enabled: root.opens; clicked => { root.open(); } }
+    ta := TouchArea { enabled: root.selecting ? root.can-pick : root.opens; clicked => { if (root.selecting) { root.pick(!root.picked); } else { root.open(); } } }
     HorizontalLayout {
         padding-left: 18px;
         padding-right: root.opens ? 14px : 18px;
         padding-top: 10px;
         padding-bottom: 10px;
         spacing: 16px;
+        if root.selecting: Tick { label: root.title; on: root.picked; enabled: root.can-pick; switched(on) => { root.pick(on); } }
         Mid { Icon { text: root.icon; width: 20px; font-size: 18px; } }
         VerticalLayout {
             horizontal-stretch: 1;
@@ -261,7 +289,7 @@ export component RowCard inherits Card {
         }
         if root.state-text != "": State { state: root.state; text: root.state-text; width: root.state-width; }
         HorizontalLayout { min-width: root.buttons; spacing: 8px; alignment: end; @children }
-        if root.opens: Mid { Icon { text: Ic.next; font-size: 12px; color: Look.text-dim; } }
+        if root.opens && !root.selecting: Mid { Icon { text: Ic.next; font-size: 12px; color: Look.text-dim; } }
     }
 }
 
@@ -376,12 +404,26 @@ export component Page inherits VerticalLayout {
     in property <string> message;
     // it has something that Save has not saved
     in property <bool> dirty;
+    // the page that it was opened from has: Back keeps that, and only the menu asks
+    in property <bool> held;
+    // buttons beside the title
+    in property <[string]> tools;
+    // while things are picked in the list: how many, and what can be done with them
+    in property <bool> selecting;
+    in property <string> selected;
+    in property <[BulkRow]> bulk;
+    property <BulkRow> asked;
+    callback tool(string);
+    callback bulk-clicked(string);
+    callback unselect();
     callback close-notice();
     callback back();
     callback saved();
     callback also-clicked();
-    changed dirty => { Nav.dirty = root.dirty; }
-    init => { Nav.dirty = root.dirty; Nav.asking = false; }
+    property <bool> unsaved: root.dirty || root.held;
+    changed unsaved => { Nav.dirty = root.unsaved; }
+    changed selected => { root.asked = { text: "", question: "" }; }
+    init => { Nav.dirty = root.unsaved; Nav.asking = false; }
     HorizontalLayout {
         vertical-stretch: 0;
         padding-left: 28px;
@@ -400,6 +442,7 @@ export component Page inherits VerticalLayout {
         if root.of != "" && Look.window-width >= 900px: Mid { Icon { text: Ic.next; font-size: 14px; color: Look.text-dim; } }
         Text { text: root.title; font-size: 28px; font-weight: 600; color: Look.text; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; accessible-role: text; accessible-label: root.title; }
         if root.state-text != "": HorizontalLayout { horizontal-stretch: 0; padding-right: 18px; State { state: root.state; text: root.state-text; } }
+        HorizontalLayout { horizontal-stretch: 0; spacing: 8px; for t in root.tools: Mid { Button { text: t; clicked => { root.tool(t); } } } }
     }
     sv := ScrollView {
         property <length> now: self.content-y;
@@ -424,6 +467,18 @@ export component Page inherits VerticalLayout {
             Mid { Icon { text: Ic.info; width: 20px; font-size: 18px; } }
             Text { horizontal-stretch: 1; text: root.notice; font-size: 14px; color: root.notice-bad ? Look.bad : Look.text; vertical-alignment: center; wrap: word-wrap; }
             Mid { Button { text: "OK"; clicked => { root.close-notice(); } } }
+        }
+    }
+    if root.selecting && !Nav.asking: Bar {
+        HorizontalLayout {
+            spacing: 8px;
+            Text { horizontal-stretch: 1; text: root.asked.question != "" ? root.asked.question : root.selected; font-size: 14px; color: Look.text; vertical-alignment: center; wrap: word-wrap; }
+            if root.asked.question == "": HorizontalLayout {
+                spacing: 8px;
+                for b[i] in root.bulk: Button { text: b.text; accessible-label: b.text + " Selected"; primary: i == 0; clicked => { if (b.question != "") { root.asked = b; } else { root.bulk-clicked(b.text); } } }
+            }
+            if root.asked.question != "": Button { text: root.asked.text; primary: true; clicked => { root.bulk-clicked(root.asked.text); root.asked = { text: "", question: "" }; } }
+            Button { text: "Cancel"; clicked => { if (root.asked.question != "") { root.asked = { text: "", question: "" }; } else { root.unselect(); } } }
         }
     }
     if Nav.asking: Bar {
@@ -474,3 +529,39 @@ export component Heading inherits HorizontalLayout {
     if root.add != "": Mid { Button { text: root.add; accessible-label: root.label; enabled: root.ready; clicked => { root.act(); } } }
 }
 
+// Who has access, each with the level to pick. many: for several datasets at once.
+export component WhoList inherits VerticalLayout {
+    in property <[WhoRow]> rows;
+    in property <bool> many;
+    // for screen readers, such as " in photos"
+    in property <string> of;
+    in property <bool> enabled: true;
+    callback level(string, int);
+    spacing: 6px;
+    for r in root.rows: VerticalLayout {
+        if r.by == "": SettingCard { icon: Ic.kind(r.kind); title: r.name; description: r.details; control-width: 200px; fill: true; ComboBox { accessible-label: r.name + root.of; enabled: root.enabled; model: root.many ? ["Don\u{2019}t Change", "No Access", "Read Only", "Read and Change"] : ["No Access", "Read Only", "Read and Change"]; current-index: r.level; selected => { root.level(r.key, self.current-index); } } }
+        if r.by != "": RowCard { icon: Ic.kind(r.kind); title: r.name; sub: r.details; state: 3; state-text: r.by; state-width: 184px; }
+    }
+}
+
+// The page that adds some to a list, with one level for all of them.
+export component AddPage inherits Page {
+    in property <[PickRow]> rows;
+    in property <int> count;
+    // without: they only go into a group
+    in property <bool> levels: true;
+    in-out property <int> level;
+    in property <string> none: "Everybody has access already";
+    callback pick(int, bool);
+    save: "Add";
+    save-label: root.title;
+    save-ready: root.count > 0;
+    if root.levels: SettingCard { icon: Ic.key; title: "Access"; description: "For all that you pick below"; control-width: 200px; fill: true; ComboBox { accessible-label: "Access"; model: ["Read Only", "Read and Change"]; current-index <=> root.level; } }
+    if root.rows.length == 0: EmptyCard { icon: Ic.check; title: "Nothing to Add"; sub: root.none; }
+    for r[i] in root.rows: VerticalLayout {
+        spacing: 6px;
+        if r.head != "" && (i > 0 || root.levels): Gap { }
+        if r.head != "": Heading { text: r.head; }
+        RowCard { icon: Ic.kind(r.kind); title: r.name; sub: r.details; selecting: true; picked: r.on; pick(on) => { root.pick(i, on); } }
+    }
+}

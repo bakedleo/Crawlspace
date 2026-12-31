@@ -218,10 +218,10 @@ impl Plan {
             return Some("No storage of this server may hold system images yet. On the Proxmox web page open Datacenter > Storage, edit “local” and add Import to its content. Then open this window again.".into());
         }
         if !valid_user(&self.user) || self.user == "root" {
-            return Some("Type the user for your servers on the Ubuntu Servers page first.".into());
+            return Some("Type the user for your servers under Machines, Standard Setup first.".into());
         }
         if self.key.is_empty() {
-            return Some("This PC has no SSH key yet. Create one on the SSH Keys page first.".into());
+            return Some("This PC has no SSH key yet. Create one under Machines, Standard Setup first.".into());
         }
         if !valid_host(&self.dns) || self.dns == "localhost" || crate::core::settings::is_ip(&self.dns) {
             return Some("Type the name that this machine gets in DNS, such as photo-server.lan.".into());
@@ -240,7 +240,7 @@ impl Plan {
                 return Some(format!("Two of the shares are called {}. Pick one of them.", s.name));
             }
         }
-        self.setup.problem().map(|p| format!("{p} It is on the Ubuntu Servers page."))
+        self.setup.problem().map(|p| format!("{p} It is under Machines, Standard Setup."))
     }
 
     pub fn steps(&self) -> Vec<Step> {

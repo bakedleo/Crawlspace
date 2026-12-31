@@ -223,7 +223,7 @@ impl Host {
             Some(Progress::Failed(_)) => (Dot::Problem, "Problem"),
             None if self.link != Link::Connected || m.away => (Dot::Idle, "Not known"),
             None if m.running => (Dot::Good, "Running"),
-            None => (Dot::Idle, "Stopped"),
+            None => (Dot::Idle, "Off"),
         }
     }
 
@@ -362,21 +362,12 @@ impl Machine {
         format!("VM {} on {}", self.vmid, self.node)
     }
 
-    /// Why a machine that is on is not among the servers for SSH.
-    pub fn left_out(&self) -> Option<String> {
-        if !self.running || self.guest.windows {
-            return None;
+    /// Where SSH or Remote Desktop goes, or why they don't.
+    pub fn reach(&self) -> String {
+        match self.address() {
+            Some(a) if self.running && !self.guest.windows && !self.can_ssh() => format!("{a} does not answer SSH, and Proxmox does not know its system."),
+            _ => self.about_address(),
         }
-        let why = if self.is_nas() {
-            "A TrueNAS, which gets no key and no setup from here.".into()
-        } else if self.can_ssh() {
-            return None;
-        } else if self.address().is_none() {
-            self.about_address()
-        } else {
-            format!("{} does not answer SSH, and Proxmox does not know its system.", self.address().unwrap_or_default())
-        };
-        Some(format!("{} ({}): {why}", self.name, self.place()))
     }
 
     /// A Windows, which is reached by Remote Desktop.
@@ -538,15 +529,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn why_a_machine_is_left_out() {
+    fn where_ssh_goes() {
         let ssh = Machine { vmid: 7, node: "b".into(), name: "photos".into(), running: true, dns: Some("photos.lan".into()), guest: Guest { linux: true, ..Default::default() }, ..Default::default() };
-        assert_eq!(ssh.left_out(), None);
+        assert_eq!(ssh.reach(), "SSH goes to photos.lan.");
         let silent = Machine { guest: Guest::default(), ..ssh.clone() };
-        assert_eq!(silent.left_out().unwrap(), "photos (VM 7 on b): photos.lan does not answer SSH, and Proxmox does not know its system.");
-        assert!(Machine { name: "nas-TrueNAS-1".into(), ..ssh.clone() }.left_out().unwrap().contains("A TrueNAS"));
+        assert_eq!(silent.reach(), "photos.lan does not answer SSH, and Proxmox does not know its system.");
         let shared = Machine { dns: None, unnamed: Some(("photos.lan".into(), Unnamed::Shared)), ..ssh.clone() };
-        assert!(shared.left_out().unwrap().contains("Several machines"));
-        assert_eq!(Machine { running: false, ..silent }.left_out(), None);
+        assert!(shared.reach().contains("Several machines"));
+        assert_eq!(Machine { running: false, ..silent }.reach(), "SSH goes to photos.lan.");
     }
 
     #[test]
@@ -672,7 +662,7 @@ mod tests {
         let mut w = demo()[0].reading.machines[0].clone();
         assert!(!w.can_desktop());
         w.guest = Guest { windows: true, ..Default::default() };
-        assert!(w.can_desktop() && !w.can_ssh() && w.left_out().is_none());
+        assert!(w.can_desktop() && !w.can_ssh());
         assert_eq!(w.about_address(), "Remote Desktop goes to media-server.home.arpa.");
         w.dns = None;
         assert!(!w.can_desktop());

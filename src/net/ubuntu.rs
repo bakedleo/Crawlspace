@@ -262,9 +262,9 @@ async fn root(a: &Around, script: String) -> Result<String, String> {
     }
     log::warn!("{}: {:?} {}", a.target, said.code, said.messages);
     Err(match ssh::key_state(said.code, &said.messages) {
-        KeyState::NotThere => "The key of this PC is not on this server yet. Put it there on the SSH Keys page.",
+        KeyState::NotThere => "The key of this PC is not on this server yet. Press Put Key on Server.",
         KeyState::HostChanged => "Another server answers at this address now. If you installed it again, Open SSH shows how to forget the old one.",
-        _ if said.code == Some(1) && said.messages.contains("sudo") && said.messages.contains("password") => "sudo asks for a password on this server. Press Set Up Sudo on the SSH Keys page.",
+        _ if said.code == Some(1) && said.messages.contains("sudo") && said.messages.contains("password") => "sudo asks for a password on this server. Press Set Up Sudo.",
         _ => why(said.code),
     }
     .into())

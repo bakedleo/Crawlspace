@@ -4,14 +4,15 @@ A Windows tray app that looks after the virtual machines on your Proxmox servers
 
 **Work in progress.** There is no release yet. What works now:
 
-**Virtual machines**
+**Machines**
 
+- One list of all machines with their state and updates, and one page for each: power, SSH, updates, shares and network. Pick several to update, start, restart or shut down together
 - See the machines of one or more Proxmox servers or clusters, and start, shut down, restart or force them to stop, also from the notification area
 - Create a machine: pick its disk, memory, processors and the ones it runs on. Ubuntu gets your user, your key and the same standard setup every time; other systems start from an installer on the server
 - Set the IP address and DNS name of a machine in UniFi, and delete a machine with its entry there
 - Open SSH in PowerShell, or Remote Desktop for Windows machines, with one click
 
-**Ubuntu servers**
+**Ubuntu servers**, on the same pages
 
 - See what each server lacks of your standard setup, its updates and its mounts, and put that right
 - Start, stop and restart the programs you installed on a server and its Docker containers. The services that come with Ubuntu are left out
@@ -24,6 +25,7 @@ A Windows tray app that looks after the virtual machines on your Proxmox servers
 
 - Share datasets by SMB and NFS, pick which servers may read or change each one, and mount it on them in the same step. NFS shares that are there already can be taken over
 - Keep people and groups the same on all your TrueNAS servers, and pick what each may do in a dataset
+- See on each page only who or what has access, and add others. Change, back up or reset several datasets at once
 - Reset permissions that are a mess, after a snapshot
 - Back up a dataset each night to another TrueNAS, with older versions, and use the copy when the first one is gone
 
@@ -43,8 +45,8 @@ Creating Ubuntu machines also needs a storage that may hold system images: on th
 
 - The token is encrypted for your Windows account, and never written to the log.
 - Processor affinity is the one thing Proxmox lets only root change. The command therefore also adds an SSH key of the app to the server, which can start one small script that sets affinity and nothing else. The key's file is in `%AppData%\Crawlspace`.
-- Crawlspace connects by DNS name and never by IP address. It makes the DNS name from the machine's name in Proxmox, by the pattern on the General page, and checks that the name leads to the machine. You can type another name for each machine.
-- UniFi is optional. With a local admin of the gateway, Crawlspace reserves the address of a new machine and adds its DNS name. This uses the API of UniFi's own web page, which Ubiquiti does not support for others. The app adds entries, and never changes one that somebody filled in. It deletes one only together with its machine, found by the MAC address, or when you pick it in the list of entries that are left over. With Set IP and DNS Name you change the entry of a machine that exists. A name that another device has is only moved after you say yes. The password is encrypted for your Windows account.
+- Crawlspace connects by DNS name and never by IP address. It makes the DNS name from the machine's name in Proxmox, by the pattern on the General page, and checks that the name leads to the machine. You can type another name for each machine, on its Network page.
+- UniFi is optional. With a local admin of the gateway, Crawlspace reserves the address of a new machine and adds its DNS name. This uses the API of UniFi's own web page, which Ubiquiti does not support for others. The app adds entries, and never changes one that somebody filled in. It deletes one only together with its machine, found by the MAC address, or when you pick it in the list of entries that are left over. On the Network page of a machine you change the entry of a machine that exists. A name that another device has is only moved after you say yes. The password is encrypted for your Windows account.
 - You can import a private key of your own. It is kept in your `.ssh` folder under a new name, readable only by your Windows account, and nothing that is there is overwritten. With a passphrase it is kept without it, because Crawlspace signs in by itself.
 - Copy Private Key keeps the key out of the clipboard history and the cloud clipboard, and takes it out of the clipboard after a minute.
 - A server's certificate is remembered at first contact. If it changes, the app stops and says so.

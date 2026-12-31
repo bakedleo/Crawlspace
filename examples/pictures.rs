@@ -12,6 +12,7 @@ use crawlspace::core::appearance::palette;
 use crawlspace::core::create::{demo_places, mac_of};
 use crawlspace::core::icon::{icon_style, ICONS};
 use crawlspace::core::pattern::Pattern;
+use crawlspace::core::ssh::KeyState;
 use crawlspace::core::rights::{Level, Who};
 use crawlspace::core::machines::{demo, Action, Link, Progress};
 use crawlspace::net::create::Making;
@@ -90,17 +91,11 @@ fn copies(w: &MainWindow, name: &str) {
     let task = |id: &str, went, why: &str| Some(Task { source: format!("tank/{id}"), host: "truenas.home.arpa".into(), days: 30, hour: 2, went, at: at(1), why: why.into(), whole: true, ..Default::default() });
     let photos = one("photos", 640, task("photos", Went::Good, ""));
     let g = w.global::<Shares>();
-    if name == "shares-open" {
-        let rows = g.get_rows().row_data(0).unwrap().datasets;
-        for (i, d) in rows.iter().enumerate() {
-            rows.set_row_data(i, DatasetRow { backup: "Back Up".into(), backup_text: "A copy each night that nobody can change, with older versions".into(), ..d });
-        }
-    }
     let c = w.global::<Copies>();
     match name {
         "shares-copies" => {
             let r = crawlspace::core::nas::Reading { datasets: vec![], copies: vec![one("archive", 1434, task("archive", Went::Bad, "Connection refused")), photos], ..crawlspace::core::nas::demo() };
-            let row = view::nas_row("truenas-2.home.arpa", Some(&r), "", false, |_| 0);
+            let row = view::nas_row("truenas-2.home.arpa", Some(&r), "", false, |_, _| Default::default());
             let first = g.get_rows().row_data(0).unwrap();
             g.set_rows(ModelRc::new(VecModel::from(vec![row, first])));
         }
@@ -124,10 +119,34 @@ fn copies(w: &MainWindow, name: &str) {
     }
 }
 
-/// Made-up Ubuntu servers; the first is open.
-fn servers(g: &Servers) {
+/// What the list says of the made-up machines.
+fn known(h: &crawlspace::core::machines::Host, m: &crawlspace::core::machines::Machine) -> view::Known {
+    let k = |key, system: &str, word: Option<(i32, &str)>| view::Known { target: format!("alex@{}.home.arpa", m.name), key: Some(key), system: system.into(), word: word.map(|(d, t)| (d, t.into())), picked: m.name != "web", ..Default::default() };
+    match (h.id.as_str(), m.name.as_str()) {
+        ("attic", "media-server") => k(KeyState::Works, "Ubuntu 24.04.3 LTS", Some((1, "12 updates"))),
+        (_, "files") => k(KeyState::Works, "Ubuntu 26.04 LTS", Some((0, "Up to date"))),
+        (_, "web") => k(KeyState::NotThere, "Ubuntu 24.04.3 LTS", None),
+        _ => view::Known { picked: m.name == "test-bench", ..Default::default() },
+    }
+}
+
+/// The made-up Ubuntu server that is open, and one that is not on Proxmox.
+fn servers(w: &MainWindow, name: &str) {
+    let g = w.global::<Servers>();
+    let m = w.global::<Machines>();
+    let own = view::Known { target: "alex@garage-pi.home.arpa".into(), key: Some(KeyState::Works), system: "Ubuntu 24.04.3 LTS".into(), word: Some((1, "1 update".into())), ..Default::default() };
+    m.set_own(ModelRc::new(VecModel::from(vec![view::own_row(0, "garage-pi", "garage-pi.home.arpa", own)])));
+    g.set_summary("13 Updates on 2 Servers".into());
+    g.set_about_summary("3 of them for security. Checked 21:05".into());
+    g.set_can_update_all(true);
+    g.set_snapshot(true);
+    if name == "machines-select" {
+        m.set_selected("3 selected".into());
+        let one = |text: &str, question: &str| BulkRow { text: text.into(), question: question.into() };
+        m.set_bulk(view::bulk(&m.get_bulk(), vec![one("Update", ""), one("Start", ""), one("Restart", "Restart media-server and files?"), one("Shut Down", "Shut down media-server and files?")]).unwrap());
+        m.set_selecting(true);
+    }
     let share = |source: &str, target: &str, state, text: &str, can_mount| ShareRow { source: source.into(), target: target.into(), state, state_text: text.into(), question: "Take it off?".into(), can_mount };
-    let row = |vmid, name: &str, details: &str, state, text: &str, action: &str| ServerRow { whole: "attic".into(), host: "attic".into(), vmid, name: name.into(), details: details.into(), state, state_text: text.into(), checked: true, action: action.into(), ..Default::default() };
     let shares = vec![
         share("truenas.home.arpa:/mnt/tank/videos, by NFS", "/mnt/videos", 0, "Mounted", false),
         share("old-nas.home.arpa:/volume1/video, by NFS. Not added by Crawlspace", "/mnt/old-nas", 2, "Not mounted", true),
@@ -145,78 +164,111 @@ fn servers(g: &Servers) {
         app(true, "speedtest", "Container of example/speedtest. Stays off when the server restarts", 3, "Off"),
     ];
     let differences = vec![DifferenceRow { title: "Time zone".into(), change: "Etc/UTC becomes Europe/Amsterdam".into() }];
-    g.set_rows(ModelRc::new(VecModel::from(vec![
-        ServerRow { shares: ModelRc::new(VecModel::from(shares)), differences: ModelRc::new(VecModel::from(differences)), next: "26.04.1 LTS".into(), about_next: "First a snapshot, then all updates. It takes up to an hour and ends with a restart. Settings files that somebody changed stay. Ubuntu turns off the sources that are not its own: download.docker.com/linux/ubuntu. Crawlspace turns each one on again afterwards, if it has something for the new release".into(), sources: ModelRc::new(VecModel::from(sources)), apps_known: true, apps: ModelRc::new(VecModel::from(apps)), last: "Last Update".into(), last_about: "Today 15:20, took 4 minutes. 23 packages updated, 1 new. 1 changed settings file kept".into(), last_kept: "/etc/ssh/sshd_config".into(), last_packages: "New\nlinux-image-6.8.0-91-generic  6.8.0-91.92\n\nUpdated\ncurl  8.5.0-2ubuntu10.6 to 8.5.0-2ubuntu10.7\nopenssh-server  1:9.6p1-3ubuntu13.13 to 1:9.6p1-3ubuntu13.14".into(), ..row(101, "media-server", "Ubuntu 24.04.3 LTS. 12 updates, 3 of them for security. Checked 21:05", 1, "Updates", "Update Now") },
-        row(102, "web", "Ubuntu 24.04.3 LTS. No updates. Checked 21:05", 0, "Up to date", ""),
-        ServerRow { own: true, checked: false, ..row(0, "garage-pi", "alex@garage-pi.home.arpa. Not on Proxmox", 3, "Not checked", "") },
-    ])));
-    g.set_can_update_all(true);
-    g.set_snapshot(true);
+    g.set_known(!["machine-off", "machine-delete", "machine-windows", "machine-key"].contains(&name));
+    let all = ServerRow {
+        whole: "attic".into(),
+        host: "attic".into(),
+        vmid: 101,
+        name: "media-server".into(),
+        system: "Ubuntu 24.04.3 LTS".into(),
+        checked_at: "Checked 21:05".into(),
+        updates: "12 Updates".into(),
+        about_updates: "3 of them for security".into(),
+        about_setup: "1 thing differs: time zone".into(),
+        about_sources: "2 besides Ubuntu's own, 1 of them is off".into(),
+        state: 1,
+        state_text: "12 updates".into(),
+        checked: true,
+        action: "Update Now".into(),
+        fstab: "UUID=1 / ext4 defaults 0 1\n# Crawlspace: videos\ntruenas.home.arpa:/mnt/tank/videos /mnt/videos nfs4 ro,nofail,_netdev 0 0".into(),
+        shares: ModelRc::new(VecModel::from(shares)), differences: ModelRc::new(VecModel::from(differences)), next: "26.04.1 LTS".into(), about_next: "First a snapshot, then all updates. It takes up to an hour and ends with a restart. Settings files that somebody changed stay. Ubuntu turns off the sources that are not its own: download.docker.com/linux/ubuntu. Crawlspace turns each one on again afterwards, if it has something for the new release".into(), sources: ModelRc::new(VecModel::from(sources)), apps_known: true, apps: ModelRc::new(VecModel::from(apps)), last: "Last Update".into(), last_about: "Today 15:20, took 4 minutes. 23 packages updated, 1 new. 1 changed settings file kept".into(), last_kept: "/etc/ssh/sshd_config".into(), last_packages: "New\nlinux-image-6.8.0-91-generic  6.8.0-91.92\n\nUpdated\ncurl  8.5.0-2ubuntu10.6 to 8.5.0-2ubuntu10.7\nopenssh-server  1:9.6p1-3ubuntu13.13 to 1:9.6p1-3ubuntu13.14".into(),
+        ..Default::default()
+    };
+    g.set_now(match name {
+        "machine-now" => ServerRow { busy: true, state_text: "Installing updates…".into(), doing: "Installing 23 packages, 45% done. Now openssh-server".into(), log: "Unpacking openssh-server (1:9.6p1-3ubuntu13.14) over (1:9.6p1-3ubuntu13.13) ...\nSetting up curl (8.5.0-2ubuntu10.7) ...\nSetting up openssh-server (1:9.6p1-3ubuntu13.14) ...".into(), ..all },
+        "machine-own" => ServerRow { host: "own".into(), whole: "own".into(), vmid: 0, name: "garage-pi".into(), updates: "1 Update".into(), about_updates: "".into(), next: "".into(), about_setup: "It has all of it".into(), shares: Default::default(), sources: Default::default(), differences: Default::default(), last: "".into(), ..all },
+        _ => all,
+    });
+    g.set_opened(match name { "add-server" => "add", "standard-setup" => "setup", "ssh-key" => "key", _ => "" }.into());
+    g.set_inside(match name { "machine-mount" => 1, "machine-fstab" => 2, "machine-share" => 3, "machine-last" | "machine-now" => 4, "machine-network" | "machine-name-held" => 5, "machine-sources" => 6, "machine-setup" => 20, _ => 0 });
 }
 
 /// Its users and groups: the lists, or one of their pages.
 fn people(g: &People, name: &str) {
-    let all = crawlspace::core::accounts::demo();
-    let r = &all["truenas.home.arpa"];
+    use crawlspace::core::accounts;
+    let all = accounts::demo();
     g.set_servers(2);
     g.set_ready(true);
     view::people(g, &all);
-    let picks = |all: &[(&str, &str, bool)]| ModelRc::new(VecModel::from(all.iter().map(|(n, d, on)| PickRow { key: (*n).into(), name: (*n).into(), details: (*d).into(), on: *on }).collect::<Vec<_>>()));
+    let members = view::members(&all);
+    let with = |names: &[&str], kind| ModelRc::new(VecModel::from(names.iter().map(|n| PickRow { key: (*n).into(), name: (*n).into(), details: members(n).into(), kind, on: true, ..Default::default() }).collect::<Vec<_>>()));
     let form = |f, name: &str| {
         g.set_form(f);
         g.set_name(name.into());
     };
-    let levels = |some: Vec<(Option<Who>, String)>, of: &str| {
-        let picked: Vec<_> = some.into_iter().map(|(w, n)| (w, n, w.zip(r.acls.get(of)).map_or(Level::None, |(w, a)| a.level(w)))).collect();
-        g.set_levels(ModelRc::new(VecModel::from(view::levels(&all, "truenas.home.arpa", of, &picked))));
-    };
+    let picked = [(("truenas.home.arpa".to_string(), "/mnt/tank/archive".to_string()), Level::Read)].into();
+    let sam = accounts::people(&all).into_iter().find(|a| a.name == "sam").unwrap();
     match name {
         "people-add" => {
             form(1, "alex");
-            g.set_picks(picks(&[("family", "", true), ("guests", "", false)]));
+            g.set_with(with(&["family"], 1));
             g.set_message("This name is taken already.".into());
         }
-        "people-person" => {
+        "people-person" | "people-datasets" => {
+            form(3, "sam");
+            g.set_signs_in(true);
+            g.set_places("truenas.home.arpa and truenas-2.home.arpa".into());
+            g.set_with(with(&["guests"], 1));
+            let (rows, adds) = view::opens(&all, &sam, true, &sam.with, &picked);
+            g.set_opens(ModelRc::new(VecModel::from(rows)));
+            g.set_opening(true);
+            g.set_touched(true);
+            g.set_adds(ModelRc::new(VecModel::from(adds)));
+            if name == "people-datasets" {
+                g.set_adds_count(view::pick(&g.get_adds(), 1, true));
+                g.set_inside(2);
+            }
+        }
+        "people-clash" => {
             form(3, "sam");
             g.set_signs_in(true);
             g.set_lacking(true);
             g.set_clash(true);
             g.set_places("truenas.home.arpa".into());
             g.set_note("Missing on truenas-2.home.arpa, where its number 3103 belongs to the user kim. Press Give a New Number below to make it the same everywhere.".into());
-            g.set_picks(picks(&[("family", "", true), ("guests", "", false)]));
         }
         "people-group" => {
             form(4, "family");
             g.set_places("truenas.home.arpa and truenas-2.home.arpa".into());
-            g.set_picks(picks(&[("alex", "", true), ("media", "", true), ("sam", "", false)]));
-        }
-        "people-reset" => {
-            form(5, "");
-            g.set_picks(picks(&[("tank/archive", "Servers by NFS (media) may read", true), ("tank/photos", "family may read and change", false)]));
-            g.set_changed_picks(true);
-            levels(crawlspace::core::accounts::everyone(&all).into_iter().map(|n| (None, n)).collect(), "");
+            g.set_with(with(&["alex"], 0));
+            let family = accounts::groups(&all).into_iter().find(|a| a.name == "family").unwrap();
+            g.set_opens(ModelRc::new(VecModel::from(view::opens(&all, &family, false, &[], &Default::default()).0)));
         }
         "people-numbers" => {
             form(6, "");
-            let files = [("truenas.home.arpa".to_string(), Ok(vec![crawlspace::core::accounts::Files { number: 4000, dataset: "tank/photos".into(), files: 312 }])), ("truenas-2.home.arpa".to_string(), Ok(vec![]))].into();
+            let files = [("truenas.home.arpa".to_string(), Ok(vec![accounts::Files { number: 4000, dataset: "tank/photos".into(), files: 312 }])), ("truenas-2.home.arpa".to_string(), Ok(vec![]))].into();
             view::numbers(g, &all, &files, &[4000, 4001]);
-        }
-        "people-rights" => {
-            levels(r.whom("/mnt/tank/videos").into_iter().map(|(w, n)| (Some(w), n)).collect(), "/mnt/tank/videos");
-            g.set_all_files(true);
-            g.set_levels_warning("Servers change files here by NFS as media. Without Read and Change, the apps on them can't.".into());
-            g.set_changed_levels(true);
-            g.set_opened("truenas.home.arpa|/mnt/tank/videos".into());
         }
         _ => {}
     }
+}
+
+/// Who has access to a made-up dataset.
+fn about(d: &crawlspace::core::nas::Dataset, selecting: bool) -> view::About {
+    let who = match d.name() {
+        "videos" => "family and media-server can change it, guests can read it",
+        "photos" | "audio" => "family can change it",
+        _ => "Nobody has access",
+    };
+    let trouble = if d.name() == "archive" { "web can\u{2019}t open some folders in it. Open it to solve that" } else { "" };
+    view::About { who: who.into(), trouble: trouble.into(), working: false, picked: selecting && ["videos", "photos", "audio"].contains(&d.name()) }
 }
 
 /// A made-up TrueNAS, with a dataset that is about to be shared.
 fn truenas(g: &Shares, name: &str) {
     use crawlspace::core::nas::{changes, demo, Wish};
     let r = demo();
-    let row = view::nas_row("truenas.home.arpa", Some(&r), "", false, |d| if d.name() == "videos" { 2 } else { 0 });
+    let row = view::nas_row("truenas.home.arpa", Some(&r), "", false, |_, d| about(d, name == "shares-select"));
     view::nas(g, vec![NasRow { ssh: "Set Up SSH".into(), ..row }]);
     let d = &r.datasets[2];
     let w = Wish { smb: true, nfs: true, writers: vec!["media-server.home.arpa".into()], owner: Some(("media".into(), "media".into())), ..Default::default() };
@@ -230,30 +282,78 @@ fn truenas(g: &Shares, name: &str) {
     g.set_new_network(true);
     g.set_owners(view::strings(["Automatic (servers)", "The User on the Server", "alex", "media"].into_iter()));
     g.set_owner(3);
-    let server = |n: &str, d: &str, how| MountRow { key: n.into(), name: n.into(), details: d.into(), how, other: false };
-    g.set_servers(ModelRc::new(VecModel::from(vec![server("media-server", "VM 101 on pve", 2), server("web", "Not checked, so Crawlspace does not know what it mounts", 0)])));
-    if name == "shares-open" {
+    let row_of = |n: &str, d: &str, kind, level| WhoRow { key: n.into(), name: n.into(), details: d.into(), kind, level, by: Default::default() };
+    let list = |rows: Vec<WhoRow>| ModelRc::new(VecModel::from(rows));
+    let all = crawlspace::core::accounts::demo();
+    let open = |inside| {
         g.set_opened("truenas.home.arpa/tank/audio".into());
+        g.set_inside(inside);
+        g.set_title("audio".into());
+        g.set_touched(true);
+        g.set_line("tank/audio on truenas.home.arpa, 86 GB".into());
+        g.set_backup("Back Up".into());
+        g.set_backup_text("A copy each night that nobody can change, with older versions".into());
+        g.set_people_ready(true);
+        g.set_people_hint("Who can open it from Windows".into());
+        g.set_servers_hint("Where it is mounted, at /mnt/audio".into());
+        g.set_options_text("Only the servers above can connect. What they write belongs to media".into());
+        g.set_reset_title("audio".into());
+        g.set_reset_who("family and media-server can change it, guests can read it. Everybody else loses access".into());
+        let levels: Vec<(Who, String, Level)> = all["truenas.home.arpa"].people("/mnt/tank/audio").into_iter().map(|(w, n, l)| { let l = if n == "guests" { Level::Read } else { l }; (w, n, l) }).collect();
+        let (rows, adds) = view::who(&all, "truenas.home.arpa", "/mnt/tank/audio", &levels, |_, l| l != Level::None);
+        g.set_people(list(rows));
+        g.set_adds(ModelRc::new(VecModel::from(adds)));
+        g.set_servers(list(vec![row_of("media-server", "VM 101 on pve. Mounted", 2, 2), row_of("web", "Gets it when you press Save", 2, 1)]));
+    };
+    match name {
+        "shares-open" | "shares-open-small" => open(0),
+        "shares-add-people" => {
+            open(1);
+            g.set_adds_count(view::pick(&g.get_adds(), 0, true));
+        }
+        "shares-options" => open(3),
+        "shares-reset" => open(4),
+        "shares-select" => {
+            g.set_selecting(true);
+            g.set_selected("3 selected".into());
+            g.set_bulk(ModelRc::new(VecModel::from(["Change", "Back Up", "Reset Permissions"].map(|t| BulkRow { text: t.into(), ..Default::default() }).to_vec())));
+        }
+        "shares-many" => {
+            open(0);
+            g.set_many(true);
+            g.set_opened("many".into());
+            g.set_title("3 Datasets".into());
+            g.set_line("audio, photos and videos. What you leave on Don\u{2019}t Change stays as it is in each of them.".into());
+            g.set_smb_text("On for all 3".into());
+            g.set_nfs_text("On for videos".into());
+            g.set_nfs_pick(1);
+            g.set_people_hint("Who can open at least one of them from Windows".into());
+            g.set_servers_hint("Each is mounted at /mnt, under its own name".into());
+            g.set_people(list(vec![row_of("family", "Read and change in all 3", 1, 0), row_of("guests", "Read only in videos", 1, 2)]));
+            g.set_servers(list(vec![row_of("media-server", "Read and change in videos", 2, 0), row_of("web", "Added now. Gets it when you press Save", 2, 2)]));
+            g.set_changes(ModelRc::new(VecModel::from(vec![row(("Share It by NFS".into(), "audio and photos".into())), row(("Let guests Read It".into(), "audio and photos. Also the files and folders that are there now".into())), row(("Mount It on web".into(), "All 3".into()))])));
+        }
+        _ => {}
     }
     if name == "shares-closing" {
-        g.set_opened("truenas.home.arpa/tank/audio".into());
-        g.set_closing("Mounted now on media-server. What you pick below for them stays allowed. Not checked: web. If one of them uses it, pick that below, or it loses it. Also connected to this TrueNAS: 192.168.1.77. If it uses this dataset, pick that below, too.".into());
-        let strange = MountRow { other: true, ..server("192.168.1.77", "Connected to this TrueNAS by NFS now, but Crawlspace can't see what it uses", 0) };
-        g.set_servers(ModelRc::new(VecModel::from(g.get_servers().iter().chain([strange]).collect::<Vec<_>>())));
+        open(0);
+        g.set_closing("Mounted now on media-server. They stay allowed, unless you pick No Access for them. Not checked: web. If one of them uses it, press Add for it, or it loses the share. Also connected to this TrueNAS: 192.168.1.77. If it uses this dataset, press Add for it, too.".into());
+        g.set_closed("media-server can\u{2019}t open some folders in it".into());
         let d = &r.datasets[4];
         let w = Wish { all: Default::default(), readers: vec!["web.home.arpa".into()], ..Wish::of(&r, d) };
         g.set_changes(ModelRc::new(VecModel::from(changes(&r, d, &w).unwrap().iter().map(|c| row(c.text())).collect::<Vec<_>>())));
     }
     if name == "shares-found" {
-        g.set_opened("truenas.home.arpa/tank/audio".into());
+        open(0);
         g.set_offer("They were not made by Crawlspace. Now: 192.168.1.21 may read and change; web.home.arpa may read and change.".into());
         g.set_can_take_over(true);
         g.set_smb(false);
         g.set_new_network(false);
         g.set_changes(ModelRc::default());
+        g.set_touched(false);
     }
     if name == "shares" {
-        g.set_notice("The shares of /mnt/tank/videos are changed.".into());
+        g.set_notice("videos is changed.".into());
     }
     if name == "shares-add" {
         g.set_new_on("truenas.home.arpa".into());
@@ -269,7 +369,7 @@ fn truenas(g: &Shares, name: &str) {
         g.set_address("nas-2.home.arpa".into());
         g.set_found_text("These look like a TrueNAS by their names. Nothing is sent to one before you press Add.".into());
         let found = |a: &str, d: &str, good| FoundRow { address: a.into(), details: d.into(), good };
-        g.set_found(ModelRc::new(VecModel::from(vec![found("nas-2.home.arpa", "vm-nas-2, VM 113 on pve", true), found("", "vm-nas-1, VM 112 on pve. Give it one on its page under Virtual Machines", false)])));
+        g.set_found(ModelRc::new(VecModel::from(vec![found("nas-2.home.arpa", "vm-nas-2, VM 113 on pve", true), found("", "vm-nas-1, VM 112 on pve. Give it one on its page under Machines, with Network", false)])));
     }
 }
 
@@ -353,16 +453,30 @@ fn main() {
 
     for dark in [false, true] {
         for (name, page, hosts, opened, ask, width, height) in [
-            ("virtual-machines", 0, &hosts, "", 0, 1040, 760),
-            ("virtual-machines-problem", 0, &broken, "", 0, 1040, 760),
-            ("machine", 0, &hosts, "attic/101", 0, 1040, 760),
-            ("machine-unifi", 0, &nameless, "attic/101", 0, 1040, 760),
+            ("machines", 0, &hosts, "", 0, 1040, 1000),
+            ("machines-small", 0, &hosts, "", 0, 780, 480),
+            ("machines-select", 0, &hosts, "", 0, 1040, 760),
+            ("machines-problem", 0, &broken, "", 0, 1040, 760),
+            ("machine", 0, &hosts, "attic/101", 0, 1040, 1600),
+            ("machine-small", 0, &hosts, "attic/101", 0, 780, 480),
+            ("machine-off", 0, &hosts, "attic/103", 0, 1040, 600),
+            ("machine-windows", 0, &hosts, "attic/104", 0, 1040, 600),
+            ("machine-key", 0, &hosts, "basement/102", 0, 1040, 600),
+            ("machine-own", 0, &hosts, "own/0", 0, 1040, 760),
+            ("machine-shut-down", 0, &broken, "attic/101", 1, 1040, 600),
+            ("machine-delete", 0, &hosts, "attic/103", 5, 1040, 600),
+            ("machine-network", 0, &nameless, "attic/101", 0, 1040, 600),
             ("machine-name-held", 0, &nameless, "attic/101", 0, 780, 480),
-            ("machine-shut-down", 0, &broken, "attic/101", 1, 1040, 760),
-            ("machine-delete", 0, &hosts, "attic/103", 5, 1040, 760),
-            ("small", 0, &hosts, "", 0, 780, 480),
-            ("ssh-keys", 1, &hosts, "", 0, 1040, 760),
-            ("ssh-key", 1, &hosts, "", 0, 1040, 760),
+            ("machine-mount", 0, &hosts, "attic/101", 0, 1040, 600),
+            ("machine-share", 0, &hosts, "attic/101", 0, 1040, 760),
+            ("machine-last", 0, &hosts, "attic/101", 0, 1040, 600),
+            ("machine-now", 0, &hosts, "attic/101", 0, 1040, 600),
+            ("machine-sources", 0, &hosts, "attic/101", 0, 1040, 600),
+            ("machine-setup", 0, &hosts, "attic/101", 0, 1040, 480),
+            ("machine-fstab", 0, &hosts, "attic/101", 0, 1040, 480),
+            ("add-server", 0, &hosts, "", 0, 1040, 480),
+            ("standard-setup", 0, &hosts, "", 0, 1040, 760),
+            ("ssh-key", 0, &hosts, "", 0, 1040, 760),
             ("connections", 2, &cluster, "", 0, 1040, 760),
             ("connections-problem", 2, &broken, "", 0, 1040, 760),
             ("connections-empty", 2, &nobody, "", 0, 1040, 760),
@@ -377,18 +491,16 @@ fn main() {
             ("general", 3, &hosts, "", 0, 1040, 760),
             ("appearance", 4, &hosts, "", 0, 1040, 900),
             ("about", 5, &hosts, "", 0, 1040, 760),
-            ("ubuntu-servers", 6, &hosts, "", 0, 1040, 760),
-            ("ubuntu-server", 6, &hosts, "", 0, 1040, 760),
-            ("ubuntu-work", 6, &hosts, "", 0, 1040, 600),
-            ("ubuntu-now", 6, &hosts, "", 0, 1040, 600),
-            ("ubuntu-change", 6, &hosts, "", 0, 1040, 600),
-            ("ubuntu-mount", 6, &hosts, "", 0, 1040, 600),
-            ("ubuntu-add", 6, &hosts, "", 0, 1040, 480),
-            ("ubuntu-setup", 6, &hosts, "", 0, 1040, 760),
             ("shares", 7, &hosts, "", 0, 1040, 760),
-            ("shares-open", 7, &hosts, "", 0, 1040, 1100),
-            ("shares-found", 7, &hosts, "", 0, 1040, 760),
-            ("shares-closing", 7, &hosts, "", 0, 1040, 1000),
+            ("shares-open", 7, &hosts, "", 0, 1040, 1300),
+            ("shares-open-small", 7, &hosts, "", 0, 780, 480),
+            ("shares-add-people", 7, &hosts, "", 0, 1040, 760),
+            ("shares-options", 7, &hosts, "", 0, 1040, 600),
+            ("shares-reset", 7, &hosts, "", 0, 1040, 600),
+            ("shares-select", 7, &hosts, "", 0, 1040, 760),
+            ("shares-many", 7, &hosts, "", 0, 1040, 1100),
+            ("shares-found", 7, &hosts, "", 0, 1040, 1000),
+            ("shares-closing", 7, &hosts, "", 0, 1040, 1300),
             ("shares-add", 7, &hosts, "", 0, 780, 480),
             ("shares-backup", 7, &hosts, "", 0, 1040, 700),
             ("shares-copy", 7, &hosts, "", 0, 1040, 700),
@@ -396,10 +508,10 @@ fn main() {
             ("shares-none", 7, &hosts, "", 0, 1040, 480),
             ("people", 8, &hosts, "", 0, 1040, 900),
             ("people-add", 8, &hosts, "", 0, 1040, 760),
-            ("people-person", 8, &hosts, "", 0, 1040, 600),
+            ("people-person", 8, &hosts, "", 0, 1040, 760),
+            ("people-datasets", 8, &hosts, "", 0, 1040, 600),
+            ("people-clash", 8, &hosts, "", 0, 1040, 760),
             ("people-group", 8, &hosts, "", 0, 1040, 600),
-            ("people-rights", 8, &hosts, "", 0, 1040, 760),
-            ("people-reset", 8, &hosts, "", 0, 1040, 1100),
             ("people-numbers", 8, &hosts, "", 0, 1040, 760),
             ("updates", 9, &hosts, "", 0, 1040, 760),
             ("new-machine", 0, &hosts, "", 0, 1040, 1650),
@@ -415,7 +527,7 @@ fn main() {
             w.global::<Look>().set_icon_font(icon_font.as_str().into());
             view::look(&w.global::<Look>(), &shot.palette(dark), &ICONS[0]);
             w.invoke_set_scheme(dark);
-            view::machines(&w.global::<Machines>(), hosts);
+            view::machines(&w.global::<Machines>(), hosts, known);
             let token = "crawlspace@pve!app-1a2b".to_string();
             w.set_connections(view::connections(&Default::default(), hosts, |id| id == "basement" && matches!(hosts[1].link, Link::Failed(_)), |id| (token.clone(), false, id == "attic")).unwrap_or_default());
             w.set_c_form(match name { "connect-truenas" => 3, "edit-truenas" => 4, "connect-unifi" => 5, "edit-unifi" => 6, _ => 0 });
@@ -437,33 +549,25 @@ fn main() {
             w.set_proxmox_pattern(pattern.proxmox.as_str().into());
             w.set_dns_pattern(pattern.dns.as_str().into());
             w.set_pattern_hint(view::pattern_hint(&pattern).into());
-            view::unifi(&w, ["connections", "connections-problem", "connections-small", "edit-unifi", "machine-unifi", "machine-name-held"].contains(&name).then_some("unifi.home.arpa"), Some(&Ok(())));
-            servers(&w.global::<Servers>());
-            w.global::<Servers>().set_opened(match name { "ubuntu-server" | "ubuntu-mount" | "ubuntu-change" | "ubuntu-work" | "ubuntu-now" => "attic/101", "ubuntu-add" => "add", "ubuntu-setup" => "setup", _ => "" }.into());
-            w.global::<Servers>().set_inside(match name { "ubuntu-mount" => 1, "ubuntu-work" | "ubuntu-now" => 4, "ubuntu-change" => 3, _ => 0 });
-            if name == "ubuntu-now" {
-                let rows = w.global::<Servers>().get_rows();
-                let r = ServerRow { busy: true, state: 1, state_text: "Installing updates…".into(), doing: "Installing 23 packages, 45% done. Now openssh-server".into(), log: "Unpacking openssh-server (1:9.6p1-3ubuntu13.14) over (1:9.6p1-3ubuntu13.13) ...\nSetting up curl (8.5.0-2ubuntu10.7) ...\nSetting up openssh-server (1:9.6p1-3ubuntu13.14) ...".into(), ..rows.row_data(0).unwrap() };
-                rows.set_row_data(0, r);
-            }
-            if name == "ubuntu-mount" {
+            view::unifi(&w, ["connections", "connections-problem", "connections-small", "edit-unifi", "machine-network", "machine-name-held"].contains(&name).then_some("unifi.home.arpa"), Some(&Ok(())));
+            servers(&w, name);
+            if name == "machine-mount" {
                 let g = w.global::<Servers>();
                 g.set_new_shares(view::strings(["Pick a share", "truenas.home.arpa:/mnt/tank/archive", "Another NAS, to type"].into_iter()));
                 g.set_new_share(1);
                 g.set_name("archive".into());
                 g.set_read_only(true);
             }
-            if name == "ubuntu-change" {
+            if name == "machine-share" {
                 let g = w.global::<Servers>();
                 g.set_changing("/mnt/old-nas".into());
-                g.set_change_now("old-nas.home.arpa:/volume1/video".into());
+                g.set_change_now("old-nas.home.arpa:/volume1/video. Not added by Crawlspace".into());
                 g.set_choices(view::strings(["Pick a share", "truenas.home.arpa:/mnt/tank/videos"].into_iter()));
                 g.set_choice(1);
                 g.set_compared("1 of the 12 files and folders at the top are missing in the new share: Holidays.".into());
                 g.set_compared_bad(true);
             }
             w.global::<Servers>().set_nas("truenas.home.arpa".into());
-            w.set_key_open(name == "ssh-key");
             if name.starts_with("new-machine") || name.starts_with("making") {
                 new_machine(&w.global::<New>(), name);
             }
@@ -485,21 +589,16 @@ fn main() {
             w.set_has_key(true);
             w.set_key_locked(name == "ssh-key");
             w.set_key_imported(name == "ssh-key");
-            w.set_key_details("Ed25519, made 30 December 2026".into());
+            w.set_key_details("Ed25519, made 30 December 2026. Works on 3 of 4 servers".into());
             w.set_ssh_user("alex".into());
             w.set_time_zone("Europe/Amsterdam".into());
             w.set_packages("curl htop".into());
             w.set_security_updates(true);
-            w.set_ssh_rows(ModelRc::new(VecModel::from(vec![
-                SshRow { whole: "".into(), host: "attic".into(), vmid: 101, name: "media-server".into(), details: "alex@media-server.home.arpa".into(), state: 0, state_text: "Key works".into(), can_put: false, can_free: false },
-                SshRow { whole: "".into(), host: "basement".into(), vmid: 101, name: "files".into(), details: "alex@files.home.arpa. The key works, but sudo asks for a password".into(), state: 1, state_text: "Sudo asks".into(), can_put: false, can_free: true },
-                SshRow { whole: "".into(), host: "basement".into(), vmid: 102, name: "web".into(), details: "alex@web.home.arpa".into(), state: 3, state_text: "No key yet".into(), can_put: true, can_free: false },
-            ])));
             w.set_page(page);
             view::first_ips(&w, hosts, &[("attic/pve".to_string(), [192, 168, 1, 11].into()), ("basement/pve".to_string(), [192, 168, 1, 100].into())].into(), |_| false);
             w.set_opened(opened.into());
             let g = w.global::<Machines>();
-            g.set_unifi(name == "machine-unifi" || name == "machine-name-held");
+            g.set_unifi(name == "machine-network" || name == "machine-name-held");
             g.set_fix_ready(true);
             g.set_fix_dns("media-1.home.arpa".into());
             g.set_fix_dns_was("media-1.home.arpa".into());
@@ -510,7 +609,7 @@ fn main() {
                 g.set_fix_held(true);
                 g.set_fix_text("media-1.home.arpa is the DNS name of media-server-old in UniFi now. A name can only lead to one of them.".into());
             }
-            if name == "virtual-machines-problem" {
+            if name == "machines-problem" {
                 let place = demo_places().remove(0);
                 let n = w.global::<New>();
                 view::place(&n, &place, "alex", None);
@@ -529,7 +628,6 @@ fn main() {
                 w.set_left_text("UniFi keeps these for machines that none of your Proxmox servers has. If you have a Proxmox server that is not on this page, its machines can be among them.".into());
                 w.set_leftovers(ModelRc::new(VecModel::from(vec![LeftoverRow { mac: "bc:24:11:00:00:08".into(), name: "vm-wiki-1".into(), details: "192.168.1.28, wiki-1.home.arpa".into() }])));
             }
-            w.set_left_out("truenas (VM 104 on pve): A TrueNAS, which gets no key and no setup from here.\nold-box (VM 105 on pve): old-box.home.arpa does not answer SSH, and Proxmox does not know its system.".into());
             w.show().unwrap();
             w.global::<Look>().set_window_width(width as f32);
             shot.take(w.window(), width, height, dark, name);
@@ -539,7 +637,7 @@ fn main() {
             w.global::<Look>().set_icon_font(icon_font.as_str().into());
             view::look(&w.global::<Look>(), &shot.palette(dark), &ICONS[0]);
             w.invoke_set_scheme(dark);
-            view::machines(&w.global::<Machines>(), hosts);
+            view::machines(&w.global::<Machines>(), hosts, known);
             w.set_asked(opened.into());
             if !hosts.is_empty() {
                 let g = w.global::<Watch>();
@@ -598,7 +696,7 @@ mod tests {
             hosts[0].reading.machines.push(crawlspace::core::machines::Machine { vmid: 900 + i, name: format!("zebra-{i:02}"), node: "pve".into(), ..Default::default() });
         }
         let w = MainWindow::new().unwrap();
-        view::machines(&w.global::<Machines>(), &hosts);
+        view::machines(&w.global::<Machines>(), &hosts, known);
         w.show().unwrap();
         let top = draw();
         let win = LAST.with(|l| l.borrow().clone().unwrap());
@@ -647,8 +745,9 @@ mod tests {
         hosts[1].reading = hosts[0].reading.clone();
         let w = MainWindow::new().unwrap();
         let m = w.global::<Machines>();
-        view::machines(&m, &hosts);
+        view::machines(&m, &hosts, known);
         w.set_opened("c1/101".into());
+        w.global::<Servers>().set_inside(5);
         w.show().unwrap();
         let empty = draw();
         // the last text box on the page of the machine is found by clicking down the page
@@ -675,16 +774,16 @@ mod tests {
             let n = (0..now.len()).filter(far).count();
             assert!(n < 40, "{what}: {n} dots changed, in lines {:?}", differs(now, &typed));
         };
-        view::machines(&m, &hosts);
+        view::machines(&m, &hosts, known);
         same(&draw(), "the same again");
         // the first way to the cluster is lost for a moment, and the second one takes over
         hosts[0].link = Link::Failed("No answer.".into());
-        view::machines(&m, &hosts);
+        view::machines(&m, &hosts, known);
         assert_eq!(m.get_hosts().row_data(0).unwrap().id, "basement");
         same(&draw(), "the other host answers");
         // a new machine is no matter of this page
         hosts[1].reading.machines.push(crawlspace::core::machines::Machine { vmid: 900, name: "zebra".into(), node: "pve".into(), ..Default::default() });
-        view::machines(&m, &hosts);
+        view::machines(&m, &hosts, known);
         same(&draw(), "a new machine");
     }
 

@@ -1,10 +1,20 @@
-// The machines of the Proxmox servers, on their page and in the tray panel.
-import { Button, LineEdit, ScrollView, Palette } from "std-widgets.slint";
-import { Look, Icon, Ic, IconButton, Page, Gap, Mid, State, Card, Hint, SectionTitle, SettingCard, RowCard, AskRow, EmptyCard, Heading, Nav } from "shared.slint";
+// All machines, on their page and in the tray panel.
+import { Button, LineEdit, ScrollView, Switch, Palette } from "std-widgets.slint";
+import { Look, Icon, Ic, IconButton, Page, Gap, Mid, State, Card, Hint, SectionTitle, SettingCard, RowCard, AskRow, EndCard, EmptyCard, Heading, Tick, BulkRow } from "shared.slint";
 import { New, NewPage } from "create.slint";
+import { Servers, UbuntuPart, UbuntuInside } from "ubuntu.slint";
 import { Watch, PoolList, WarningList } from "watch.slint";
 
-export struct MachineRow { vmid: int, name: string, details: string, state: int, state-text: string, running: bool, usable: bool, ssh: bool, desktop: bool, problem: string, typed: string, about-address: string }
+export struct MachineRow {
+    vmid: int, name: string, details: string, state: int, state-text: string, running: bool, usable: bool, ssh: bool, desktop: bool, problem: string, typed: string,
+    // where SSH or Remote Desktop goes, and whether the key works there
+    reach: string,
+    // in the list of the main window: its system, and one word for all that is known of it
+    system: string, word: string, word-state: int,
+    // the key of this PC is not there yet; or it is, but sudo asks
+    can-put: bool, can-free: bool,
+    picked: bool,
+}
 // a new machine that was not finished
 export struct UnfinishedRow { mac: string, name: string, details: string, busy: bool }
 // id: the connection that answers. whole: the same for all connections to a cluster
@@ -62,10 +72,25 @@ export global Machines {
     in property <string> making;
     in property <string> making-text;
     in property <int> making-state;
+    // the servers that the user added, which are not on Proxmox
+    in property <[MachineRow]> own;
+    // asks all of them again: DNS, the keys and the updates
+    callback check();
+    // several at once
+    in property <bool> selecting;
+    in property <string> selected;
+    in property <[BulkRow]> bulk;
+    callback select(bool);
+    callback select-all();
+    callback pick(string, bool);
+    callback start-bulk(string);
+    // puts the key of this PC on a server, and lets the user use sudo there
+    callback put-key(string, int);
 }
 
 component PowerButton inherits Rectangle {
     in property <MachineRow> m;
+    in property <bool> enabled: root.m.usable;
     callback clicked();
     width: 36px;
     height: 36px;
@@ -78,17 +103,17 @@ component PowerButton inherits Rectangle {
     accessible-label: root.m.name;
     accessible-checkable: true;
     accessible-checked: root.m.running;
-    accessible-enabled: root.m.usable;
-    accessible-action-default => { if (root.m.usable) { root.clicked(); } }
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
     fs := FocusScope {
-        enabled: root.m.usable;
+        enabled: root.enabled;
         focus-on-click: false;
         key-pressed(e) => {
             if (e.text == " " || e.text == "\n") { root.clicked(); return accept; }
             return reject;
         }
     }
-    TouchArea { enabled: root.m.usable; mouse-cursor: root.m.usable ? pointer : default; clicked => { root.clicked(); } }
+    if root.enabled: TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
     Icon { text: root.m.running ? Ic.desktop : Ic.power; font-size: 18px; color: root.m.running ? (Look.dark ? black : white) : Look.text-dim; }
 }
 
@@ -99,16 +124,21 @@ component MachineCard inherits Rectangle {
     in property <MachineRow> m;
     // the tray panel: no card around it and less room
     in property <bool> small;
+    // not on Proxmox, so there is no switch
+    in property <bool> own;
+    property <bool> selecting: !root.small && Machines.selecting;
+    property <bool> can-pick: root.own || root.m.usable;
     // the machine that the user is asked about: "whole/number"
     in-out property <string> asked;
     property <string> me: root.whole + "/" + root.m.vmid;
-    property <bool> asking: root.asked == root.me && root.m.running && root.m.usable;
+    property <bool> asking: root.asked == root.me && root.m.running && root.m.usable && !root.own && !root.selecting;
     min-height: root.small ? 52px : 62px;
     border-radius: root.small ? 0px : 6px;
     background: ta.has-hover ? (root.small ? Look.nav-hover : Look.card-hover) : root.small ? transparent : Look.card;
     border-width: fs.has-focus ? 2px : root.small ? 0px : 1px;
     border-color: fs.has-focus ? Look.text : Look.card-border;
     fs := FocusScope {
+        enabled: !root.selecting;
         focus-on-click: false;
         accessible-role: button;
         accessible-label: "Open " + root.m.name;
@@ -118,16 +148,19 @@ component MachineCard inherits Rectangle {
             return reject;
         }
     }
-    ta := TouchArea { clicked => { Machines.show(root.me); } }
+    ta := TouchArea { enabled: !root.selecting || root.can-pick; clicked => { if (root.selecting) { Machines.pick(root.me, !root.m.picked); } else { Machines.show(root.me); } } }
     HorizontalLayout {
         padding-left: root.small ? 14px : 18px;
         padding-right: 14px;
         padding-top: root.small ? 8px : 10px;
         padding-bottom: root.small ? 8px : 10px;
         spacing: root.small ? 12px : 14px;
-        Mid {
+        if root.selecting: Tick { label: root.m.name; on: root.m.picked; enabled: root.can-pick; switched(on) => { Machines.pick(root.me, on); } }
+        if root.own: Mid { Rectangle { width: 36px; height: 36px; Icon { text: Ic.server; font-size: 18px; } } }
+        if !root.own: Mid {
             PowerButton {
                 m: root.m;
+                enabled: root.m.usable && !root.selecting;
                 clicked => {
                     if (root.m.running) { root.asked = root.me; } else { Machines.act(root.host, root.m.vmid, 0); }
                 }
@@ -139,47 +172,42 @@ component MachineCard inherits Rectangle {
             spacing: 2px;
             Text { text: root.asking ? "Shut down " + root.m.name + "?" : root.m.name; font-size: 14px; font-weight: root.small ? 600 : 400; color: Look.text; overflow: elide; }
             if root.small: HorizontalLayout { alignment: start; State { state: root.m.state; text: root.m.state-text; } }
-            if !root.small: Text { text: root.m.problem != "" ? root.m.problem : root.m.details; font-size: 12px; color: root.m.problem != "" ? Look.bad : Look.text-dim; overflow: elide; }
+            if !root.small: Text { text: root.m.problem != "" ? root.m.problem : root.m.system; font-size: 12px; color: root.m.problem != "" ? Look.bad : Look.text-dim; overflow: elide; }
         }
-        if !root.small && !root.asking: State { state: root.m.state; text: root.m.state-text; width: 104px; }
+        if !root.small && !root.asking: State { state: root.m.word-state; text: root.m.word; width: 120px; }
         HorizontalLayout {
-            min-width: root.small ? 0px : 124px;
+            min-width: root.small || root.selecting ? 0px : 150px;
             alignment: end;
             spacing: 8px;
             if root.asking: Mid { Button { text: "Shut Down"; primary: true; clicked => { root.asked = ""; Machines.act(root.host, root.m.vmid, 1); } } }
             if root.asking: Mid { Button { text: "Cancel"; clicked => { root.asked = ""; } } }
-            if root.m.ssh && !root.asking: Mid { Button { text: "Open SSH"; clicked => { Machines.ssh(root.host, root.m.vmid); } } }
-            if root.m.desktop && !root.asking: Mid { Button { text: "Open Desktop"; accessible-label: "Open Remote Desktop to " + root.m.name; clicked => { Machines.desktop(root.host, root.m.vmid); } } }
+            if root.m.can-put && !root.small && !root.asking && !root.selecting: Mid { Button { text: "Put Key on Server"; accessible-label: "Put Key on " + root.m.name; clicked => { Machines.put-key(root.host, root.m.vmid); } } }
+            if root.m.can-free && !root.small && !root.asking && !root.selecting: Mid { Button { text: "Set Up Sudo"; accessible-label: "Set Up Sudo on " + root.m.name; clicked => { Machines.put-key(root.host, root.m.vmid); } } }
+            if root.m.ssh && (root.small || (!root.m.can-put && !root.m.can-free)) && !root.asking && !root.selecting: Mid { Button { text: "Open SSH"; clicked => { Machines.ssh(root.host, root.m.vmid); } } }
+            if root.m.desktop && !root.asking && !root.selecting: Mid { Button { text: "Open Desktop"; accessible-label: "Open Remote Desktop to " + root.m.name; clicked => { Machines.desktop(root.host, root.m.vmid); } } }
         }
-        Mid { Icon { text: Ic.next; font-size: 12px; color: Look.text-dim; } }
+        if !root.selecting: Mid { Icon { text: Ic.next; font-size: 12px; color: Look.text-dim; } }
     }
 }
 
-// The page of one machine.
+// The page of one machine: what it is on Proxmox, and what Ubuntu it runs if it does.
 component MachinePage inherits Page {
     in property <string> host;
     in property <string> on;
     in property <MachineRow> m;
+    // the user added it, and it is not on Proxmox
+    in property <bool> own;
     // 0 nothing, 1 shut down, 2 restart, 3 force stop, 5 delete
     in-out property <int> ask;
     property <string> confirm;
-    property <bool> fix: Machines.unifi && Machines.fix-ready;
-    of: "Virtual Machines";
+    of: "Machines";
     title: root.m.name;
-    state: root.m.state;
-    state-text: root.m.state-text;
+    state: root.m.word-state;
+    state-text: root.m.word;
     notice: Machines.notice;
     notice-bad: Machines.notice-bad;
     close-notice => { Machines.close-notice(); }
-    dirty: root.fix && (Machines.fix-dns != Machines.fix-dns-was || Machines.fix-ip != Machines.fix-ip-was);
-    save: root.fix ? (Machines.fix-held ? "Move the Name Here" : "Save") : "";
-    save-label: root.fix && !Machines.fix-held ? "Save in UniFi" : root.save;
-    save-ready: root.m.usable;
-    saved => { Machines.fix-now(Machines.fix-dns, Machines.fix-ip, false, Machines.fix-held); }
-    also: root.fix && root.m.running && !Machines.fix-held ? "Save and Restart" : "";
-    also-ready: root.m.usable;
-    also-clicked => { Machines.fix-now(Machines.fix-dns, Machines.fix-ip, true, false); }
-    RowCard {
+    if !root.own: RowCard {
         icon: Ic.power;
         title: root.ask == 1 ? "Shut down " + root.m.name + "?" : root.ask == 2 ? "Restart " + root.m.name + "?" : root.ask == 3 ? "Force " + root.m.name + " to stop?" : "Power";
         sub: root.ask == 3 ? "Work that is not saved is lost" : root.m.problem != "" && root.ask == 0 ? root.m.problem : root.m.details + ". VM " + root.m.vmid + " on " + root.on;
@@ -201,41 +229,34 @@ component MachinePage inherits Page {
     }
     RowCard {
         icon: Ic.console;
-        title: root.m.desktop ? "Remote Desktop and Console" : root.m.ssh ? "SSH and Console" : "Console";
-        sub: root.m.about-address;
-        Mid { Button { text: "Open Console"; clicked => { Machines.console(root.host, root.m.vmid); } } }
+        title: root.own ? "SSH" : root.m.desktop ? "Remote Desktop and Console" : root.m.ssh ? "SSH and Console" : "Console";
+        sub: root.m.reach;
+        if !root.own: Mid { Button { text: "Open Console"; clicked => { Machines.console(root.host, root.m.vmid); } } }
         if root.m.ssh: Mid { Button { text: "Open SSH"; primary: true; clicked => { Machines.ssh(root.host, root.m.vmid); } } }
         if root.m.desktop: Mid { Button { text: "Open Desktop"; accessible-label: "Open Remote Desktop to " + root.m.name; primary: true; clicked => { Machines.desktop(root.host, root.m.vmid); } } }
     }
+    if root.m.can-put || root.m.can-free: RowCard {
+        icon: Ic.key;
+        title: "SSH Key of This PC";
+        sub: root.m.can-put ? "Not on this server yet. Putting it there also lets your user use sudo without a password" : "The key works, but sudo asks for a password, so Crawlspace can't look after this server yet";
+        Mid { Button { text: root.m.can-put ? "Put Key on Server" : "Set Up Sudo"; primary: true; clicked => { Machines.put-key(root.host, root.m.vmid); } } }
+    }
+    if Servers.known: UbuntuPart { }
+    if !root.own || Servers.now.checked: Gap { }
+    if !root.own || (Servers.known && Servers.now.checked): Heading { text: "More"; }
+    if !root.own: RowCard { icon: Ic.globe; title: "Network"; sub: Machines.unifi && Machines.fix-ready && Machines.fix-dns-was != "" ? Machines.fix-dns-was + (Machines.fix-ip-was != "" ? ", " + Machines.fix-ip-was : "") : "Its DNS name and address"; opens: true; open => { Servers.inside = 5; } }
+    if Servers.known && Servers.now.sources.length > 0: RowCard { icon: Ic.download; title: "Package Sources"; sub: Servers.now.about-sources; opens: true; open => { Servers.inside = 6; } }
+    if Servers.known && Servers.now.checked: RowCard { icon: Ic.info; title: "fstab"; sub: "The file with all that it mounts, as it is on the server"; opens: true; open => { Servers.inside = 2; } }
     Gap { }
-    SectionTitle { text: "Network"; }
-    if Machines.unifi && Machines.fix-text != "": Hint { text: Machines.fix-text; }
-    if root.fix: SettingCard {
-        icon: Ic.link;
-        title: "DNS Name";
-        description: "In UniFi. Crawlspace connects to it by this name";
-        control-width: 300px;
-        fill: true;
-        LineEdit { accessible-label: "DNS Name in UniFi"; placeholder-text: "files.lan"; text <=> Machines.fix-dns; edited => { Machines.fix-held = false; } }
+    if root.own: EndCard {
+        name: "Remove This Server";
+        about: "Only from this list. The server stays as it is";
+        action: "Remove";
+        label: "Remove " + root.m.name;
+        question: "Take " + root.m.name + " off this list?";
+        act => { root.back(); Servers.forget(root.m.vmid); }
     }
-    if root.fix: SettingCard {
-        icon: Ic.globe;
-        title: "IP Address";
-        description: root.m.running ? "Reserved in UniFi. A new one counts from the next restart" : "Reserved in UniFi";
-        control-width: 300px;
-        fill: true;
-        LineEdit { accessible-label: "IP Address in UniFi"; placeholder-text: "Address"; text <=> Machines.fix-ip; edited => { Machines.fix-held = false; } }
-    }
-    SettingCard {
-        icon: Ic.tag;
-        title: "Another DNS Name";
-        description: "Only if Crawlspace should use a different one";
-        control-width: 300px;
-        fill: true;
-        LineEdit { accessible-label: "DNS Name of " + root.m.name; placeholder-text: "Optional"; text: root.m.typed; edited(t) => { Machines.address(root.host, root.m.vmid, t); } }
-    }
-    Gap { }
-    if root.ask != 5: RowCard {
+    if !root.own && root.ask != 5: RowCard {
         icon: Ic.bin;
         title: "Delete This Machine";
         sub: root.m.running ? "With its disks and its entry in UniFi. Shut it down first" : "With its disks and its entry in UniFi";
@@ -268,13 +289,77 @@ component MachinePage inherits Page {
     }
 }
 
-component MachineList inherits Page {
-    in-out property <string> asked;
-    callback connections();
-    title: "Virtual Machines";
+// Its DNS name and address, also in UniFi.
+component NetworkPage inherits Page {
+    in property <string> host;
+    in property <MachineRow> m;
+    property <bool> fix: Machines.unifi && Machines.fix-ready;
+    of: root.m.name;
+    title: "Network";
     notice: Machines.notice;
     notice-bad: Machines.notice-bad;
     close-notice => { Machines.close-notice(); }
+    back => {
+        Machines.fix-dns = Machines.fix-dns-was;
+        Machines.fix-ip = Machines.fix-ip-was;
+        Machines.fix-held = false;
+        Servers.inside = 0;
+    }
+    dirty: root.fix && (Machines.fix-dns != Machines.fix-dns-was || Machines.fix-ip != Machines.fix-ip-was);
+    save: root.fix ? (Machines.fix-held ? "Move the Name Here" : "Save") : "";
+    save-label: root.fix && !Machines.fix-held ? "Save in UniFi" : root.save;
+    save-ready: root.m.usable;
+    saved => { Machines.fix-now(Machines.fix-dns, Machines.fix-ip, false, Machines.fix-held); }
+    also: root.fix && root.m.running && !Machines.fix-held ? "Save and Restart" : "";
+    also-ready: root.m.usable;
+    also-clicked => { Machines.fix-now(Machines.fix-dns, Machines.fix-ip, true, false); }
+    if Machines.unifi && Machines.fix-text != "": Hint { text: Machines.fix-text; }
+    if root.fix: SettingCard {
+        icon: Ic.link;
+        title: "DNS Name";
+        description: "In UniFi. Crawlspace connects to it by this name";
+        control-width: 300px;
+        fill: true;
+        LineEdit { accessible-label: "DNS Name in UniFi"; placeholder-text: "files.lan"; text <=> Machines.fix-dns; edited => { Machines.fix-held = false; } }
+    }
+    if root.fix: SettingCard {
+        icon: Ic.globe;
+        title: "IP Address";
+        description: root.m.running ? "Reserved in UniFi. A new one counts from the next restart" : "Reserved in UniFi";
+        control-width: 300px;
+        fill: true;
+        LineEdit { accessible-label: "IP Address in UniFi"; placeholder-text: "Address"; text <=> Machines.fix-ip; edited => { Machines.fix-held = false; } }
+    }
+    SettingCard {
+        icon: Ic.tag;
+        title: "Another DNS Name";
+        description: "Only if Crawlspace should use a different one";
+        control-width: 300px;
+        fill: true;
+        LineEdit { accessible-label: "DNS Name of " + root.m.name; placeholder-text: "Optional"; text: root.m.typed; edited(t) => { Machines.address(root.host, root.m.vmid, t); } }
+    }
+}
+
+component MachineList inherits Page {
+    in-out property <string> asked;
+    callback connections();
+    title: "Machines";
+    tools: Machines.selecting ? ["Select All"] : ["Check Now", "Select"];
+    tool(t) => { if (t == "Check Now") { Machines.check(); } else if (t == "Select") { Machines.select(true); } else { Machines.select-all(); } }
+    selecting: Machines.selecting;
+    selected: Machines.selected;
+    bulk: Machines.bulk;
+    bulk-clicked(what) => { Machines.start-bulk(what); }
+    unselect => { Machines.select(false); }
+    notice: Machines.notice;
+    notice-bad: Machines.notice-bad;
+    close-notice => { Machines.close-notice(); }
+    if Servers.summary != "": RowCard {
+        icon: Ic.download;
+        title: Servers.summary;
+        sub: Servers.about-summary;
+        if Servers.can-update-all && !Machines.selecting: Mid { Button { text: "Update All"; primary: true; clicked => { Servers.update-all(); } } }
+    }
     if Machines.hosts.length == 0: EmptyCard { icon: Ic.server; title: "No Server Yet"; sub: "Add a Proxmox server, and its machines appear here."; action: "Set Up Crawlspace"; act => { root.connections(); } }
     if Machines.making != "": RowCard {
         icon: Ic.add;
@@ -299,19 +384,25 @@ component MachineList inherits Page {
     }
     for h[i] in Machines.hosts: VerticalLayout {
         spacing: 6px;
-        if i > 0 || Machines.making != "" || Machines.unfinished.length > 0: Gap { }
+        if i > 0 || Servers.summary != "" || Machines.making != "" || Machines.unfinished.length > 0: Gap { }
         Heading {
             text: h.name;
             hint: h.failed || h.note == "" ? h.summary : h.summary + " " + h.note;
             bad: h.failed;
-            add: "Add";
+            add: Machines.selecting ? "" : "Add";
             label: "Add a Machine on " + h.name;
             act => { Machines.create(h.id, h.name); }
-            if i == 0: Mid { Button { text: "Refresh"; clicked => { Machines.refresh(); } } }
-            if h.ssh != "": Mid { Button { text: "Open SSH"; accessible-label: "Open SSH to " + h.name; clicked => { Machines.host-ssh(h.ssh); } } }
+            if h.ssh != "" && !Machines.selecting: Mid { Button { text: "Open SSH"; accessible-label: "Open SSH to " + h.name; clicked => { Machines.host-ssh(h.ssh); } } }
         }
         for m in h.machines: MachineCard { host: h.id; whole: h.whole; m: m; asked <=> root.asked; }
     }
+    Gap { }
+    Heading { text: "Not on Proxmox"; hint: Machines.own.length == 0 ? "Ubuntu servers that run somewhere else" : ""; add: Machines.selecting ? "" : "Add"; label: "Add a Server"; act => { Servers.opened = "add"; } }
+    for m in Machines.own: MachineCard { host: "own"; whole: "own"; own: true; m: m; asked <=> root.asked; }
+    Gap { }
+    Heading { text: "For All Ubuntu Servers"; }
+    SettingCard { icon: Ic.camera; title: "Take a Snapshot Before Updates"; description: "For servers on Proxmox. Kept for 7 days"; control-width: 120px; Switch { accessible-label: "Take a Snapshot Before Updates"; checked <=> Servers.snapshot; toggled => { Servers.snapshot-edited(); } } }
+    RowCard { icon: Ic.gear; title: "Standard Setup"; sub: "User, SSH key, time zone, packages and security updates"; opens: !Machines.selecting; open => { Servers.opened = "setup"; } }
 }
 
 export component MachinesPage inherits Rectangle {
@@ -319,18 +410,31 @@ export component MachinesPage inherits Rectangle {
     in-out property <string> opened;
     in-out property <int> ask;
     property <string> asked;
+    // a page of the server itself is open, and there is something to show on it
+    property <bool> deeper: Servers.known && (Servers.inside == 4 || (Servers.now.checked && Servers.inside != 0 && Servers.inside != 5));
     callback connections();
     if root.opened == "" && !New.open: MachineList { asked <=> root.asked; connections => { root.connections(); } }
     if New.open: NewPage { }
-    for h in New.open ? [] : Machines.hosts: Rectangle {
+    if root.opened != "" && !New.open && root.deeper: UbuntuInside { }
+    for h in New.open || root.deeper ? [] : Machines.hosts: Rectangle {
         for m in h.machines: Rectangle {
-            if root.opened == h.whole + "/" + m.vmid: MachinePage {
+            property <bool> open: root.opened == h.whole + "/" + m.vmid;
+            if self.open && Servers.inside == 5: NetworkPage { host: h.id; m: m; }
+            if self.open && Servers.inside != 5: MachinePage {
                 host: h.id;
                 on: h.name;
                 m: m;
                 ask <=> root.ask;
                 back => { root.ask = 0; root.opened = ""; }
             }
+        }
+    }
+    for m in New.open || root.deeper ? [] : Machines.own: Rectangle {
+        if root.opened == "own/" + m.vmid: MachinePage {
+            host: "own";
+            own: true;
+            m: m;
+            back => { root.opened = ""; }
         }
     }
 }

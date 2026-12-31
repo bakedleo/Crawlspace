@@ -370,6 +370,11 @@ pub struct Rights {
     pub known: Option<(Vec<i64>, Vec<i64>)>,
 }
 
+/// Whom the servers are is not a person or group to pick.
+pub fn is_servers(who: &Who) -> bool {
+    matches!(who, Who::Servers(..))
+}
+
 impl Rights {
     /// What still has access here though nobody has its number, such as after the drives came from
     /// another TrueNAS, in words.
@@ -421,18 +426,10 @@ impl Rights {
         all
     }
 
-    /// What these levels would take away from servers, or what they don't have already.
-    pub fn warning(&self, path: &str, picked: &[(Who, Level)]) -> Option<String> {
-        let acl = self.acls.get(path)?;
-        let less = |(w, l): &(Who, Level)| !matches!(w, Who::Servers(..)) && acl.level(*w) > *l;
-        self.servers_of(path).find_map(|s| match (&s.user, s.who()) {
-            (Some((name, ..)), Some(who)) => {
-                let l = picked.iter().find(|(w, _)| *w == who)?.1;
-                let (what, need) = if s.write { ("change files here", "Read and Change") } else { ("read files here", "Read Only") };
-                (l < s.need()).then(|| format!("Servers {what} by NFS as {name}. Without {need}, the apps on them can't."))
-            }
-            _ => picked.iter().any(less).then(|| "Servers use this by NFS as their own users. With less access here, apps on them can stop working.".into()),
-        })
+    /// The people and groups that a level can be picked for in a dataset, each with what it has.
+    pub fn people(&self, path: &str) -> Vec<(Who, String, Level)> {
+        let Some(acl) = self.acls.get(path) else { return vec![] };
+        self.whom(path).into_iter().filter(|(w, _)| !is_servers(w)).map(|(w, n)| (w, n, acl.level(w))).collect()
     }
 
     /// The servers of a dataset that can't do what their NFS share lets them.
@@ -631,12 +628,12 @@ mod tests {
     }
 
     #[test]
-    fn warns_before_servers_lose_access() {
+    fn knows_what_servers_need() {
         let mut r = demo();
         let videos = "/mnt/tank/videos";
-        let media = Who::Servers(3102, 3102);
-        assert_eq!(r.warning(videos, &[(media, Level::Change), (Who::Group(3001), Level::None)]), None);
-        assert!(r.warning(videos, &[(media, Level::Read)]).unwrap().contains("as media. Without Read and Change"));
+        // (servers are no people to pick a level for)
+        assert!(r.whom(videos).iter().any(|w| is_servers(&w.0)) && !r.people(videos).iter().any(|p| is_servers(&p.0)));
+        assert_eq!(r.people(videos).iter().find(|p| p.1 == "guests").map(|p| p.2), Some(Level::Read));
         assert!(r.short(videos).is_none() && r.short("/mnt/tank/archive").is_none());
         // a folder in a dataset, and one whose servers have nothing yet
         r.add_servers("/mnt/tank/photos/2026", Some(("media".into(), 3102, 3102)), false);
@@ -647,8 +644,7 @@ mod tests {
         assert_eq!(r.summary("/mnt/tank/photos"), "Servers by NFS (media) have no access, family may read and change");
         // no user picked for the share: any loss may matter
         r.add_servers("/mnt/tank/audio", None, false);
-        assert_eq!(r.warning("/mnt/tank/audio", &[(Who::Group(3001), Level::Change)]), None);
-        assert!(r.warning("/mnt/tank/audio", &[(Who::Group(3001), Level::Read)]).is_some());
+        assert!(r.unknown_servers("/mnt/tank/audio") && !r.unknown_servers(videos));
     }
 
     #[test]

@@ -120,12 +120,22 @@ try {
   Press "media-server"          # on again: does not ask
   Start-Sleep 4
   Press "Open media-server"     # its page, and back
-  [void](Find "Delete media-server")
+  [void](Find "SSH and Console")
   Shot "4-machine"
   Press "Back"
-  Press "SSH Keys"
-  Shot "5-ssh-keys"
-  Press "Open Key for This PC"
+  Press "Select"                # several at once: asks with their names
+  Press "home-assistant"
+  Press "desk"
+  Shot "4-select"
+  Press "Restart Selected"
+  [void](Find "Restart home-assistant and desk?")
+  Shot "4-select-question"
+  Press "Restart"
+  Gone "Select All"
+  Reach "Open Standard Setup"
+  Press "Open Standard Setup"
+  Shot "5-standard-setup"
+  Press "Open SSH Key of This PC"
   Shot "5-ssh-key"
   [System.Windows.Forms.Clipboard]::SetText("PuTTY-User-Key-File-3: ssh-ed25519")
   Press "Paste Key"
@@ -160,11 +170,11 @@ try {
   Press "Updates"
   Press "Check Now"
   Shot "6-updates"
-  Press "Ubuntu Servers"
-  Start-Sleep 2
-  Shot "6-ubuntu-servers"
-  Press "Update Now media-server"
+  Press "Machines"
+  [void](Find "Put Key on web")
+  Shot "6-machines"
   Press "Open media-server"
+  Press "Update Now media-server"
   Press "Open What It Does Now"
   Shot "6-ubuntu-server-now"
   [void](Find "Packages" 80)    # the same page then says what was done
@@ -172,12 +182,18 @@ try {
   Press "Back"
   [void](Find "Restart media-server")
   Shot "6-ubuntu-server"
+  Reach "Stop jellyfin"         # an app of the server: off, and on again
+  Press "Stop jellyfin"
+  [void](Find "Start jellyfin" 40)
+  Shot "6-ubuntu-server-apps"
+  Press "Start jellyfin"
+  [void](Find "Stop jellyfin" 40)
   Press "Mount a Share"
   Choose "Share" "{DOWN}{ENTER}"       # the first one that it does not have yet
   Shot "6-ubuntu-server-pick"
   Press "Mount"
   [void](Find "Mount a Share" 40)
-  Reach "/mnt/archive"
+  Reach "/mnt/backup"
   Reach "Mount a Share"
   Press "Mount a Share"
   Choose "Share" "{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{ENTER}"   # the last one: to type it
@@ -188,21 +204,21 @@ try {
   [void](Find "Mount a Share" 40)
   Reach "/mnt/photos"
   Shot "6-ubuntu-server-share"
-  Reach "Change /mnt/old-nas"
-  Press "Change /mnt/old-nas"
+  Reach "Open /mnt/old-nas"
+  Press "Open /mnt/old-nas"
   Shot "6-ubuntu-server-change"
-  Press "Cancel"
-  Reach "Remove /mnt/old-nas"
   Press "Remove /mnt/old-nas"   # Crawlspace did not add it, so the question says that
+  [void](Find "Take /mnt/old-nas off this server? Crawlspace did not add it.")
   Shot "6-ubuntu-server-remove"
   Press "Remove"
-  Gone "Change /mnt/old-nas"
+  Gone "Open /mnt/old-nas"
   Scroll "Crawlspace" 40 264
   Press "Upgrade media-server"
   Press "Upgrade"               # asked once more
   Gone "Upgrade media-server"
   [void](Find "Open Last Upgrade")
-  Reach "Turn On packages.example.com/apt"
+  Reach "Open Package Sources"
+  Press "Open Package Sources"
   Press "Turn On packages.example.com/apt"
   Gone "Turn On packages.example.com/apt"
   Shot "6-ubuntu-server-sources"
@@ -213,11 +229,14 @@ try {
   Scroll "Crawlspace" -40 264   # (right of the menu)
   [void](Find "Share It by SMB")
   Press "Save"
-  [void](Find "The shares of /mnt/tank/archive are changed." 40)
+  [void](Find "archive is changed." 40)
   Press "OK"
   Press "Open videos"           # open to the whole network until now
+  Reach "Open NFS Options"
+  Press "Open NFS Options"
   Choose "Who Can Connect" "{UP}{ENTER}"
   Shot "6-shares-closing"
+  Press "Back"
   Scroll "Crawlspace" -40 264
   [void](Find "Remove an NFS Share")
   Press "Cancel"
@@ -226,11 +245,11 @@ try {
   [void](Find "Take It Off media-server")
   Shot "6-shares-open"
   Press "Save"
-  [void](Find "The shares of /mnt/tank/videos are changed." 60)
+  [void](Find "videos is changed." 60)
   Press "OK"
   Press "Open videos"
   Press "NFS for videos"
-  [void](Find "Pick the servers that may use it, or switch NFS off.")
+  [void](Find "Add the servers that may use it, or switch NFS off.")
   Press "Cancel"                # forgets the switch
   Scroll "Crawlspace" -40 264
   Press "Open backup"
@@ -240,7 +259,31 @@ try {
   [void](Find "Let the Servers Read and Change All the Files")
   Shot "6-shares-take-over"
   Press "Save"
-  [void](Find "The shares of /mnt/tank/backup are changed." 40)
+  [void](Find "backup is changed." 40)
+  Press "OK"
+  Scroll "Crawlspace" 40 264
+  Press "Open audio"            # who gets in is added
+  Press "Add People"
+  Press "sam"
+  Shot "6-shares-add"
+  Press "Add People"
+  [void](Find "sam in audio")
+  Press "Save"
+  [void](Find "audio is changed." 40)
+  Press "OK"
+  Press "Select"
+  Press "audio"
+  Press "photos"
+  Press "Change Selected"
+  [void](Find "SMB for 2 Datasets")
+  Shot "6-shares-several"
+  Press "Back"
+  Press "Open archive"
+  Reach "Open Reset Permissions"
+  Press "Open Reset Permissions"
+  Shot "6-shares-reset"
+  Press "Reset the Permissions of archive"
+  [void](Find "The permissions of archive are reset. TrueNAS has a snapshot from before, with crawlspace-before in its name." 40)
   Press "OK"
   Scroll "Crawlspace" 40 264
   Press "Set Up SSH to truenas.home.arpa"
@@ -282,7 +325,9 @@ try {
   Press "Users and Groups"
   Press "Add a Person"
   Fill "User Name" "kim"
+  Press "Add to a Group"
   Press "guests"
+  Press "Add to Groups"
   Press "Add the Person"
   [void](Find "Type a password for signing in from Windows.")
   Fill "Password of the Person" "a made-up password"
@@ -292,7 +337,9 @@ try {
   [void](Find "Open kim")
   Press "Add a Group"
   Fill "Name of the Group" "readers"
+  Press "Add People"
   Press "kim"
+  Press "Add People"
   Press "Add the Group"
   [void](Find "The group readers is added.")
   Press "OK"
@@ -305,6 +352,7 @@ try {
   Press "OK"
   Press "Open readers"
   Shot "6-people-group"
+  Reach "Delete the group readers"
   Press "Delete the group readers"   # asks once more
   Press "Delete"
   [void](Find "The group readers is deleted.")
@@ -314,16 +362,7 @@ try {
   Press "Free 5000"
   [void](Find "None Left")
   Press "Back"
-  Scroll "Crawlspace" -40 264
-  Press "Open Reset Permissions"
-  Press "tank/archive on truenas.home.arpa"
-  Scroll "Crawlspace" -40 264
-  Press "Reset the Permissions"
-  Shot "6-people-reset"
-  Press "Reset"
-  [void](Find "The permissions of tank/archive on truenas.home.arpa are reset. TrueNAS has a snapshot from before, with crawlspace-before in its name.")
-  Press "OK"
-  Press "Virtual Machines"
+  Press "Machines"
   Press "Add a Machine on Attic"
   Start-Sleep 1
   Shot "8-new-machine"
@@ -355,6 +394,7 @@ try {
   Press "Close"
   [void](Find "Open vm-photos-1")   # in the list
   Shot "9-list"
+  Scroll "Crawlspace" 40 264
   Press "Delete test-old"
   Press "Delete"
   [void](Find "test-old and its disks are deleted.")

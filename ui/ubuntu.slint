@@ -1,4 +1,5 @@
-// The page of the Ubuntu servers: their updates, their shares, and the setup that all of them get.
+// What an Ubuntu server has on the page of its machine: its updates and its shares. And the setup
+// that all of them get.
 import { Button, ComboBox, LineEdit, Switch } from "std-widgets.slint";
 import { Look, Ic, Page, Gap, Mid, Hint, SectionTitle, SettingCard, RowCard, AskRow, EndCard, EmptyCard, Heading } from "shared.slint";
 import { AppRow, AppList } from "apps.slint";
@@ -10,15 +11,19 @@ export struct DifferenceRow { title: string, change: string }
 export struct SourceRow { id: string, site: string, about: string, state: int, state-text: string, on: bool }
 export struct ServerRow {
     // whole: what stays the same whichever host of a cluster answers
-    whole: string, host: string, vmid: int, name: string, details: string, state: int, state-text: string, problem: string,
+    whole: string, host: string, vmid: int, name: string, state: int, state-text: string, problem: string,
+    // such as "Ubuntu 24.04.3 LTS", and when it was checked
+    system: string, checked-at: string,
+    // "12 Updates", and what else there is to say about them
+    updates: string, about-updates: string,
     // a job is running or waiting; checked: there is something to show below
-    busy: bool, checked: bool, own: bool,
+    busy: bool, checked: bool,
     // "Update Now", "Restart" or ""
     action: string,
     // the newer release that Ubuntu offers, or ""
     next: string, about-next: string,
-    shares: [ShareRow], differences: [DifferenceRow], fstab: string,
-    sources: [SourceRow],
+    shares: [ShareRow], differences: [DifferenceRow], about-setup: string, fstab: string,
+    sources: [SourceRow], about-sources: string,
     // apps-known: the server said which there are
     apps-known: bool, apps: [AppRow],
     // how far updates or an upgrade are, with the last lines of the log, or ""
@@ -28,7 +33,12 @@ export struct ServerRow {
 }
 
 export global Servers {
-    in property <[ServerRow]> rows;
+    // the Ubuntu server whose page is open. known: that machine is one
+    in property <ServerRow> now;
+    in property <bool> known;
+    // the updates of all of them: the card above the machines, or ""
+    in property <string> summary;
+    in property <string> about-summary;
     in-out property <string> nas;
     in-out property <string> path;
     in-out property <string> name;
@@ -37,14 +47,16 @@ export global Servers {
     in property <bool> can-update-all;
     in-out property <bool> snapshot;
     in property <string> add-message;
-    // the opened server, and what is open in it: 0 nothing, 1 the form for a share, 2 fstab,
-    // 3 another share for a folder, 4 what the updates do or did.
-    // opened is also "add" for a new server, and "setup" for the standard setup
+    // a page that is no machine's: "add" for a new server, "setup" for the standard setup, "key"
     in-out property <string> opened;
+    // what is open in the machine: 0 its page, 1 the form for a share, 2 fstab, 3 one of its
+    // shares, 4 what the updates do or did, 5 its network, 6 its package sources, 20 what differs
+    // from the standard setup
     in-out property <int> inside;
     // the folder that gets another share, what is there now, and the shares to pick from
     in property <string> changing;
     in property <string> change-now;
+    in property <string> change-question;
     in property <[string]> choices;
     in-out property <int> choice;
     in-out property <bool> change-read-only;
@@ -60,7 +72,6 @@ export global Servers {
     callback compare(string, int);
     callback change(string, int);
     callback check(string, int);
-    callback check-all();
     callback update-all();
     callback act(string, int);
     callback upgrade(string, int);
@@ -73,94 +84,88 @@ export global Servers {
     callback snapshot-edited();
 }
 
-component ServerPage inherits Page {
-    in property <ServerRow> r;
-    of: "Ubuntu Servers";
-    title: root.r.name;
-    state: root.r.state;
-    state-text: root.r.state-text;
-    back => { Servers.opened = ""; }
+// On the page of a machine: its updates and what else belongs to Ubuntu.
+export component UbuntuPart inherits VerticalLayout {
+    property <ServerRow> r: Servers.now;
+    spacing: 6px;
+    Gap { }
+    Heading {
+        text: root.r.system;
+        hint: root.r.checked-at;
+        Mid { Button { text: "Check Now"; accessible-label: "Check " + root.r.name; enabled: !root.r.busy; clicked => { Servers.check(root.r.host, root.r.vmid); } } }
+    }
     RowCard {
         icon: Ic.download;
-        title: "Updates";
-        sub: root.r.problem != "" ? root.r.problem : root.r.details;
+        title: root.r.updates;
+        sub: root.r.problem != "" ? root.r.problem : root.r.about-updates;
         bad: root.r.problem != "";
-        Mid { Button { text: "Check Now"; accessible-label: "Check " + root.r.name; enabled: !root.r.busy; clicked => { Servers.check(root.r.host, root.r.vmid); } } }
         if root.r.action != "": Mid { Button { text: root.r.action; accessible-label: root.r.action + " " + root.r.name; primary: true; enabled: !root.r.busy; clicked => { Servers.act(root.r.host, root.r.vmid); } } }
     }
     if root.r.doing != "": RowCard { icon: Ic.info; title: "What It Does Now"; sub: "The last lines that the server wrote"; opens: true; open => { Servers.inside = 4; } }
-    if root.r.doing == "" && root.r.last != "": RowCard { icon: Ic.check; title: root.r.last; sub: root.r.last-about; opens: true; open => { Servers.inside = 4; } }
     if root.r.next != "": AskRow {
         icon: Ic.server;
         name: "Ubuntu " + root.r.next;
-        about: root.r.about-next + ".";
+        about: "The next release. It takes up to an hour";
         action: "Upgrade";
         label: "Upgrade " + root.r.name;
-        question: "Upgrade " + root.r.name + " to Ubuntu " + root.r.next + " now? What it runs stops for up to an hour.";
+        question: "Upgrade " + root.r.name + " now? What it runs stops meanwhile. " + root.r.about-next + ".";
         ready: !root.r.busy;
         act => { Servers.upgrade(root.r.host, root.r.vmid); }
     }
+    if root.r.checked: RowCard { icon: Ic.gear; title: "Standard Setup"; sub: root.r.about-setup; opens: root.r.differences.length > 0; open => { Servers.inside = 20; } }
+    if root.r.doing == "" && root.r.last != "": RowCard { icon: Ic.check; title: root.r.last; sub: root.r.last-about; opens: true; open => { Servers.inside = 4; } }
     if root.r.checked && root.r.apps-known: AppList { host: root.r.host; vmid: root.r.vmid; ready: !root.r.busy; apps: root.r.apps; }
     if root.r.checked: Gap { }
-    if root.r.checked: Heading { text: "Standard Setup"; hint: root.r.differences.length == 0 ? "It has the whole standard setup" : "What differs here. Nothing changes until you press Apply"; }
+    if root.r.checked: Heading { text: "Shares"; hint: "Mounted now and at each start"; add: "Add"; label: "Mount a Share"; ready: !root.r.busy; act => { Servers.open-mount(root.r.host, root.r.vmid); } }
     if root.r.checked: VerticalLayout {
         spacing: 6px;
-        for d[i] in root.r.differences: AskRow {
-            icon: Ic.gear;
-            name: d.title;
-            about: d.change;
-            action: "Apply";
-            question: d.title == "Unused Disk Space" ? "The volume can't be made smaller again. Go on?" : "";
-            ready: !root.r.busy;
-            act => { Servers.apply(root.r.host, root.r.vmid, i); }
-        }
-    }
-    if root.r.checked: Gap { }
-    if root.r.checked: Heading { text: "Shares"; hint: "The NFS and SMB shares in its fstab"; add: "Add"; label: "Mount a Share"; ready: !root.r.busy; act => { Servers.open-mount(root.r.host, root.r.vmid); } }
-    if root.r.checked && root.r.shares.length == 0: EmptyCard { icon: Ic.share; title: "No Shares Yet"; sub: "Add one, and it is mounted now and at each start"; }
-    if root.r.checked: VerticalLayout {
-        spacing: 6px;
-        for s in root.r.shares: AskRow {
+        for s in root.r.shares: RowCard {
             icon: Ic.share;
-            name: s.target;
-            about: s.source;
+            title: s.target;
+            sub: s.source;
             state: s.state;
             state-text: s.state-text;
-            buttons: 216px;
-            other: "Change";
-            other-act => { Servers.open-change(root.r.host, root.r.vmid, s.target); }
-            action: "Remove";
-            question: s.question;
-            ready: !root.r.busy;
-            act => { Servers.share(root.r.host, root.r.vmid, s.target, "Remove"); }
+            opens: true;
+            open => { Servers.open-change(root.r.host, root.r.vmid, s.target); }
             if s.can-mount: Mid { Button { text: "Mount"; accessible-label: "Mount " + s.target; enabled: !root.r.busy; clicked => { Servers.share(root.r.host, root.r.vmid, s.target, "Mount"); } } }
         }
     }
-    if root.r.checked: RowCard { icon: Ic.info; title: "fstab"; sub: "The file with all that it mounts, as it is on the server"; opens: true; open => { Servers.inside = 2; } }
-    if root.r.checked && root.r.sources.length > 0: Gap { }
-    if root.r.checked && root.r.sources.length > 0: Heading { text: "Package Sources"; hint: "Besides Ubuntu's own. An upgrade turns them off, and Crawlspace turns them on again"; }
-    if root.r.checked: VerticalLayout {
-        spacing: 6px;
-        for s in root.r.sources: AskRow {
-            icon: Ic.globe;
-            name: s.site;
-            about: s.about;
-            state: s.state;
-            state-text: s.state-text;
-            buttons: 80px;
-            action: s.on ? "" : "Turn On";
-            ready: !root.r.busy;
-            act => { Servers.turn-on(root.r.host, root.r.vmid, s.id); }
-        }
+}
+
+component SetupPart inherits Page {
+    in property <ServerRow> r;
+    of: root.r.name;
+    title: "Standard Setup";
+    back => { Servers.inside = 0; }
+    Hint { text: "What differs on this server. Nothing changes until you press Apply."; }
+    if root.r.differences.length == 0: EmptyCard { icon: Ic.check; title: "Nothing Differs"; sub: "It has the whole standard setup"; }
+    for d[i] in root.r.differences: AskRow {
+        icon: Ic.gear;
+        name: d.title;
+        about: d.change;
+        action: "Apply";
+        question: d.title == "Unused Disk Space" ? "The volume can't be made smaller again. Go on?" : "";
+        ready: !root.r.busy;
+        act => { Servers.apply(root.r.host, root.r.vmid, i); }
     }
-    if root.r.own: Gap { }
-    if root.r.own: EndCard {
-        name: "Remove This Server";
-        about: "Only from this list. The server stays as it is";
-        action: "Remove";
-        label: "Remove " + root.r.name;
-        question: "Take " + root.r.name + " off this list?";
-        act => { Servers.opened = ""; Servers.forget(root.r.vmid); }
+}
+
+component SourcesPage inherits Page {
+    in property <ServerRow> r;
+    of: root.r.name;
+    title: "Package Sources";
+    back => { Servers.inside = 0; }
+    Hint { text: "Where packages come from besides Ubuntu. An upgrade turns them off, and Crawlspace turns them on again."; }
+    for s in root.r.sources: AskRow {
+        icon: Ic.globe;
+        name: s.site;
+        about: s.about;
+        state: s.state;
+        state-text: s.state-text;
+        buttons: 80px;
+        action: s.on ? "" : "Turn On";
+        ready: !root.r.busy;
+        act => { Servers.turn-on(root.r.host, root.r.vmid, s.id); }
     }
 }
 
@@ -210,7 +215,7 @@ component MountPage inherits Page {
 component ChangePage inherits Page {
     in property <ServerRow> r;
     of: root.r.name;
-    title: "Change Share";
+    title: Servers.changing;
     save: "Save";
     save-label: "Save the Change";
     save-ready: !root.r.busy && Servers.choice > 0;
@@ -219,17 +224,29 @@ component ChangePage inherits Page {
     message: Servers.share-message;
     dirty: Servers.choice > 0;
     note: root.r.busy ? root.r.state-text : "If the new share can't be mounted, the old one comes back.";
+    RowCard { icon: Ic.share; title: "Share"; sub: Servers.change-now; }
+    Gap { }
+    Heading { text: "Another Share for This Folder"; }
     Hint { text: "The folder on the server stays the same and shows the new share. No files are copied, and the old share stays as it is on its NAS. Restart the programs that use the folder afterwards."; }
-    RowCard { icon: Ic.share; title: Servers.changing; sub: "Now " + Servers.change-now; }
     SettingCard { icon: Ic.storage; title: "New Share"; description: Servers.choices.length > 1 ? "The datasets that your TrueNAS servers share by NFS" : "No connected TrueNAS shares anything else by NFS. Turn it on for a dataset on the Shares page"; control-width: 340px; fill: true; ComboBox { accessible-label: "New Share"; model: Servers.choices; current-index <=> Servers.choice; selected => { Servers.compare(root.r.host, root.r.vmid); } } }
     SettingCard { icon: Ic.lock; title: "Read Only"; description: "Off: Crawlspace also lets this server change files on the TrueNAS"; control-width: 80px; Switch { accessible-label: "Read Only"; checked <=> Servers.change-read-only; } }
     if Servers.compared != "": RowCard { icon: Servers.compared-bad ? Ic.info : Ic.check; title: "Old and New"; sub: Servers.compared; bad: Servers.compared-bad; }
+    Gap { }
+    EndCard {
+        name: "Remove This Share";
+        about: "The server no longer mounts it. The files stay on the NAS";
+        action: "Remove";
+        label: "Remove " + Servers.changing;
+        question: Servers.change-question;
+        ready: !root.r.busy;
+        act => { Servers.inside = 0; Servers.share(root.r.host, root.r.vmid, Servers.changing, "Remove"); }
+    }
 }
 
-component AddServer inherits Page {
+export component AddServer inherits Page {
     property <string> new-name;
     property <string> new-address;
-    of: "Ubuntu Servers";
+    of: "Machines";
     title: "Add a Server";
     save: "Add";
     save-label: "Add Server";
@@ -242,75 +259,57 @@ component AddServer inherits Page {
     SettingCard { icon: Ic.link; title: "DNS Name"; description: "Crawlspace connects to it by this name"; control-width: 300px; fill: true; LineEdit { accessible-label: "DNS Name of the Server"; placeholder-text: "garage-pi.home.arpa"; text <=> root.new-address; } }
 }
 
-export component UbuntuPage inherits Rectangle {
+// The user and the setup that all the servers get.
+export component SetupPage inherits Page {
     in-out property <string> user;
     in property <bool> user-bad;
     in property <bool> has-key;
+    in property <string> key-title;
+    in property <string> key-details;
+    in property <bool> copied;
     in-out property <string> time-zone;
     in-out property <string> packages;
     in-out property <bool> security-updates;
-    in property <string> message;
     callback edited();
     callback user-edited();
-    callback keys();
-    if Servers.opened == "": Page {
-        title: "Ubuntu Servers";
-        Heading {
-            text: "Servers";
-            add: "Add";
-            label: "Add a Server";
-            act => { Servers.opened = "add"; }
-            if Servers.rows.length > 0: Mid { Button { text: "Check Now"; accessible-label: "Check All"; clicked => { Servers.check-all(); } } }
-            if Servers.rows.length > 0: Mid { Button { text: "Update All"; enabled: Servers.can-update-all; clicked => { Servers.update-all(); } } }
-        }
-        if Servers.rows.length == 0: EmptyCard { icon: Ic.server; title: "No Server Yet"; sub: "Running Ubuntu machines that DNS knows appear here"; }
-        for r in Servers.rows: RowCard {
-            icon: Ic.server;
-            title: r.name;
-            sub: r.problem != "" ? r.problem : r.details;
-            bad: r.problem != "";
-            state: r.state;
-            state-text: r.state-text;
-            buttons: 106px;
-            opens: true;
-            open => { Servers.inside = 0; Servers.opened = r.whole + "/" + r.vmid; }
-            if r.action != "": Mid { Button { text: r.action; accessible-label: r.action + " " + r.name; enabled: !r.busy; clicked => { Servers.act(r.host, r.vmid); } } }
-        }
-        Gap { }
-        SectionTitle { text: "For All of Them"; }
-        SettingCard { icon: Ic.camera; title: "Take a Snapshot Before Updates"; description: "For servers on Proxmox. Kept for 7 days"; control-width: 120px; Switch { accessible-label: "Take a Snapshot Before Updates"; checked <=> Servers.snapshot; toggled => { Servers.snapshot-edited(); } } }
-        RowCard { icon: Ic.gear; title: "Standard Setup"; sub: "User, time zone, packages and security updates of every server that Crawlspace makes"; opens: true; open => { Servers.opened = "setup"; } }
+    callback copy-key();
+    callback make-key();
+    of: "Machines";
+    title: "Standard Setup";
+    back => { Servers.opened = ""; }
+    Hint { text: "Every Ubuntu server that Crawlspace makes gets this. The page of each other server shows what differs there. Changes here are saved as you make them."; }
+    SettingCard {
+        icon: Ic.person;
+        title: "User";
+        description: root.user-bad ? "Use small letters, digits, - and _ only." : "The same on every server. Signs in with your key, not a password";
+        fill: true;
+        LineEdit { accessible-label: "User"; placeholder-text: "alex"; text <=> root.user; edited => { root.user-edited(); } }
     }
-    if Servers.opened == "add": AddServer { }
-    if Servers.opened == "setup": Page {
-        of: "Ubuntu Servers";
-        title: "Standard Setup";
-        back => { Servers.opened = ""; }
-        message: root.message;
-        Hint { text: "Every Ubuntu server that Crawlspace makes gets this. The page of each other server shows what differs there. Changes here are saved as you make them."; }
-        SettingCard {
-            icon: Ic.person;
-            title: "User";
-            description: root.user-bad ? "Use small letters, digits, - and _ only." : "The same on every server. Signs in with your key, not a password";
-            fill: true;
-            LineEdit { accessible-label: "User"; placeholder-text: "alex"; text <=> root.user; edited => { root.user-edited(); } }
-        }
-        SettingCard { icon: Ic.key; title: "SSH Key"; description: root.has-key ? "The key of this PC" : "This PC has no key yet"; control-width: 120px; Button { text: root.has-key ? "Show" : "Create Key"; clicked => { root.keys(); } } }
-        SettingCard { icon: Ic.globe; title: "Time Zone"; description: "Leave it empty for UTC"; fill: true; LineEdit { accessible-label: "Time Zone"; placeholder-text: "Europe/Amsterdam"; text <=> root.time-zone; edited => { root.edited(); } } }
-        SettingCard { icon: Ic.download; title: "Extra Packages"; description: "The guest agent and NFS support are always there"; fill: true; LineEdit { accessible-label: "Extra Packages"; placeholder-text: "curl htop"; text <=> root.packages; edited => { root.edited(); } } }
-        SettingCard { icon: Ic.shield; title: "Install Security Updates by Itself"; description: "Every day, without a restart"; control-width: 120px; Switch { accessible-label: "Install Security Updates by Itself"; checked <=> root.security-updates; toggled => { root.edited(); } } }
+    RowCard {
+        icon: Ic.key;
+        title: root.key-title;
+        sub: root.has-key ? root.key-details : "None yet. With a key, servers let this PC in without a password. You can also import one of your own";
+        opens: true;
+        open => { Servers.opened = "key"; }
+        if root.has-key: Mid { Button { text: root.copied ? "Copied" : "Copy Public Key"; clicked => { root.copy-key(); } } }
+        if !root.has-key: Mid { Button { text: "Create Key"; primary: true; clicked => { root.make-key(); } } }
     }
-    for r in Servers.rows: Rectangle {
-        property <bool> open: Servers.opened == r.whole + "/" + r.vmid;
-        if self.open && (Servers.inside == 0 || (!r.checked && Servers.inside != 4)): ServerPage { r: r; }
-        if self.open && Servers.inside == 1 && r.checked: MountPage { r: r; }
-        if self.open && Servers.inside == 4: WorkPage { r: r; }
-        if self.open && Servers.inside == 3 && r.checked: ChangePage { r: r; }
-        if self.open && Servers.inside == 2 && r.checked: Page {
-            of: r.name;
-            title: "fstab";
-            back => { Servers.inside = 0; }
-            Text { text: r.fstab; font-family: "Consolas"; font-size: 12px; color: Look.text-dim; wrap: word-wrap; }
-        }
+    SettingCard { icon: Ic.globe; title: "Time Zone"; description: "Leave it empty for UTC"; fill: true; LineEdit { accessible-label: "Time Zone"; placeholder-text: "Europe/Amsterdam"; text <=> root.time-zone; edited => { root.edited(); } } }
+    SettingCard { icon: Ic.download; title: "Extra Packages"; description: "The guest agent and NFS support are always there"; fill: true; LineEdit { accessible-label: "Extra Packages"; placeholder-text: "curl htop"; text <=> root.packages; edited => { root.edited(); } } }
+    SettingCard { icon: Ic.shield; title: "Install Security Updates by Itself"; description: "Every day, without a restart"; control-width: 120px; Switch { accessible-label: "Install Security Updates by Itself"; checked <=> root.security-updates; toggled => { root.edited(); } } }
+}
+
+// What is opened from the page of an Ubuntu server.
+export component UbuntuInside inherits Rectangle {
+    if Servers.inside == 1: MountPage { r: Servers.now; }
+    if Servers.inside == 2: Page {
+        of: Servers.now.name;
+        title: "fstab";
+        back => { Servers.inside = 0; }
+        Lines { text: Servers.now.fstab; }
     }
+    if Servers.inside == 3: ChangePage { r: Servers.now; }
+    if Servers.inside == 4: WorkPage { r: Servers.now; }
+    if Servers.inside == 6: SourcesPage { r: Servers.now; }
+    if Servers.inside == 20: SetupPart { r: Servers.now; }
 }

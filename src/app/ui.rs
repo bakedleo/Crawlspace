@@ -2,7 +2,7 @@
 //! the UI thread; network work runs in tokio tasks that report back with `push`.
 
 use crate::app::{sys, theme, tray, view};
-use crate::{Look, Machines, MainWindow, Nav, New, PanelWindow, SshRow};
+use crate::{Look, Machines, MainWindow, Nav, New, PanelWindow};
 use crawlspace::core::appearance::{ThemeMode, DEFAULT_SCHEME};
 use crawlspace::core::create::{self, Place};
 use crawlspace::core::icon::ICONS;
@@ -128,7 +128,7 @@ pub enum Click {
     CopyPrivateKey,
     UserEdited,
     PutKey(String, u32),
-    CheckKeys,
+    Pick(care::Pick),
     Autostart(bool),
     /// What to warn about was changed.
     Warn,
@@ -247,6 +247,8 @@ struct App {
     watch: watch::State,
     /// The ones that wait for their updates, by connection and number.
     updating: Vec<(String, u32)>,
+    /// The machines that are picked in the list, as "whole" and number, while some can be.
+    picked: Option<std::collections::BTreeSet<(String, u32)>>,
     /// The private key is in the clipboard under this number.
     secret: Option<u32>,
     /// A key that waits for its passphrase.
@@ -314,6 +316,7 @@ impl App {
             care: HashMap::new(),
             watch: Default::default(),
             updating: vec![],
+            picked: None,
             secret: None,
             locked_key: None,
             typed_known: HashMap::new(),
@@ -455,8 +458,9 @@ impl App {
                     h.reading = reading;
                     self.put_typed();
                 }
-                if self.main.as_ref().is_some_and(|w| w.get_page() == 6 && w.window().is_visible()) {
+                if self.main.as_ref().is_some_and(|w| w.get_page() == 0 && w.window().is_visible()) {
                     // one that has just started
+                    self.check_keys(false);
                     self.check_servers(false);
                 }
             }
@@ -566,12 +570,11 @@ impl App {
         let (dot, text) = overview(&self.hosts);
         tray::set_status(dot, &text);
         if let Some(w) = &self.panel {
-            view::machines(&w.global::<Machines>(), &self.hosts);
+            view::machines(&w.global::<Machines>(), &self.hosts, |_, _| Default::default());
             w.global::<Machines>().set_unifi(self.unifi.is_some());
         }
         if let Some(w) = &self.main {
             w.global::<Machines>().set_unifi(self.unifi.is_some());
-            view::machines(&w.global::<Machines>(), &self.hosts);
             let more = |id: &str| {
                 let c = self.settings.connections.iter().find(|c| c.id == id);
                 (c.map(|c| c.token_id.clone()).unwrap_or_default(), self.bad_token.iter().any(|x| x == id), self.affinity.get(id) == Some(&false))
@@ -593,17 +596,13 @@ impl App {
         self.show_unfinished();
     }
 
-    /// Leaves the page of a machine or a server that is gone, for its list.
+    /// Leaves the page of a machine that is gone, for the list.
     fn close_gone(&self) {
         let Some(w) = &self.main else { return };
         let opened = w.get_opened();
-        if !opened.is_empty() && !machines::shown(&self.hosts).any(|h| h.reading.machines.iter().any(|m| opened == format!("{}/{}", h.whole(), m.vmid).as_str())) {
+        let own = opened.strip_prefix("own/").and_then(|i| i.parse::<usize>().ok()).is_some_and(|i| i < self.settings.servers.len());
+        if !opened.is_empty() && !own && !machines::shown(&self.hosts).any(|h| h.reading.machines.iter().any(|m| opened == format!("{}/{}", h.whole(), m.vmid).as_str())) {
             w.set_opened(SharedString::new());
-        }
-        let g = w.global::<crate::Servers>();
-        let opened = g.get_opened();
-        if opened.contains('/') && !self.servers().iter().any(|s| opened == format!("{}/{}", self.whole(&s.id), s.vmid).as_str()) {
-            g.set_opened(SharedString::new());
         }
     }
 
@@ -668,6 +667,7 @@ impl App {
             self.edit("");
         }
         let w = self.main.as_ref().unwrap();
+        let hidden = !w.window().is_visible();
         // (what is typed there stays, when it is the page that is wanted)
         if w.get_page() != page {
             w.invoke_visit(page);
@@ -691,10 +691,9 @@ impl App {
         }
         self.restyle();
         bring_to_front(self.main.as_ref().unwrap().window());
-        match page {
-            1 => self.check_keys(),
-            6 => self.show_keys(),
-            _ => {}
+        // (a page that was there before does not say that it is shown)
+        if page == 0 && hidden {
+            self.open_servers();
         }
     }
 
@@ -717,9 +716,11 @@ impl App {
         if self.main.as_ref().is_some_and(|w| w.global::<Nav>().get_asking()) {
             return;
         }
-        if let Some(n) = self.new_page() {
-            n.set_open(true);
+        if let Some(w) = &self.main {
+            w.global::<crate::Servers>().set_opened(SharedString::new());
+            w.global::<New>().set_open(true);
         }
+        self.picked = None;
         self.show_unfinished();
     }
 
@@ -727,6 +728,9 @@ impl App {
     fn show_machine(&mut self, key: String) {
         let found = key.rsplit_once('/').and_then(|(whole, vmid)| {
             let vmid = vmid.parse().ok()?;
+            if whole == care::OWN {
+                return Some((whole.to_string(), vmid));
+            }
             let h = machines::shown(&self.hosts).find(|h| h.whole() == whole && h.machine(vmid).is_some())?;
             Some((h.id.clone(), vmid))
         });
@@ -739,7 +743,8 @@ impl App {
         }
         self.fix = None;
         self.show_entry("", false);
-        if self.unifi.is_some() {
+        self.show_servers();
+        if self.unifi.is_some() && id != care::OWN {
             self.open_entry(id, vmid);
         }
     }
@@ -1310,8 +1315,12 @@ impl App {
 
     fn open_ssh(&mut self, id: &str, vmid: u32) {
         let Some(t) = self.target(id, vmid) else {
-            // no user name yet: that is asked for on the page of the keys
-            return self.open_main(1);
+            // no user name yet: that is asked for in the standard setup
+            self.open_main(0);
+            if let Some(w) = self.main.as_ref().filter(|w| !w.global::<Nav>().get_asking()) {
+                w.global::<crate::Servers>().set_opened("setup".into());
+            }
+            return;
         };
         self.hide_panel();
         if self.demo {
@@ -1366,7 +1375,8 @@ impl App {
         let (Some(t), Some(key)) = (self.target(id, vmid), sys::public_key()) else { return };
         if self.demo {
             self.keys.insert(t, KeyState::Works);
-            return self.show_keys();
+            self.show_keys();
+            return self.start_job(id, vmid, crawlspace::net::ubuntu::Job::Check);
         }
         let text = std::fs::read_to_string(&key).unwrap_or_default();
         let Some(script) = ssh::put_key_script(&self.settings.ssh_user, &t, &text, &sys::key_files()) else {
@@ -1379,25 +1389,26 @@ impl App {
         }
     }
 
-    /// The servers for the key: connection, number, name, address and which one it is.
-    fn with_ssh(&self) -> Vec<(String, u32, String, String, String)> {
-        let machines = machines::shown(&self.hosts).flat_map(|h| h.reading.machines.iter().filter(|m| m.can_ssh() && !m.is_nas()).map(|m| (h.id.clone(), m.vmid, m.name.clone(), m.address().unwrap_or_default().to_string(), m.place())));
-        let own = self.settings.servers.iter().enumerate().map(|(i, s)| (care::OWN.to_string(), i as u32, s.name.clone(), s.address.clone(), String::new()));
+    /// The servers for the key, as connection and number.
+    fn with_ssh(&self) -> Vec<(String, u32)> {
+        let machines = machines::shown(&self.hosts).flat_map(|h| h.reading.machines.iter().filter(|m| m.can_ssh() && !m.is_nas()).map(|m| (h.id.clone(), m.vmid)));
+        let own = (0..self.settings.servers.len()).map(|i| (care::OWN.to_string(), i as u32));
         machines.chain(own).collect()
     }
 
-    /// Finds out on which servers the key works.
-    fn check_keys(&mut self) {
+    /// Finds out on which servers the key works: on all, or on those where it is not known.
+    fn check_keys(&mut self, all: bool) {
         if sys::public_key().is_none() && !self.demo {
             return self.show_keys();
         }
-        for (id, vmid, name, ..) in self.with_ssh() {
+        for (id, vmid) in self.with_ssh() {
             let Some(t) = self.target(&id, vmid) else { continue };
-            if self.checking.contains(&t) {
+            if self.checking.contains(&t) || !all && self.keys.contains_key(&t) {
                 continue;
             }
             if self.demo {
-                self.keys.entry(t).or_insert(if vmid == 102 { KeyState::NotThere } else if name == "files" { KeyState::SudoAsks } else { KeyState::Works });
+                let state = if t.contains("files") { KeyState::SudoAsks } else if t.contains("web") { KeyState::NotThere } else { KeyState::Works };
+                self.keys.entry(t).or_insert(state);
                 continue;
             }
             self.checking.push(t.clone());
@@ -1415,61 +1426,28 @@ impl App {
         self.show_keys();
     }
 
+    /// What the Standard Setup says of the key.
     fn show_keys(&self) {
-        let Some(w) = self.main.as_ref().filter(|w| matches!(w.get_page(), 1 | 6)) else { return };
+        let Some(w) = &self.main else { return };
         let key = sys::public_key();
         w.set_has_key(key.is_some() || self.demo);
+        let mut about = String::new();
         if self.demo {
-            w.set_key_details("Ed25519, made 30 December 2026".into());
+            about = "Ed25519, made 30 December 2026".into();
         } else if let Some(k) = &key {
             w.set_key_imported(sys::imported().is_some());
             let kind = if sys::imported().is_some() { "Imported" } else if k.ends_with("id_ed25519.pub") { "Ed25519" } else if k.ends_with("id_rsa.pub") { "RSA" } else { "ECDSA" };
             let made = std::fs::metadata(k).and_then(|m| m.modified()).ok().map(|t| chrono::DateTime::<chrono::Local>::from(t).format(", made %-d %B %Y").to_string());
-            w.set_key_details(format!("{kind}{}", made.unwrap_or_default()).into());
+            about = format!("{kind}{}", made.unwrap_or_default());
         }
+        let known: Vec<KeyState> = self.with_ssh().iter().filter_map(|(id, vmid)| self.keys.get(&self.target(id, *vmid)?).copied()).collect();
+        if !known.is_empty() {
+            let works = known.iter().filter(|k| matches!(k, KeyState::Works | KeyState::SudoAsks)).count();
+            about += &format!(". Works on {works} of {} server{}", known.len(), if known.len() == 1 { "" } else { "s" });
+        }
+        w.set_key_details(about.into());
         w.set_ssh_message(self.key_error.as_str().into());
         w.set_ssh_user_bad(!self.settings.ssh_user.is_empty() && !ssh::valid_user(&self.settings.ssh_user));
-        let mut rows = vec![];
-        for (id, vmid, name, address, place) in self.with_ssh() {
-            let t = self.target(&id, vmid);
-            let state = t.as_ref().and_then(|t| self.keys.get(t));
-            let checking = t.as_ref().is_some_and(|t| self.checking.contains(t));
-            let (dot, text) = match state {
-                _ if checking => (1, "Checking…"),
-                Some(KeyState::Works) => (0, "Key works"),
-                Some(KeyState::SudoAsks) => (1, "Sudo asks"),
-                Some(KeyState::NotThere) => (3, "No key yet"),
-                Some(KeyState::HostChanged) => (2, "Server changed"),
-                Some(KeyState::NoAnswer) => (2, "No answer"),
-                None => (3, "Not checked"),
-            };
-            let mut details = t.unwrap_or(address);
-            if !place.is_empty() {
-                details += &format!(". {place}");
-            }
-            if state == Some(&KeyState::HostChanged) {
-                details += ". Another server answers here now. If you installed it again, Open SSH shows how to forget the old one";
-            }
-            if state == Some(&KeyState::SudoAsks) {
-                details += ". The key works, but sudo asks for a password";
-            }
-            rows.push(SshRow {
-                whole: self.whole(&id).into(),
-                host: id.into(),
-                vmid: vmid as i32,
-                name: name.into(),
-                details: details.into(),
-                state: dot,
-                state_text: text.into(),
-                can_put: state == Some(&KeyState::NotThere) && !checking,
-                can_free: state == Some(&KeyState::SudoAsks) && !checking,
-            });
-        }
-        let out: Vec<String> = machines::shown(&self.hosts).filter(|h| h.link == Link::Connected).flat_map(|h| h.reading.machines.iter().filter_map(|m| m.left_out())).collect();
-        w.set_left_out(out.join("\n").into());
-        if let Some(all) = view::renew(&w.get_ssh_rows(), rows, |a, b| a.whole == b.whole && a.vmid == b.vmid, |_, r| r) {
-            w.set_ssh_rows(all);
-        }
     }
 
     // ------------------------------------------------------------ what happens
@@ -1594,8 +1572,15 @@ impl App {
             }
             Cmd::KeyChecked(t, state) => {
                 self.checking.retain(|x| x != &t);
-                self.keys.insert(t, state);
+                let was = self.keys.insert(t.clone(), state);
+                // (the key was just put there: now its updates can be read)
+                if state == KeyState::Works && was.is_some_and(|w| w != state) {
+                    if let Some(s) = self.servers().into_iter().find(|s| s.target == t) {
+                        self.start_job(&s.id, s.vmid, crawlspace::net::ubuntu::Job::Check);
+                    }
+                }
                 self.show_keys();
+                self.show_servers();
             }
             Cmd::Import(d) => self.on_import(d),
             Cmd::Desktop(name, answers) => self.on_desktop(name, answers),
@@ -1607,7 +1592,7 @@ impl App {
                         "The key could not be made. Logs on the About page say why.".into()
                     }
                 };
-                self.check_keys();
+                self.check_keys(true);
             }
             Cmd::Places(r) => self.on_places(r),
             Cmd::Making(m) => self.on_making(*m),
@@ -1671,10 +1656,10 @@ impl App {
             }
             Click::PageShown(page) => {
                 match page {
-                    1 => self.check_keys(),
+                    0 => self.open_servers(),
                     8 => self.open_people(),
                     7 => {
-                        self.read_nas();
+                        self.open_people();
                         self.check_servers(false);
                     }
                     2 => {
@@ -1683,10 +1668,6 @@ impl App {
                         for id in self.settings.connections.iter().map(|c| c.id.clone()).collect::<Vec<_>>() {
                             self.check_affinity(&id);
                         }
-                    }
-                    6 => {
-                        self.show_keys();
-                        self.open_servers();
                     }
                     _ => {}
                 }
@@ -1854,9 +1835,10 @@ impl App {
                 }
                 self.save();
                 self.show_keys();
+                self.show_servers();
             }
             Click::PutKey(id, vmid) => self.put_key(&id, vmid),
-            Click::CheckKeys => self.check_keys(),
+            Click::Pick(p) => self.on_pick(p),
             Click::Warn => self.save_warn_settings(),
             Click::Autostart(on) => {
                 if !self.demo {
@@ -2015,6 +1997,7 @@ fn wire_machines(m: &Machines) {
     m.on_create(|host, name| click(Click::NewMachine(host.into(), name.into())));
     m.on_show(|key| click(Click::ShowMachine(key.into())));
     tidy::wire_machines(m);
+    care::wire_machines(m);
     m.on_act(|id, vmid, a| click(Click::Act(id.into(), vmid as u32, a)));
     entry::wire(m);
     m.on_host_ssh(|name| click(Click::HostSsh(name.into())));
@@ -2049,8 +2032,6 @@ fn wire_main(w: &MainWindow) {
     w.on_copy_private_key(|| click(Click::CopyPrivateKey));
     w.on_copy_key(|| click(Click::CopyKey));
     w.on_ssh_user_edited(|| click(Click::UserEdited));
-    w.on_put_key(|id, vmid| click(Click::PutKey(id.into(), vmid as u32)));
-    w.on_check_keys(|| click(Click::CheckKeys));
     w.on_set_autostart(|on| click(Click::Autostart(on)));
     w.on_save_appearance(|| click(Click::Appearance));
     w.on_pick_icon(|i| click(Click::Icon(i)));

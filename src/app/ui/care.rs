@@ -1,10 +1,12 @@
-//! The page of the Ubuntu servers: which there are, what is known of each, and the jobs on them.
+//! The Ubuntu servers among the machines: which there are, what is known of each, and the jobs on
+//! them.
 
 use super::*;
-use crate::{AppRow, Apps, DifferenceRow, ServerRow, Servers, ShareChoice, ShareRow, SourceRow};
+use crate::{AppRow, Apps, BulkRow, DifferenceRow, ServerRow, Servers, ShareChoice, ShareRow, SourceRow};
 use crawlspace::core::apps::{Kind, Power, State};
 use crawlspace::core::settings::{NasShare, Server};
-use crawlspace::core::ubuntu::{folder_for, MountState, Report, Share};
+use crawlspace::core::ubuntu::{folder_for, summary as ubuntu_summary, MountState, Report, Share};
+use std::collections::BTreeSet;
 use crawlspace::core::work::{Progress, Work};
 use crawlspace::net::ubuntu::{self, Around, Job, Machine, Told};
 
@@ -18,8 +20,8 @@ const OTHER_NAS: &str = "Another NAS, to type";
 #[derive(Default)]
 pub struct Care {
     report: Option<Report>,
-    /// When it was checked, such as "14:05".
-    at: String,
+    /// When it was checked.
+    at: Option<chrono::DateTime<chrono::Local>>,
     busy: Option<String>,
     /// How far the updates or the upgrade are that run now.
     doing: Option<Progress>,
@@ -47,7 +49,7 @@ pub enum News {
     Apps(Option<Vec<crawlspace::core::apps::App>>),
 }
 
-/// A server on the page: where it comes from, its name, and user@host.
+/// An Ubuntu server: where it comes from, its name, and user@host.
 pub struct One {
     pub id: String,
     pub vmid: u32,
@@ -71,53 +73,187 @@ impl App {
         out
     }
 
+    /// Puts what is known of the servers into the list of machines and the page that is open.
     pub fn show_servers(&self) {
-        let Some(w) = self.main.as_ref().filter(|w| w.get_page() == 6) else { return };
+        let Some(w) = &self.main else { return };
+        let m = w.global::<Machines>();
+        view::machines(&m, &self.hosts, |h, one| self.known(&h.id, one.vmid, one.can_ssh() && !one.is_nas(), one.is_ubuntu()));
+        let own = self.settings.servers.iter().enumerate().map(|(i, s)| view::own_row(i, &s.name, &s.address, self.known(OWN, i as u32, true, true))).collect();
+        if let Some(all) = view::renew(&m.get_own(), own, |a, b| a.name == b.name && a.system == b.system, |_, r| r) {
+            m.set_own(all);
+        }
+        self.show_picked_machines(&m);
         let g = w.global::<Servers>();
         let servers = self.servers();
+        let reports: Vec<&Report> = servers.iter().filter_map(|s| self.care.get(&s.target)?.report.as_ref()).collect();
+        let busy = |s: &&One| self.care.get(&s.target).is_some_and(Care::is_busy);
+        let since = servers.iter().filter_map(|s| self.care.get(&s.target)?.at).min().map(|t| checked(t)).unwrap_or_default();
+        let (title, about) = match servers.iter().find(busy) {
+            _ if servers.is_empty() => Default::default(),
+            Some(s) if !self.updating.is_empty() => ("Updating One after Another".into(), format!("{} now, and {} more after it", s.name, self.updating.len())),
+            Some(_) if reports.is_empty() => ("Checking for Updates\u{2026}".into(), "On all Ubuntu servers".to_string()),
+            _ if reports.is_empty() => ("Updates Not Checked".into(), "No Ubuntu server let this PC in yet".into()),
+            _ => {
+                let (title, about) = ubuntu_summary(&reports);
+                (title, [about, since].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(". "))
+            }
+        };
+        g.set_summary(title.into());
+        g.set_about_summary(about.into());
         g.set_can_update_all(self.updating.is_empty() && servers.iter().any(|s| self.care.get(&s.target).is_some_and(|c| c.busy.is_none() && c.report.as_ref().is_some_and(|r| r.updates > Some(0)))));
-        let rows: Vec<ServerRow> = servers.iter().map(|s| self.server_row(s)).collect();
-        let keep = |was: &ServerRow, new: ServerRow| ServerRow {
+        let opened = w.get_opened();
+        let open = servers.iter().find(|s| opened == format!("{}/{}", self.whole(&s.id), s.vmid).as_str());
+        // (without the key there is nothing but the card about that)
+        let no_way = |s: &One| matches!(self.keys.get(&s.target), Some(KeyState::NotThere | KeyState::SudoAsks)) && self.care.get(&s.target).map_or(true, |c| c.report.is_none());
+        let Some(s) = open.filter(|s| !no_way(s)) else { return g.set_known(false) };
+        let (new, was) = (self.server_row(s), g.get_now());
+        use slint::Model;
+        g.set_now(ServerRow {
             shares: view::renew(&was.shares, new.shares.iter().collect(), |a, b| a.target == b.target, |_, r| r).unwrap_or(was.shares.clone()),
             sources: view::renew(&was.sources, new.sources.iter().collect(), |a, b| a.site == b.site && a.id == b.id, |_, r| r).unwrap_or(was.sources.clone()),
             apps: view::renew(&was.apps, new.apps.iter().collect(), |a, b| a.id == b.id && a.container == b.container, |_, r| r).unwrap_or(was.apps.clone()),
             differences: view::renew(&was.differences, new.differences.iter().collect(), |a, b| a.title == b.title, |_, r| r).unwrap_or(was.differences.clone()),
             ..new
-        };
-        use slint::Model;
-        if let Some(all) = view::renew(&g.get_rows(), rows, |a, b| a.whole == b.whole && a.vmid == b.vmid, keep) {
-            g.set_rows(all);
+        });
+        g.set_known(true);
+    }
+
+    /// What the list says of a machine: the key and the updates.
+    fn known(&self, id: &str, vmid: u32, ssh: bool, ubuntu: bool) -> view::Known {
+        let picked = self.picked.as_ref().is_some_and(|p| p.contains(&(self.whole(id), vmid)));
+        let Some(target) = self.target(id, vmid).filter(|_| ssh) else { return view::Known { picked, ..Default::default() } };
+        let key = self.keys.get(&target).copied();
+        if !ubuntu {
+            return view::Known { picked, target, key, ..Default::default() };
         }
+        let none = Care::default();
+        let c = self.care.get(&target).unwrap_or(&none);
+        let waiting = self.is_waiting(id, vmid);
+        view::Known {
+            picked,
+            key,
+            system: c.report.as_ref().map(|r| r.system.clone()).unwrap_or_default(),
+            word: self.word(id, vmid, c),
+            problem: c.problem.clone(),
+            busy: c.busy.is_some() || waiting,
+            target,
+        }
+    }
+
+    fn is_waiting(&self, id: &str, vmid: u32) -> bool {
+        self.updating.iter().any(|(i, v)| i == id && *v == vmid)
+    }
+
+    /// Its state in a word, once something is known.
+    fn word(&self, id: &str, vmid: u32, c: &Care) -> Option<(i32, String)> {
+        let of = |n: u32| format!("{n} update{}", if n == 1 { "" } else { "s" });
+        Some(match (&c.busy, &c.report) {
+            // (the rest of it is on its page)
+            (Some(b), _) => (1, if b.chars().count() > 20 { format!("{}\u{2026}", b.split(' ').next().unwrap_or_default()) } else { b.clone() }),
+            _ if self.is_waiting(id, vmid) => (1, "Waiting\u{2026}".into()),
+            _ if !c.problem.is_empty() => (2, "Problem".into()),
+            (_, None) => return None,
+            (_, Some(r)) if r.upgrading => (1, "Upgrading".into()),
+            (_, Some(r)) => match r.updates {
+                None => (2, "Problem".into()),
+                Some(0) if r.restart => (1, "Needs a restart".into()),
+                Some(0) => (0, "Up to date".into()),
+                Some(n) => (1, of(n)),
+            },
+        })
+    }
+
+    // ---- several at once
+
+    /// The picked ones that are still there, as connection and machine, with their names.
+    fn picked_machines(&self) -> Vec<(String, u32, String, Option<bool>)> {
+        let Some(p) = &self.picked else { return vec![] };
+        let there = |id: &str, vmid| p.contains(&(self.whole(id), vmid));
+        let mut out: Vec<_> = machines::shown(&self.hosts).flat_map(|h| h.reading.machines.iter().filter(|m| h.usable(m) && there(&h.id, m.vmid)).map(|m| (h.id.clone(), m.vmid, m.name.clone(), Some(m.running)))).collect();
+        out.extend(self.settings.servers.iter().enumerate().filter(|(i, _)| there(OWN, *i as u32)).map(|(i, s)| (OWN.to_string(), i as u32, s.name.clone(), None)));
+        out
+    }
+
+    fn has_updates(&self, id: &str, vmid: u32) -> bool {
+        self.target(id, vmid).and_then(|t| self.care.get(&t)).is_some_and(|c| c.busy.is_none() && c.report.as_ref().is_some_and(|r| r.updates > Some(0)))
+    }
+
+    /// How many are picked, and what can be done with them.
+    fn show_picked_machines(&self, g: &Machines) {
+        if self.picked.is_none() {
+            return g.set_selecting(false);
+        }
+        let all = self.picked_machines();
+        g.set_selected(if all.is_empty() { "Pick the machines that you want to do something with.".into() } else { format!("{} selected", all.len()) }.into());
+        // (asked with their names, as long as those can be read at a glance)
+        let ask = |what: &str, which: Vec<&str>, more: &str| match which[..] {
+            [] => None,
+            [one] => Some(format!("{what} {one}?{more}")),
+            [ref first @ .., last] if which.len() < 5 => Some(format!("{what} {} and {last}?{more}", first.join(", "))),
+            _ => Some(format!("{what} {} machines?{more}", which.len())),
+        };
+        let names = |f: &dyn Fn(Option<bool>) -> bool| all.iter().filter(|m| f(m.3)).map(|m| m.2.as_str()).collect::<Vec<_>>();
+        let mut bulk = vec![];
+        if all.iter().any(|m| self.has_updates(&m.0, m.1) && m.3 != Some(false)) {
+            bulk.push(BulkRow { text: "Update".into(), ..Default::default() });
+        }
+        if all.iter().any(|m| m.3 == Some(false)) {
+            bulk.push(BulkRow { text: "Start".into(), ..Default::default() });
+        }
+        if let Some(q) = ask("Restart", names(&|on| on != Some(false)), "") {
+            bulk.push(BulkRow { text: "Restart".into(), question: q.into() });
+        }
+        if let Some(q) = ask("Shut down", names(&|on| on == Some(true)), "") {
+            bulk.push(BulkRow { text: "Shut Down".into(), question: q.into() });
+        }
+        if let Some(all) = view::bulk(&g.get_bulk(), bulk) {
+            g.set_bulk(all);
+        }
+        g.set_selecting(true);
+    }
+
+    fn bulk_machines(&mut self, what: &str) {
+        let all = self.picked_machines();
+        self.picked = None;
+        match what {
+            "Update" => {
+                let these = all.into_iter().filter(|m| self.has_updates(&m.0, m.1) && m.3 != Some(false)).map(|m| (m.0, m.1)).collect();
+                self.update_these(these);
+            }
+            _ => {
+                for (id, vmid, _, on) in all {
+                    match (what, on) {
+                        ("Start", Some(false)) => self.act(id, vmid, 0),
+                        ("Restart", Some(true)) => self.act(id, vmid, 2),
+                        ("Restart", None) => self.start_job(&id, vmid, Job::Restart),
+                        ("Shut Down", Some(true)) => self.act(id, vmid, 1),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        self.show_state();
     }
 
     fn server_row(&self, s: &One) -> ServerRow {
         let none = Care::default();
         let c = self.care.get(&s.target).unwrap_or(&none);
-        let waiting = self.updating.iter().any(|(id, vmid)| *id == s.id && *vmid == s.vmid);
+        let waiting = self.is_waiting(&s.id, s.vmid);
         let report = c.report.as_ref();
         let updates = report.and_then(|r| r.updates);
-        let (state, text) = match (&c.busy, report) {
-            (Some(b), _) => (1, b.as_str()),
-            _ if waiting => (1, "Waiting…"),
-            _ if !c.problem.is_empty() => (2, "Problem"),
-            (_, None) => (3, "Not checked"),
-            (_, Some(r)) if r.upgrading => (1, "Upgrading"),
-            (_, Some(r)) if r.updates.is_none() => (2, "Problem"),
-            (_, Some(r)) if r.updates > Some(0) => (1, "Updates"),
-            (_, Some(r)) if r.restart => (1, "Restart"),
-            _ => (0, "Up to date"),
+        let (state, text) = self.word(&s.id, s.vmid, c).unwrap_or((3, "Not checked".into()));
+        let (title, about) = match report {
+            Some(r) => r.about(),
+            None if c.busy.is_some() => ("Checking for Updates\u{2026}".into(), String::new()),
+            None => ("Updates Not Checked".into(), "Press Check Now".into()),
         };
-        let mut details = match report {
-            _ if c.doing.is_some() => c.doing.as_ref().map(|p| p.step.clone()).unwrap_or_default(),
-            Some(r) if !r.note.is_empty() => r.note.trim_end_matches('.').to_string(),
-            Some(r) => format!("{}. {}. Checked {}", r.system, r.about(), c.at),
-            None => s.target.clone(),
+        let about = match (&c.doing, &c.busy, report) {
+            (Some(p), ..) => p.step.clone(),
+            (_, Some(b), Some(_)) => b.clone(),
+            _ if waiting => "Waiting for the updates of another server".into(),
+            (.., Some(r)) if !r.note.is_empty() => r.note.trim_end_matches('.').to_string(),
+            _ => about,
         };
-        if s.id == OWN {
-            details += ". Not on Proxmox";
-        } else {
-            details += &format!(". {}", s.place);
-        }
         let share = |m: &crawlspace::core::ubuntu::Mount| {
             let (state, text) = match m.state {
                 MountState::Mounted => (0, "Mounted"),
@@ -180,13 +316,17 @@ impl App {
             host: s.id.as_str().into(),
             vmid: s.vmid as i32,
             name: s.name.as_str().into(),
-            details: details.into(),
+            system: report.map(|r| r.system.clone()).unwrap_or("Ubuntu".into()).into(),
+            checked_at: c.at.map(|t| checked(t)).unwrap_or_default().into(),
+            updates: title.into(),
+            about_updates: about.into(),
+            about_setup: report.map(|r| r.about_setup(&self.settings.setup)).unwrap_or_default().into(),
+            about_sources: report.map(Report::about_sources).unwrap_or_default().into(),
             state,
             state_text: text.into(),
             problem: c.problem.as_str().into(),
             busy: c.busy.is_some() || waiting,
             checked: report.is_some(),
-            own: s.id == OWN,
             action: if updates > Some(0) { "Update Now" } else if report.is_some_and(|r| r.restart) { "Restart" } else { "" }.into(),
             next: report.map(|r| r.next.as_str()).unwrap_or_default().into(),
             about_next: report.map(|r| r.about_next((s.id != OWN).then_some(!self.settings.no_snapshots))).unwrap_or_default().into(),
@@ -323,7 +463,8 @@ impl App {
         g.set_choices(view::strings(["Pick a share".to_string()].into_iter().chain(all)));
         g.set_choice(0);
         g.set_changing(at.into());
-        g.set_change_now(now.into());
+        g.set_change_now(format!("{now}{}", if m.ours { "" } else { ". Not added by Crawlspace" }).into());
+        g.set_change_question(format!("Take {} off this server?{}", at.replace(r"\040", " "), if m.ours { "" } else { " Crawlspace did not add it." }).into());
         g.set_change_read_only(m.read_only);
         g.set_compared(SharedString::new());
         g.set_share_message(SharedString::new());
@@ -385,6 +526,7 @@ impl App {
                     r.apps = now.apps;
                 }
                 c.problem = done.err().unwrap_or_default();
+                self.server_was_busy(&target);
             }
             News::Busy(Told::Step(s)) => (c.busy, c.doing) = (Some(s), None),
             News::Busy(Told::Progress(p)) => c.doing = Some(p),
@@ -394,7 +536,7 @@ impl App {
                 let seen = report.clone();
                 if let Some(r) = report {
                     c.report = Some(*r);
-                    c.at = chrono::Local::now().format("%H:%M").to_string();
+                    c.at = Some(chrono::Local::now());
                 }
                 c.problem = done.as_ref().err().cloned().unwrap_or_default();
                 if let (Job::Replace(..), Some(w)) = (&job, &self.main) {
@@ -484,11 +626,22 @@ impl App {
 
     /// Updates all servers, one after another.
     fn update_all(&mut self) {
-        self.updating = self.servers().into_iter().filter(|s| self.care.get(&s.target).and_then(|c| c.report.as_ref()).is_some_and(|r| r.updates > Some(0))).map(|s| (s.id, s.vmid)).collect();
-        if !self.updating.is_empty() {
+        let all = self.servers().into_iter().filter(|s| self.has_updates(&s.id, s.vmid)).map(|s| (s.id, s.vmid)).collect();
+        self.update_these(all);
+    }
+
+    fn update_these(&mut self, all: Vec<(String, u32)>) {
+        let on_its_way = !self.updating.is_empty();
+        for one in all {
+            if !self.updating.contains(&one) {
+                self.updating.push(one);
+            }
+        }
+        if !on_its_way && !self.updating.is_empty() {
             let (id, vmid) = self.updating.remove(0);
             self.start_job(&id, vmid, Job::Update);
         }
+        self.show_servers();
     }
 
     fn next_update(&mut self, worked: bool) {
@@ -506,10 +659,38 @@ impl App {
         }
     }
 
+    /// Asks everything again: DNS and UniFi, the keys, and the updates.
+    fn check_all(&mut self) {
+        self.on_entry_click(entry::Click::Refresh);
+        self.check_keys(true);
+        self.check_servers(true);
+    }
+
+    /// Every machine that can be picked.
+    fn all_pickable(&self) -> BTreeSet<(String, u32)> {
+        let own = (0..self.settings.servers.len()).map(|i| (OWN.to_string(), i as u32));
+        machines::shown(&self.hosts).flat_map(|h| h.reading.machines.iter().filter(|m| h.usable(m)).map(|m| (h.whole().to_string(), m.vmid))).chain(own).collect()
+    }
+
+    pub fn on_pick(&mut self, p: Pick) {
+        match p {
+            Pick::Check => return self.check_all(),
+            Pick::Bulk(what) => return self.bulk_machines(&what),
+            Pick::Select(on) => self.picked = on.then(BTreeSet::new),
+            Pick::All => self.picked = Some(self.all_pickable()),
+            Pick::One(key, on) => {
+                let one = key.rsplit_once('/').and_then(|(whole, n)| Some((whole.to_string(), n.parse().ok()?)));
+                if let (Some(p), Some(one)) = (&mut self.picked, one) {
+                    if on { p.insert(one) } else { p.remove(&one) };
+                }
+            }
+        }
+        self.show_servers();
+    }
+
     pub fn on_server_click(&mut self, c: ServerClick) {
         match c {
             ServerClick::Check(id, vmid) => self.start_job(&id, vmid, Job::Check),
-            ServerClick::CheckAll => self.check_servers(true),
             ServerClick::UpdateAll => self.update_all(),
             ServerClick::Act(id, vmid) => {
                 let updates = self.target(&id, vmid).and_then(|t| self.care.get(&t)?.report.as_ref()?.updates);
@@ -627,7 +808,7 @@ impl App {
         w.set_nas(self.settings.nas.as_str().into());
     }
 
-    /// Fills in the page when it opens.
+    /// Fills in the page of the machines when it opens.
     pub fn open_servers(&mut self) {
         if let Some(w) = &self.main {
             let g = w.global::<Servers>();
@@ -636,8 +817,34 @@ impl App {
                 g.set_nas(self.settings.nas.as_str().into());
             }
         }
+        self.show_keys();
+        self.check_keys(false);
         self.check_servers(false);
     }
+}
+
+/// What the user does with the list of machines.
+#[derive(Debug)]
+pub enum Pick {
+    Check,
+    Select(bool),
+    All,
+    One(String, bool),
+    Bulk(String),
+}
+
+pub fn wire_machines(m: &Machines) {
+    let send = |p| click(Click::Pick(p));
+    m.on_check(move || send(Pick::Check));
+    m.on_select(move |on| send(Pick::Select(on)));
+    m.on_select_all(move || send(Pick::All));
+    m.on_pick(move |key, on| send(Pick::One(key.into(), on)));
+    m.on_start_bulk(move |what| send(Pick::Bulk(what.into())));
+    m.on_put_key(|id, vmid| click(Click::PutKey(id.into(), vmid as u32)));
+}
+
+fn checked(t: chrono::DateTime<chrono::Local>) -> String {
+    format!("Checked {}", when(t.timestamp()).trim_start_matches("Today "))
 }
 
 /// A time of a server in words, on this PC's clock.
@@ -688,7 +895,6 @@ pub fn wire_new(main: &MainWindow) {
 
 pub enum ServerClick {
     Check(String, u32),
-    CheckAll,
     UpdateAll,
     Act(String, u32),
     Upgrade(String, u32),
@@ -716,7 +922,6 @@ pub fn wire(w: &MainWindow) {
     let apps = w.global::<Apps>();
     apps.on_act(move |id, vmid, container, app, action| send(ServerClick::App(id.into(), vmid as u32, container, app.into(), action.into())));
     apps.on_look(move |id, vmid| send(ServerClick::LookAtApps(id.into(), vmid as u32)));
-    g.on_check_all(move || send(ServerClick::CheckAll));
     g.on_update_all(move || send(ServerClick::UpdateAll));
     g.on_act(move |id, vmid| send(ServerClick::Act(id.into(), vmid as u32)));
     g.on_upgrade(move |id, vmid| send(ServerClick::Upgrade(id.into(), vmid as u32)));
