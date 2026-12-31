@@ -438,6 +438,13 @@ fn main() {
                 let r = ServerRow { busy: true, state: 1, state_text: "Installing updates…".into(), doing: "Installing 23 packages, 45% done. Now openssh-server".into(), log: "Unpacking openssh-server (1:9.6p1-3ubuntu13.14) over (1:9.6p1-3ubuntu13.13) ...\nSetting up curl (8.5.0-2ubuntu10.7) ...\nSetting up openssh-server (1:9.6p1-3ubuntu13.14) ...".into(), ..rows.row_data(0).unwrap() };
                 rows.set_row_data(0, r);
             }
+            if name == "ubuntu-mount" {
+                let g = w.global::<Servers>();
+                g.set_new_shares(view::strings(["Pick a share", "truenas.home.arpa:/mnt/tank/archive", "Another NAS, to type"].into_iter()));
+                g.set_new_share(1);
+                g.set_name("archive".into());
+                g.set_read_only(true);
+            }
             if name == "ubuntu-change" {
                 let g = w.global::<Servers>();
                 g.set_changing("/mnt/old-nas".into());

@@ -45,6 +45,12 @@ export global Servers {
     in property <[string]> choices;
     in-out property <int> choice;
     in-out property <bool> change-read-only;
+    // the shares for a new folder; the last one is typed
+    in property <[string]> new-shares;
+    in-out property <int> new-share;
+    in-out property <bool> typed;
+    callback open-mount(string, int);
+    callback picked-share(string, int);
     in property <string> compared;
     in property <bool> compared-bad;
     callback open-change(string, int, string);
@@ -106,7 +112,7 @@ component ServerPage inherits Page {
         }
     }
     if root.r.checked: Gap { }
-    if root.r.checked: Heading { text: "Shares"; hint: "The NFS and SMB shares in its fstab"; add: "Add"; label: "Mount a Share"; ready: !root.r.busy; act => { Servers.inside = 1; } }
+    if root.r.checked: Heading { text: "Shares"; hint: "The NFS and SMB shares in its fstab"; add: "Add"; label: "Mount a Share"; ready: !root.r.busy; act => { Servers.open-mount(root.r.host, root.r.vmid); } }
     if root.r.checked && root.r.shares.length == 0: EmptyCard { icon: Ic.share; title: "No Shares Yet"; sub: "Add one, and it is mounted now and at each start"; }
     if root.r.checked: VerticalLayout {
         spacing: 6px;
@@ -184,16 +190,17 @@ component MountPage inherits Page {
     title: "Add a Share";
     save: "Add";
     save-label: "Mount";
-    save-ready: !root.r.busy;
+    save-ready: !root.r.busy && (Servers.typed || Servers.new-share > 0);
     saved => { Servers.mount(root.r.host, root.r.vmid); }
     back => { Servers.inside = 0; }
     message: Servers.share-message;
     dirty: Servers.path != "" || Servers.name != "";
     note: "It is mounted now and at each start.";
-    SettingCard { icon: Ic.storage; title: "NAS"; description: "Its DNS name"; control-width: 300px; fill: true; LineEdit { accessible-label: "NAS"; placeholder-text: "truenas.home.arpa"; text <=> Servers.nas; } }
-    SettingCard { icon: Ic.share; title: "Path on the NAS"; description: "Of its NFS share"; control-width: 300px; fill: true; LineEdit { accessible-label: "Path on the NAS"; placeholder-text: "/mnt/tank/videos"; text <=> Servers.path; } }
+    SettingCard { icon: Ic.storage; title: "Share"; description: Servers.new-shares.length > 2 ? "What your TrueNAS servers share by NFS and this server does not have yet" : "No connected TrueNAS shares anything else by NFS. Turn it on for a dataset on the Shares page"; control-width: 340px; fill: true; ComboBox { accessible-label: "Share"; model: Servers.new-shares; current-index <=> Servers.new-share; selected => { Servers.picked-share(root.r.host, root.r.vmid); } } }
+    if Servers.typed: SettingCard { icon: Ic.server; title: "NAS"; description: "Its DNS name"; control-width: 300px; fill: true; LineEdit { accessible-label: "NAS"; placeholder-text: "truenas.home.arpa"; text <=> Servers.nas; } }
+    if Servers.typed: SettingCard { icon: Ic.share; title: "Path on the NAS"; description: "Of its NFS share"; control-width: 300px; fill: true; LineEdit { accessible-label: "Path on the NAS"; placeholder-text: "/mnt/tank/videos"; text <=> Servers.path; } }
     SettingCard { icon: Ic.tag; title: "Name on the Server"; description: "Its folder in /mnt"; control-width: 300px; fill: true; LineEdit { accessible-label: "Name on the Server"; placeholder-text: "videos"; text <=> Servers.name; } }
-    SettingCard { icon: Ic.lock; title: "Read Only"; description: "Off: this server may change files, if the NAS allows it"; control-width: 80px; Switch { accessible-label: "Read Only"; checked <=> Servers.read-only; } }
+    SettingCard { icon: Ic.lock; title: "Read Only"; description: Servers.typed ? "Off: this server may change files, if the NAS allows it" : "Off: Crawlspace also lets this server change files on the TrueNAS"; control-width: 80px; Switch { accessible-label: "Read Only"; checked <=> Servers.read-only; } }
 }
 
 component ChangePage inherits Page {

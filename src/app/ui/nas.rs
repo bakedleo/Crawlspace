@@ -1180,6 +1180,18 @@ impl App {
         });
     }
 
+    /// Of those, the ones that a server has not mounted, and whether it may only read them so far.
+    pub fn new_shares(&self, target: &str) -> Vec<(crawlspace::core::settings::NasShare, bool)> {
+        let host = target.split('@').nth(1).unwrap_or_default();
+        let mounts = self.care.get(target).and_then(|c| c.report()).map(|r| &r.mounts[..]).unwrap_or_default();
+        let reads = |s: &crawlspace::core::settings::NasShare| {
+            let r = self.nas.list.iter().find(|(a, _)| host_of(a).eq_ignore_ascii_case(&s.server)).and_then(|(_, o)| o.reading.as_ref());
+            let wish = r.and_then(|r| Some(Wish::of(r, r.datasets.iter().find(|d| d.path == s.path)?)));
+            !wish.is_some_and(|w| w.all == Level::Change || w.writers.iter().any(|h| h.eq_ignore_ascii_case(host)))
+        };
+        self.nas_shares().into_iter().filter(|s| self.mount_of(mounts, &s.server, &s.path).is_none()).map(|s| { let ro = reads(&s); (s, ro) }).collect()
+    }
+
     /// The datasets that are shared by NFS, for the list of a new machine.
     pub fn nas_shares(&self) -> Vec<crawlspace::core::settings::NasShare> {
         let one = |a: &String, r: &Read| r.datasets.iter().filter(|d| r.is_nfs(d)).map(|d| crawlspace::core::settings::NasShare { server: host_of(a).to_lowercase(), path: d.path.clone(), name: d.name().into() }).collect::<Vec<_>>();

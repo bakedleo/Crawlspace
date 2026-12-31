@@ -552,6 +552,14 @@ impl Share {
     }
 }
 
+/// A name for the folder of a share, from the name of its dataset.
+pub fn folder_for(name: &str, used: impl Fn(&str) -> bool) -> String {
+    let plain: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '-' }).collect();
+    let plain = plain.trim_matches(['.', '-']);
+    let first = if plain.is_empty() { "share" } else { plain };
+    std::iter::once(first.to_string()).chain((2..).map(|i| format!("{first}-{i}"))).find(|n| !used(n)).unwrap()
+}
+
 /// Adds the share at the end of the file.
 pub fn add(fstab: &str, s: &Share) -> Result<String, String> {
     if let Some(p) = s.problem() {
@@ -811,6 +819,13 @@ mod tests {
 
     fn share() -> Share {
         Share { server: "nas.home.arpa".into(), path: "/mnt/tank/my videos/".into(), name: "videos".into(), read_only: false }
+    }
+
+    #[test]
+    fn a_folder_for_a_share() {
+        assert_eq!(folder_for("videos", |_| false), "videos");
+        assert_eq!(folder_for("Home Videos", |n| n == "Home-Videos"), "Home-Videos-2");
+        assert_eq!(folder_for(".é", |_| false), "share");
     }
 
     #[test]

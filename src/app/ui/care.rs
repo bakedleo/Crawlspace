@@ -3,12 +3,15 @@
 use super::*;
 use crate::{DifferenceRow, ServerRow, Servers, ShareChoice, ShareRow, SourceRow};
 use crawlspace::core::settings::{NasShare, Server};
-use crawlspace::core::ubuntu::{MountState, Report, Share};
+use crawlspace::core::ubuntu::{folder_for, MountState, Report, Share};
 use crawlspace::core::work::{Progress, Work};
 use crawlspace::net::ubuntu::{self, Around, Job, Machine, Told};
 
 /// The id of the servers that the user added, in place of a Proxmox connection's.
 pub const OWN: &str = "own";
+
+/// The last one in the list of shares.
+const OTHER_NAS: &str = "Another NAS, to type";
 
 /// What is known of a server.
 #[derive(Default)]
@@ -227,6 +230,46 @@ impl App {
         }
     }
 
+    // ---- a new share
+
+    fn open_mount(&mut self, id: &str, vmid: u32) {
+        let (Some(target), Some(w)) = (self.target(id, vmid), &self.main) else { return };
+        let g = w.global::<Servers>();
+        let all: Vec<String> = self.new_shares(&target).iter().map(|(s, _)| format!("{}:{}", s.server, s.path)).collect();
+        // (nothing to pick from, so it is typed)
+        let typed = all.is_empty();
+        g.set_new_shares(view::strings(["Pick a share".to_string()].into_iter().chain(all).chain([OTHER_NAS.to_string()])));
+        g.set_new_share(typed as i32);
+        g.set_typed(typed);
+        g.set_nas(self.settings.nas.as_str().into());
+        g.set_path(SharedString::new());
+        g.set_name(SharedString::new());
+        g.set_read_only(false);
+        g.set_share_message(SharedString::new());
+        g.set_inside(1);
+    }
+
+    /// Fills in what belongs to the share that was picked.
+    fn picked_share(&mut self, id: &str, vmid: u32) {
+        use slint::Model;
+        let (Some(target), Some(w)) = (self.target(id, vmid), &self.main) else { return };
+        let g = w.global::<Servers>();
+        let picked = g.get_new_shares().row_data(g.get_new_share().max(0) as usize).unwrap_or_default();
+        g.set_share_message(SharedString::new());
+        g.set_typed(picked == OTHER_NAS);
+        let (path, name, ro) = match self.new_shares(&target).into_iter().find(|(s, _)| picked == format!("{}:{}", s.server, s.path)) {
+            Some((s, ro)) => {
+                let used = |n: &str| self.care.get(&target).and_then(|c| c.report.as_ref()).is_some_and(|r| r.mounts.iter().any(|m| m.target == format!("/mnt/{n}")));
+                g.set_nas(s.server.as_str().into());
+                (s.path, folder_for(&s.name, used), ro)
+            }
+            None => Default::default(),
+        };
+        g.set_path(path.into());
+        g.set_name(name.into());
+        g.set_read_only(ro);
+    }
+
     // ---- another share at the same folder
 
     fn open_change(&mut self, id: &str, vmid: u32, at: &str) {
@@ -431,6 +474,8 @@ impl App {
                 self.start_job(&id, vmid, job);
             }
             ServerClick::OpenChange(id, vmid, at) => self.open_change(&id, vmid, &at),
+            ServerClick::OpenMount(id, vmid) => self.open_mount(&id, vmid),
+            ServerClick::PickedShare(id, vmid) => self.picked_share(&id, vmid),
             ServerClick::Compare(id, vmid) => self.compare(&id, vmid),
             ServerClick::Change(id, vmid) => {
                 let (Some((at, share)), Some(w)) = (self.new_share(), &self.main) else { return };
@@ -586,6 +631,8 @@ pub enum ServerClick {
     Act(String, u32),
     Upgrade(String, u32),
     OpenChange(String, u32, String),
+    OpenMount(String, u32),
+    PickedShare(String, u32),
     Compare(String, u32),
     Change(String, u32),
     Share(String, u32, String, String),
@@ -607,6 +654,8 @@ pub fn wire(w: &MainWindow) {
     g.on_act(move |id, vmid| send(ServerClick::Act(id.into(), vmid as u32)));
     g.on_upgrade(move |id, vmid| send(ServerClick::Upgrade(id.into(), vmid as u32)));
     g.on_open_change(move |id, vmid, t| send(ServerClick::OpenChange(id.into(), vmid as u32, t.into())));
+    g.on_open_mount(move |id, vmid| send(ServerClick::OpenMount(id.into(), vmid as u32)));
+    g.on_picked_share(move |id, vmid| send(ServerClick::PickedShare(id.into(), vmid as u32)));
     g.on_compare(move |id, vmid| send(ServerClick::Compare(id.into(), vmid as u32)));
     g.on_change(move |id, vmid| send(ServerClick::Change(id.into(), vmid as u32)));
     g.on_share(move |id, vmid, t, a| send(ServerClick::Share(id.into(), vmid as u32, t.into(), a.into())));

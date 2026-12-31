@@ -173,6 +173,14 @@ try {
   [void](Find "Restart media-server")
   Shot "6-ubuntu-server"
   Press "Mount a Share"
+  Choose "Share" "{DOWN}{ENTER}"       # the first one that it does not have yet
+  Shot "6-ubuntu-server-pick"
+  Press "Mount"
+  [void](Find "Mount a Share" 40)
+  Reach "/mnt/archive"
+  Reach "Mount a Share"
+  Press "Mount a Share"
+  Choose "Share" "{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{DOWN}{ENTER}"   # the last one: to type it
   Fill "NAS" "truenas.home.arpa"
   Fill "Path on the NAS" "/mnt/tank/photos"
   Fill "Name on the Server" "photos"
