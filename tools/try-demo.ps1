@@ -236,6 +236,7 @@ try {
   Press "Cancel"
   Press "Open videos"
   Press "NFS for videos"        # off: the server lets go of it first
+  Scroll "Crawlspace" -40 264
   [void](Find "Take It Off media-server")
   Shot "6-shares-open"
   Press "Save"
@@ -386,17 +387,19 @@ try {
   [void](Find "vm-photos-1 Is Ready" 80)
   Shot "9-made"
   Press "Close"
-  [void](Find "Open vm-photos-1")   # in the list
+  Reach "Open vm-photos-1"      # in the list
   Shot "9-list"
   Scroll "Crawlspace" 40 264
   Press "Delete test-old"
   Press "Delete"
   [void](Find "test-old and its disks are deleted.")
   Press "OK"
+  Reach "Open Remote Desktop to desk"
   Press "Open Remote Desktop to desk"      # the demo's Windows does not answer
   [void](Find "Remote Desktop does not answer at desk.home.arpa. Turn it on in that Windows: Settings > System > Remote Desktop. Windows Home does not have it.")
   Shot "9-remote-desktop"
   Press "OK"
+  Reach "Open test-bench"
   Press "Open test-bench"
   Scroll "Crawlspace" -40 264
   Press "Delete test-bench"
