@@ -141,8 +141,10 @@ try {
   [void](Find "The shares of /mnt/tank/videos are changed." 60)
   Press "OK"
   Press "NFS for videos"
+  Scroll "Crawlspace" -40
   [void](Find "Share It by NFS")
   Press "Cancel"
+  Scroll "Crawlspace" 40
   Press "Set Up SSH to truenas.home.arpa"
   [void](Find "Open SSH to truenas.home.arpa")
   Press "OK"
@@ -160,8 +162,9 @@ try {
   Fill "Password of the Person" "a made-up password"
   Press "Add the Person"
   [void](Find "kim is added.")
-  [void](Find "In guests. Signs in to SMB shares")
   Press "OK"
+  Scroll "Crawlspace" -5
+  [void](Find "In guests. Signs in to SMB shares")
   Shot "6-people"
   Press "Virtual Machines"
   Press "New Virtual Machine"
