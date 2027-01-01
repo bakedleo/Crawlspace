@@ -184,7 +184,8 @@ pub enum Done {
     Dropped(String, String, usize, Option<String>),
     /// After a button on the page of a TrueNAS.
     Nas(String, String, Result<Box<crawlspace::core::nas::Reading>, String>),
-    Tidied(String, usize),
+    /// How many went, and if they were for a backup.
+    Tidied(String, usize, bool),
     Opened(Option<String>),
     Deleted(String, String, Result<(), String>, Option<Box<crawlspace::core::nas::Reading>>),
     Node(String, String, Result<(Vec<String>, bool), String>),
@@ -241,7 +242,7 @@ pub fn wire(w: &MainWindow) {
     w.on_load_file(move || send(Click::LoadFile));
 }
 
-fn done(d: Done) {
+pub(super) fn done(d: Done) {
     push(Cmd::Sheet(d));
 }
 
@@ -1659,7 +1660,7 @@ impl App {
             }
             self.rt.spawn(async move {
                 match client.tidy(days).await {
-                    Ok(n) => done(Done::Tidied(address, n)),
+                    Ok(n) => done(Done::Tidied(address, n, false)),
                     Err(why) => log::warn!("{address}: old versions: {why}"),
                 }
             });
@@ -1840,6 +1841,7 @@ impl App {
         let at = *self.sheets.tidy_at.get_or_insert_with(|| Instant::now() + Duration::from_secs(300));
         if Instant::now() >= at && !self.nas.is_busy() && !self.nas.is_open() {
             self.tidy_versions();
+            self.tidy_copies();
         }
         self.look_certificates(false);
         self.weekly_tick();
@@ -2056,9 +2058,9 @@ impl App {
                 }
                 self.warn("");
             }
-            Done::Tidied(address, n) => {
+            Done::Tidied(address, n, backup) => {
                 if n > 0 {
-                    self.record(About::Backup, format!("Deleted {n} Older Version{} on {}", if n == 1 { "" } else { "s" }, short(&address)), "Taken by Crawlspace before permissions changed, and kept as long as you set", false);
+                    self.record(About::Backup, format!("Deleted {n} Older Version{} on {}", if n == 1 { "" } else { "s" }, short(&address)), if backup { "Taken for a backup, and older than you set for it" } else { "Taken by Crawlspace before permissions changed, and kept as long as you set" }, false);
                     self.sheets.versions.retain(|k, _| k.0 != address);
                     self.look_again();
                 }

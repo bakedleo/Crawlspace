@@ -528,8 +528,39 @@ pub fn demo_versions(dataset: &str) -> Vec<Version> {
     all
 }
 
+/// Snapshots for a backup on the first TrueNAS that are older than they should get. TrueNAS itself
+/// only deletes those from the hour that is planned now, so the ones of Back Up Now and of another
+/// hour would stay for good. `copies`: what each copy of the dataset has, also one that was ended.
+/// The newest that a copy has in common stays with all after it, as the next time goes on from it.
+/// Nothing goes while a copy is not finished: it goes on from the one that it began with.
+pub fn left_behind(first: &[Version], copies: &[Vec<Version>], days: u32, now: i64) -> Vec<String> {
+    let nightly = |v: &&Version| v.made() == Made::Nightly && v.at > 0;
+    let common = |c: &Vec<Version>| first.iter().filter(nightly).filter(|v| c.iter().any(|o| o.name() == v.name())).map(|v| v.at).max();
+    let Some(needed) = copies.iter().map(common).collect::<Option<Vec<i64>>>().and_then(|all| all.into_iter().min()) else { return vec![] };
+    // (a day more, so that TrueNAS can do it first)
+    first.iter().filter(nightly).filter(|v| days > 0 && !v.held && v.at < needed && v.at + (days as i64 + 1) * 86_400 < now).map(|v| v.id.clone()).collect()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn old_snapshots_of_a_backup_go_but_never_one_that_it_needs() {
+        let day = 86_400;
+        let v = |d: &str, n: &str, at: i64| Version { id: format!("{d}@{n}"), used: 1, at: at * day, held: false };
+        let n = |i: i64| format!("crawlspace-2027-01-{i:02}_20-26");
+        let first: Vec<Version> = (1..=20).map(|i| v("tank/a", &n(i), i)).chain([v("tank/a", "mine", 1), v("tank/a", "crawlspace-night-2027-01-01_01-00", 1)]).collect();
+        let has = |days: &[i64]| days.iter().map(|i| v("pool/backups/x", &n(*i), *i)).collect::<Vec<_>>();
+        let gone = |copies: &[Vec<Version>], days| left_behind(&first, copies, days, 21 * day).len();
+        // 1 to 12 are more than 8 days old
+        assert_eq!((gone(&[has(&[19, 20])], 7), gone(&[has(&[19, 20])], 30), gone(&[has(&[20])], 0)), (12, 0, 0));
+        // a copy that is behind still needs the third one
+        assert_eq!(gone(&[has(&[20]), has(&[2, 3])], 7), 2);
+        // not finished, nothing in common, or no copy at all
+        assert_eq!((gone(&[has(&[20]), vec![]], 7), gone(&[has(&[30])], 7), gone(&[], 7)), (0, 0, 0));
+        let held: Vec<Version> = first.iter().cloned().map(|v| Version { held: true, ..v }).collect();
+        assert!(left_behind(&held, &[has(&[20])], 7, 21 * day).is_empty());
+    }
+
     use super::*;
     use serde_json::json;
 

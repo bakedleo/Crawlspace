@@ -187,7 +187,7 @@ async fn goes_on(a: &mut Session, b: &mut Session, source: &str, copy: &str) -> 
 /// The names of the snapshots for copies.
 async fn ours(s: &mut Session, dataset: &str) -> Said<Vec<String>> {
     let all = snapshots_of(s, json!([[["dataset", "=", dataset]]])).await?;
-    Ok(all.iter().filter_map(|s| s["id"].as_str()?.rsplit_once('@')).map(|(_, n)| n.to_string()).filter(|n| n.starts_with("crawlspace-")).collect())
+    Ok(all.iter().filter_map(|s| s["id"].as_str()?.rsplit_once('@')).map(|(_, n)| n.to_string()).filter(|n| n.strip_prefix("crawlspace-").is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))).collect())
 }
 
 /// Nothing was ever through: each whole copy is a snapshot.
@@ -476,6 +476,17 @@ pub async fn stop(from: Option<&Nas>, to: &Nas, c: &Copy, shared: bool) -> Said<
         Ok(()) => String::new(),
         Err(_) => format!(" {} could not be reached and still takes a snapshot of {} each night. Delete that under Data Protection on its web page.", t.host, t.source),
     })
+}
+
+/// Deletes the snapshots of a dataset that its copies needed once and that are too old now. `all`:
+/// every copy of it, and where it is. Says how many went.
+pub async fn tidy(from: &Nas, source: &str, all: &[(std::sync::Arc<Nas>, String)], days: u32) -> Said<usize> {
+    let mut copies = vec![];
+    for (on, id) in all {
+        copies.push(on.versions(id).await?);
+    }
+    let old = crate::core::health::left_behind(&from.versions(source).await?, &copies, days, chrono::Utc::now().timestamp());
+    Ok(if old.is_empty() { 0 } else { from.drop_versions(&old).await.0 })
 }
 
 /// Makes the copy a dataset like any other, for when the first one is gone. `id`: what it is called
