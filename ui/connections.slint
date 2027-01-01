@@ -69,6 +69,9 @@ export component ConnectionsPage inherits Rectangle {
     callback add();
     callback edit(string);
     callback back();
+    // the page that it was opened from
+    in property <string> of;
+    callback leave-page();
     callback remove(string);
     callback trust(string);
     // true: with a new token
@@ -77,9 +80,11 @@ export component ConnectionsPage inherits Rectangle {
 
     // ---- the list
     if root.form == 0: Page {
+        of: root.of;
         title: "Connections";
+        back => { root.leave-page(); }
         Heading { text: "Proxmox"; add: "Add"; label: "Add a Proxmox Server"; act => { root.add(); } }
-        if root.rows.length == 0: EmptyCard { icon: Ic.server; title: "No Server Yet"; sub: "Add one, and its virtual machines appear in Crawlspace"; }
+        if root.rows.length == 0: EmptyCard { icon: Ic.server; title: "No Server Yet"; sub: "Add a host, and its machines appear in Crawlspace"; }
         for r in root.rows: RowCard {
             icon: Ic.server;
             title: r.name;

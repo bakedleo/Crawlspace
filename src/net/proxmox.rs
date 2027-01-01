@@ -77,6 +77,7 @@ struct Resource {
     maxdisk: u64,
     plugintype: String,
     shared: u8,
+    uptime: u64,
 }
 
 /// A machine or a container, and its network cards.
@@ -466,7 +467,7 @@ impl Client {
             let mut n = Node { name: m.name.clone(), address: m.ip.clone(), online: m.online != Some(0), ..Default::default() };
             for x in all.iter().filter(|x| x.node == m.name) {
                 match x.r#type.as_str() {
-                    "node" => (n.memory_used, n.memory, n.cpu, n.cpus) = (x.mem, x.maxmem, x.cpu, x.maxcpu as u32),
+                    "node" => (n.memory_used, n.memory, n.cpu, n.cpus, n.uptime) = (x.mem, x.maxmem, x.cpu, x.maxcpu as u32, x.uptime),
                     "storage" => {
                         n.storage_used += x.disk;
                         n.storage += x.maxdisk;

@@ -108,6 +108,8 @@ pub struct Node {
     /// How much of its processors is used, from 0 to 1, and how many it has.
     pub cpu: f64,
     pub cpus: u32,
+    /// How long it is on, in seconds.
+    pub uptime: u64,
     /// Updates of the host itself, as far as known.
     pub updates: u32,
     pub storage_used: u64,

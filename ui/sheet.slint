@@ -26,9 +26,11 @@ export global Sheets {
     in property <SheetPage> now;
     in property <SheetPage> overview;
     in property <SheetPage> backups;
-    // on the page of a machine: how much it uses now, and its rows under More
+    in property <SheetPage> settings;
+    // on the page of a machine: how much it uses now, its hardware, and its snapshots and backups
     in property <[SheetLine]> live;
-    in property <[SheetLine]> machine;
+    in property <[SheetLine]> machine-hardware;
+    in property <[SheetLine]> machine-kept;
     // the key of a line, and the word on its button
     callback act(string, string);
     callback opened(string);

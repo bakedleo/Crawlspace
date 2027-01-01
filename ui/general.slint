@@ -1,7 +1,9 @@
-// The General page: the start with Windows, and how machines are named.
+// The pages of the settings that are only Crawlspace's own: General, and Machine Defaults with what
+// new machines and all Ubuntu servers get.
 import { Button, LineEdit, Switch } from "std-widgets.slint";
-import { WarnSettings } from "watch.slint";
-import { Look, Ic, Page, Gap, Hint, SectionTitle, SettingCard } from "shared.slint";
+import { Look, Ic, Page, Gap, Mid, Hint, SettingCard, RowCard, Heading } from "shared.slint";
+import { Servers } from "ubuntu.slint";
+import { Sheets } from "sheet.slint";
 
 // Where the addresses for new machines on one host start.
 export struct FirstIp { key: string, title: string, start: string }
@@ -9,36 +11,80 @@ export struct FirstIp { key: string, title: string, start: string }
 export component GeneralPage inherits Page {
     in-out property <bool> autostart;
     callback set-autostart(bool);
-    in-out property <string> proxmox-pattern;
-    in-out property <string> dns-pattern;
-    // an example, or what is wrong
-    in property <string> pattern-hint;
-    in property <string> pattern-message;
-    callback patterns-edited();
-    in property <[FirstIp]> hosts;
-    callback first-ip(string, string);
-    in property <string> ip-message;
     in property <string> file-message;
     in property <bool> file-bad;
     callback save-file();
     callback load-file();
     title: "General";
     SettingCard { icon: Ic.power; title: "Start with Windows"; description: "Crawlspace waits in the notification area"; control-width: 120px; Switch { accessible-label: "Start with Windows"; checked <=> root.autostart; toggled => { root.set-autostart(root.autostart); } } }
-    WarnSettings { }
     Gap { }
-    SectionTitle { text: "Names of Machines"; }
-    Hint { text: "Crawlspace connects by DNS name and makes it from the name in Proxmox. Write * for the application and # for its number."; }
-    SettingCard { icon: Ic.server; title: "Name in Proxmox"; description: "New machines get it, with the next free number"; fill: true; LineEdit { accessible-label: "Name in Proxmox"; placeholder-text: "pve-*-#"; text <=> root.proxmox-pattern; edited => { root.patterns-edited(); } } }
-    SettingCard { icon: Ic.globe; title: "Name in DNS"; description: root.pattern-hint; fill: true; LineEdit { accessible-label: "Name in DNS"; placeholder-text: "*-#.pve"; text <=> root.dns-pattern; edited => { root.patterns-edited(); } } }
-    if root.pattern-message != "": Text { text: root.pattern-message; color: Look.bad; wrap: word-wrap; }
-    if root.hosts.length > 0: Gap { }
-    if root.hosts.length > 0: SectionTitle { text: "Addresses for New Machines (Optional)"; }
-    if root.hosts.length > 0: Hint { text: "For networks where you reserve an address before a machine gets its DNS name. Crawlspace suggests the first free one from here up, until the start of the next host. It starts right after the address of the host itself, unless you type another. Empty means no suggestion."; }
-    for h in root.hosts: SettingCard { icon: Ic.link; title: h.title; description: "First IP address"; fill: true; LineEdit { accessible-label: "First IP Address of " + h.title; placeholder-text: "Not set"; text: h.start; edited(t) => { root.first-ip(h.key, t); } } }
-    if root.ip-message != "": Text { text: root.ip-message; color: Look.bad; wrap: word-wrap; }
-    Gap { }
-    SectionTitle { text: "Settings File"; }
+    Heading { text: "Settings File"; }
     SettingCard { icon: Ic.file; title: "Save to a File"; description: "Everything that is set here, for another PC or to keep. Tokens, passwords and keys are left out"; control-width: 120px; Button { text: "Save"; accessible-label: "Save the Settings to a File"; clicked => { root.save-file(); } } }
     SettingCard { icon: Ic.file; title: "Load a File"; description: "Replaces the settings of this PC. Connections that are on this PC already keep their tokens"; control-width: 120px; Button { text: "Load"; accessible-label: "Load the Settings from a File"; clicked => { root.load-file(); } } }
     if root.file-message != "": Text { text: root.file-message; color: root.file-bad ? Look.bad : Look.text; font-size: 12px; wrap: word-wrap; }
+}
+
+// What new machines get, and what is the same on all Ubuntu servers.
+export component DefaultsPage inherits Page {
+    in-out property <string> proxmox-pattern;
+    in-out property <string> dns-pattern;
+    // an example, or what is wrong
+    in property <string> pattern-hint;
+    in property <string> pattern-message;
+    callback patterns-edited();
+    in property <bool> any-host;
+    callback open-addresses();
+    in-out property <string> user;
+    in property <bool> user-bad;
+    in property <bool> has-key;
+    in property <string> key-title;
+    in property <string> key-details;
+    in property <bool> copied;
+    in-out property <string> time-zone;
+    in-out property <string> packages;
+    in-out property <bool> security-updates;
+    callback edited();
+    callback user-edited();
+    callback copy-key();
+    callback make-key();
+    title: "Machine Defaults";
+    Heading { text: "New Machines"; }
+    SettingCard { icon: Ic.desktop; title: "Name in Proxmox"; description: "* is the application, # its number"; fill: true; LineEdit { accessible-label: "Name in Proxmox"; placeholder-text: "pve-*-#"; text <=> root.proxmox-pattern; edited => { root.patterns-edited(); } } }
+    SettingCard { icon: Ic.globe; title: "Name in DNS"; description: root.pattern-hint; fill: true; LineEdit { accessible-label: "Name in DNS"; placeholder-text: "*-#.pve"; text <=> root.dns-pattern; edited => { root.patterns-edited(); } } }
+    if root.pattern-message != "": Text { text: root.pattern-message; color: Look.bad; font-size: 12px; wrap: word-wrap; }
+    if root.any-host: RowCard { icon: Ic.link; title: "First Addresses"; sub: "Where the free addresses of each host start"; opens: true; open => { root.open-addresses(); } }
+    Gap { }
+    Heading { text: "All Ubuntu Servers"; hint: "New ones get this. The page of each other server shows what differs there"; }
+    SettingCard {
+        icon: Ic.person;
+        title: "User";
+        description: root.user-bad ? "Use small letters, digits, - and _ only" : "Signs in with your key, not a password";
+        fill: true;
+        LineEdit { accessible-label: "User"; placeholder-text: "alex"; text <=> root.user; edited => { root.user-edited(); } }
+    }
+    RowCard {
+        icon: Ic.key;
+        title: root.key-title;
+        sub: root.has-key ? root.key-details : "None yet. With a key, servers let this PC in without a password. You can also import one of your own";
+        opens: true;
+        open => { Servers.opened = "key"; }
+        if root.has-key: Mid { Button { text: root.copied ? "Copied" : "Copy Public Key"; clicked => { root.copy-key(); } } }
+        if !root.has-key: Mid { Button { text: "Create Key"; primary: true; clicked => { root.make-key(); } } }
+    }
+    SettingCard { icon: Ic.clock; title: "Time Zone"; description: "Empty means UTC"; fill: true; LineEdit { accessible-label: "Time Zone"; placeholder-text: "Europe/Amsterdam"; text <=> root.time-zone; edited => { root.edited(); } } }
+    SettingCard { icon: Ic.download; title: "Extra Packages"; description: "The guest agent and NFS support are always there"; fill: true; LineEdit { accessible-label: "Extra Packages"; placeholder-text: "curl htop"; text <=> root.packages; edited => { root.edited(); } } }
+    Gap { }
+    Heading { text: "Updates of Ubuntu Servers"; }
+    SettingCard { icon: Ic.shield; title: "Install Security Updates Every Day"; description: "Without a restart"; control-width: 80px; Switch { accessible-label: "Install Security Updates Every Day"; checked <=> root.security-updates; toggled => { root.edited(); } } }
+    RowCard { icon: Ic.sync; title: "Weekly Updates"; sub: Servers.weekly; opens: true; open => { Sheets.opened("weekly"); } }
+    SettingCard { icon: Ic.camera; title: "Take a Snapshot Before Updates"; description: "For servers on Proxmox. Kept for 7 days"; control-width: 80px; Switch { accessible-label: "Take a Snapshot Before Updates"; checked <=> Servers.snapshot; toggled => { Servers.snapshot-edited(); } } }
+}
+
+export component AddressesPage inherits Page {
+    in property <[FirstIp]> hosts;
+    callback first-ip(string, string);
+    of: "Machine Defaults";
+    title: "First Addresses";
+    Hint { text: "Crawlspace suggests the first free address from here up for a new machine, until the start of the next host. Empty means no suggestion."; }
+    for h in root.hosts: SettingCard { icon: Ic.server; title: h.title; description: "First IP address for its machines"; fill: true; LineEdit { accessible-label: "First IP Address of " + h.title; placeholder-text: "Not set"; text: h.start; edited(t) => { root.first-ip(h.key, t); } } }
 }
