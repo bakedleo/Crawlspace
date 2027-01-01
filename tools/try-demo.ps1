@@ -166,6 +166,13 @@ try {
     Press "Start Now Check of All Files"
     Press "Back"
     [void](Find "Your Servers")
+    Press "Dismiss truenas Has a Drive with Errors"
+    Gone "Open truenas Has a Drive with Errors"
+    Press "Open Dismissed Warnings"
+    Shot "10-dismissed"
+    Press "Show Again truenas Has a Drive with Errors"
+    Press "Back"
+    [void](Find "Open truenas Has a Drive with Errors")
     Press "Show All What Crawlspace Did"
     Shot "10-history"
     Press "Back"

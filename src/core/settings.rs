@@ -141,6 +141,10 @@ pub struct Settings {
     pub weekly: crate::core::weekly::Weekly,
     /// What was told already, by Item::key.
     pub warned: Vec<String>,
+    /// What of it the user wants to hear no more of until it gets worse.
+    pub dismissed: Vec<crate::core::watch::Dismissed>,
+    /// The dismissed alerts of TrueNAS servers that are in there already, as "TrueNAS id".
+    pub taken_alerts: Vec<String>,
     /// The Ubuntu servers that this PC's key opened, as user@host. Only these are asked in the
     /// background.
     pub known_servers: Vec<String>,
@@ -204,6 +208,8 @@ impl Settings {
         s.unfinished.clear();
         s.open_change = None;
         s.warned.clear();
+        s.dismissed.clear();
+        s.taken_alerts.clear();
         s.weekly.done.clear();
         let mut v = serde_json::to_value(&s).unwrap_or_default();
         v[FILE] = crate::VERSION.into();
@@ -240,6 +246,7 @@ impl Settings {
             u.fingerprint = same.map(|o| o.fingerprint.clone()).unwrap_or_default();
         }
         (s.key, s.unfinished, s.open_change, s.warned) = (self.key.clone(), self.unfinished.clone(), self.open_change.clone(), self.warned.clone());
+        (s.dismissed, s.taken_alerts) = (self.dismissed.clone(), self.taken_alerts.clone());
         // (not right away for a time that passed on the other PC)
         s.weekly.last = s.weekly.last.max(chrono::Utc::now().timestamp());
         Ok(s.without_ips().with_names())
@@ -254,6 +261,8 @@ impl Settings {
         self.open_change = self.open_change.take().filter(|c| c.nas != address);
         let short = gone.split('.').next().unwrap_or_default().to_string();
         self.warned.retain(|k| !k.starts_with(&format!("space {gone} ")) && !k.starts_with(&format!("space {short} ")) && !k.starts_with(&format!("copy {short} ")));
+        self.dismissed.retain(|d| !["space", "drive", "pool", "files", "alert", "copy"].iter().any(|w| d.key.starts_with(&format!("{w} {short} "))));
+        self.taken_alerts.retain(|t| !t.starts_with(&format!("{short} ")));
     }
 
     /// Reads the file. One that can't be read is kept beside the new one as settings.bad.json.

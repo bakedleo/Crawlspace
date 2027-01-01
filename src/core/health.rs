@@ -2,6 +2,7 @@
 //! drives. And the older versions of its datasets, which ZFS calls snapshots.
 
 use super::machines::size;
+use super::watch::Marks;
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -22,6 +23,8 @@ pub struct Alert {
     pub text: String,
     /// In milliseconds.
     pub at: i64,
+    /// The pool that it is about, or "".
+    pub pool: String,
 }
 
 /// A check of all files in a pool (a scrub), or a drive that is being filled again.
@@ -64,6 +67,8 @@ pub struct Drive {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Health {
     pub alerts: Vec<Alert>,
+    /// Those that somebody dismissed, here or on its web page.
+    pub dismissed: Vec<Alert>,
     pub pools: Vec<Pool>,
     pub drives: Vec<Drive>,
     /// In seconds.
@@ -97,11 +102,24 @@ fn plain(html: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Those that nobody dismissed, the worst first.
-pub fn alerts(all: &[Value]) -> Vec<Alert> {
+/// The pool that an alert is about, or "".
+fn pool_of(a: &Value, pools: &[Pool]) -> String {
+    let args: Vec<&str> = a["args"].as_object().into_iter().flat_map(|o| o.values()).filter_map(|v| v.as_str()).collect();
+    if let Some(p) = pools.iter().find(|p| args.contains(&p.name.as_str())) {
+        return p.name.clone();
+    }
+    let said = plain(a["formatted"].as_str().or(a["text"].as_str()).unwrap_or_default());
+    let words: Vec<&str> = said.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric())).collect();
+    // ("Pool tank state is…" and "Space usage for pool "tank" is…")
+    let named = words.windows(2).find(|w| w[0].eq_ignore_ascii_case("pool")).map(|w| w[1]);
+    pools.iter().find(|p| named == Some(p.name.as_str())).map(|p| p.name.clone()).unwrap_or_default()
+}
+
+/// Those that nobody dismissed, or those that somebody did, the worst first.
+fn alerts(all: &[Value], dismissed: bool, pools: &[Pool]) -> Vec<Alert> {
     let mut out: Vec<Alert> = all
         .iter()
-        .filter(|a| a["dismissed"] != true)
+        .filter(|a| (a["dismissed"] == true) == dismissed)
         .map(|a| Alert {
             id: text(&a["uuid"]),
             level: match a["level"].as_str().unwrap_or_default() {
@@ -112,6 +130,7 @@ pub fn alerts(all: &[Value]) -> Vec<Alert> {
             class: text(&a["klass"]),
             text: plain(a["formatted"].as_str().or(a["text"].as_str()).unwrap_or_default()),
             at: date(&a["datetime"]),
+            pool: pool_of(a, pools),
         })
         .filter(|a| !a.id.is_empty() && !a.text.is_empty())
         .collect();
@@ -179,7 +198,7 @@ pub fn read(alert: &[Value], pools: &[Value], disks: &[Value], up: u64) -> Healt
         }
     }
     drives.sort_by(|a, b| (a.pool.is_empty(), &a.pool, a.name.len(), &a.name).cmp(&(b.pool.is_empty(), &b.pool, b.name.len(), &b.name)));
-    Health { alerts: alerts(alert), pools: all, drives, up }
+    Health { alerts: alerts(alert, false, &all), dismissed: alerts(alert, true, &all), pools: all, drives, up }
 }
 
 /// The answer of disk.temperatures, in whole degrees.
@@ -234,9 +253,18 @@ fn drive_size(bytes: u64) -> String {
     }
 }
 
+/// How bad the state of a pool or a drive is.
+fn rank(status: &str) -> u64 {
+    match status {
+        "" | "ONLINE" | "AVAIL" | "INUSE" => 0,
+        "DEGRADED" => 1,
+        _ => 2,
+    }
+}
+
 impl Health {
-    /// What is wrong, as a title and a line. In the order of how bad it is.
-    pub fn problems(&self, on: &str) -> Vec<(String, String, String)> {
+    /// What is wrong, as a key, a title, a line and how bad it is. The worst first.
+    pub fn problems(&self, on: &str) -> Vec<(String, String, String, Marks)> {
         let mut all = vec![];
         for p in &self.pools {
             let drives: Vec<&Drive> = self.drives.iter().filter(|d| d.pool == p.name && d.state().0 == 2).collect();
@@ -248,20 +276,42 @@ impl Health {
             };
             if !drives.is_empty() {
                 let many = drives.len() > 1;
-                all.push((format!("drive {on} {}", p.name), format!("{on} Has {} with Errors", if many { format!("{} Drives", drives.len()) } else { "a Drive".into() }), format!("{names} in {}. The pool {works}. Replace {} soon", p.name, if many { "them" } else { "it" })));
+                let mut marks = Marks::from([("pool".to_string(), rank(&p.status))]);
+                for d in &drives {
+                    // (the name of a drive can be another one after a restart)
+                    let id = if d.serial.is_empty() { &d.name } else { &d.serial };
+                    marks.insert(format!("errors {id}"), d.errors);
+                    marks.insert(format!("state {id}"), rank(&d.status));
+                }
+                all.push((format!("drive {on} {}", p.name), format!("{on} Has {} with Errors", if many { format!("{} Drives", drives.len()) } else { "a Drive".into() }), format!("{names} in {}. The pool {works}. Replace {} soon", p.name, if many { "them" } else { "it" }), marks));
             } else if !p.status.is_empty() && p.status != "ONLINE" {
-                all.push((format!("pool {on} {}", p.name), format!("{} on {on} Has a Problem", p.name), format!("The pool {works}. {}", p.detail).trim().trim_end_matches('.').to_string()));
+                all.push((format!("pool {on} {}", p.name), format!("{} on {on} Has a Problem", p.name), format!("The pool {works}. {}", p.detail).trim().trim_end_matches('.').to_string(), [("pool".to_string(), rank(&p.status)), (p.detail.clone(), 1)].into()));
             }
             if let Some(s) = p.scrub.as_ref().filter(|s| s.errors > 0) {
-                all.push((format!("files {on} {}", p.name), format!("{} on {on} Has Damaged Files", p.name), format!("The last check found {} that could not be repaired. The web page of the TrueNAS names the files", if s.errors == 1 { "1 error".into() } else { format!("{} errors", s.errors) })));
+                all.push((format!("files {on} {}", p.name), format!("{} on {on} Has Damaged Files", p.name), format!("The last check found {} that could not be repaired. The web page of the TrueNAS names the files", if s.errors == 1 { "1 error".into() } else { format!("{} errors", s.errors) }), [("errors".to_string(), s.errors)].into()));
             }
         }
         // (the drives and pools above have said it already)
         let same = ["VolumeStatus", "ScrubFinished", "ScrubPaused", "ZpoolCapacity", "ZpoolCapacityWarning", "ZpoolCapacityCritical", "ZpoolCapacityNotice"];
         for a in self.alerts.iter().filter(|a| a.level > Level::Note && !same.contains(&a.class.as_str())) {
-            all.push((format!("alert {on} {}", a.id), format!("{on} Reports a Problem"), a.text.trim_end_matches('.').to_string()));
+            all.push((format!("alert {on} {}", a.id), format!("{on} Reports a Problem"), a.text.trim_end_matches('.').to_string(), [(a.text.clone(), 1)].into()));
         }
         all
+    }
+
+    /// The warnings that somebody dismissed as an alert of the TrueNAS: the id of the alert, and the
+    /// keys that it stands for. Not while another alert about the same is still there.
+    pub fn dismissed_as(&self, on: &str) -> Vec<(String, Vec<String>)> {
+        let about = |a: &Alert| -> Vec<String> {
+            match a.class.as_str() {
+                _ if a.pool.is_empty() => vec![],
+                "VolumeStatus" => vec![format!("drive {on} {}", a.pool), format!("pool {on} {}", a.pool)],
+                c if c.starts_with("ZpoolCapacity") => vec![format!("space {on} {}", a.pool)],
+                _ => vec![],
+            }
+        };
+        let open: Vec<String> = self.alerts.iter().flat_map(about).collect();
+        self.dismissed.iter().map(|a| (a.id.clone(), about(a))).filter(|(_, k)| !k.is_empty() && !k.iter().any(|k| open.contains(k))).collect()
     }
 }
 
@@ -458,11 +508,12 @@ pub fn demo() -> Health {
     let drive = |name: &str, errors, serial: &str| Drive { name: name.into(), pool: "tank".into(), status: "ONLINE".into(), errors, size: 4_000_787_030_016, serial: serial.into(), model: String::new() };
     Health {
         alerts: vec![
-            Alert { id: "1".into(), level: Level::Bad, class: "VolumeStatus".into(), text: "Pool tank: one or more devices has experienced an unrecoverable error.".into(), at: now - 3 * 3_600_000 },
-            Alert { id: "2".into(), level: Level::Note, class: "HasUpdate".into(), text: "A TrueNAS update is available. Go to System Settings, Update to download and apply it.".into(), at: now - 20 * 3_600_000 },
+            Alert { id: "1".into(), level: Level::Bad, class: "VolumeStatus".into(), text: "Pool tank: one or more devices has experienced an unrecoverable error.".into(), at: now - 3 * 3_600_000, pool: "tank".into() },
+            Alert { id: "2".into(), level: Level::Note, class: "HasUpdate".into(), text: "A TrueNAS update is available. Go to System Settings, Update to download and apply it.".into(), at: now - 20 * 3_600_000, pool: String::new() },
         ],
         pools: vec![Pool { name: "tank".into(), status: "ONLINE".into(), healthy: false, scrub: Some(Scrub { start: now - 3 * 86_400_000, end: now - 3 * 86_400_000 + 9 * 3_600_000, percent: 100, ..Default::default() }), older: 310 << 30, ..Default::default() }],
         drives: vec![drive("sda", 0, "ZX100012"), drive("sdb", 0, "ZX100027"), drive("sdc", 0, "ZX100031"), drive("sdd", 3, "ZX100042")],
+        dismissed: vec![],
         up: 12 * 86_400,
     }
 }
@@ -516,6 +567,16 @@ mod tests {
         assert_eq!(all[0].2, "sdd (serial number ZX1) in tank. The pool still works. Replace it soon");
         assert_eq!(h.pools[0].scrub.as_ref().unwrap().about(|_| "Today".into()), ("Today, took 9 hours. Nothing was damaged".into(), 0, "Good"));
         assert_eq!(since(h.up), "a day");
+    }
+
+    #[test]
+    fn a_dismissed_alert_stands_for_a_warning() {
+        let a = |id: &str, class: &str, text: &str, args: Value, dismissed: bool| json!({ "uuid": id, "klass": class, "level": "CRITICAL", "formatted": text, "args": args, "dismissed": dismissed, "datetime": { "$date": 5 } });
+        let on = |all: &[Value]| read(all, &pools(), &[], 0).dismissed_as("nas");
+        let full = a("1", "ZpoolCapacityCritical", "Space usage for pool \"tank\" is 98%.", Value::Null, true);
+        assert_eq!(on(&[full.clone(), a("2", "VolumeStatus", "x", json!({ "volume": "tank" }), true)]), [("1".to_string(), vec!["space nas tank".to_string()]), ("2".into(), vec!["drive nas tank".into(), "pool nas tank".into()])]);
+        assert_eq!(on(&[full, a("3", "ZpoolCapacityWarning", "x", json!({ "volume": "tank" }), false)]), []);
+        assert_eq!(on(&[a("4", "ZpoolCapacityWarning", "Space usage for pool \"tank2\" is 90%.", Value::Null, true), a("5", "SMART", "x", json!({ "volume": "tank" }), true)]), []);
     }
 
     #[test]

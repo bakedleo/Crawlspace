@@ -45,6 +45,8 @@ pub fn looks(n: usize) -> String {
 
 pub struct Overview<'a> {
     pub items: &'a [Item],
+    /// Those that the user dismissed.
+    pub dismissed: &'a [(Item, i64)],
     /// Keys of items whose button was pressed and that are being solved.
     pub busy: &'a [String],
     /// The machines with old certificates for Secure Boot: key and name.
@@ -91,6 +93,7 @@ pub fn overview(o: &Overview) -> Sheet {
         let mut r = Line::row(&format!("item {}", i.key), icon_of(i), &i.title, open_end(&i.text)).state(BAD, "Problem");
         r.opens = i.place != Place::Nowhere;
         r.action = i.action.into();
+        r.other = "Dismiss".into();
         r.off = o.busy.contains(&i.key);
         l.push(r);
     }
@@ -109,7 +112,12 @@ pub fn overview(o: &Overview) -> Sheet {
         l.push(Line::row(&format!("certificate {key}"), ic::SHIELD, format!("{name} Has Old Secure Boot Certificates"), "It is Windows. Its page says what to look at first").state(LOOK, "Needs a look").opens());
     }
     if n == 0 {
-        l.push(Line::row("well", ic::CHECK, "All Is Well", "Nothing that Crawlspace watches has a problem").state(GOOD, "Good"));
+        let (title, text) = if o.dismissed.is_empty() { ("All Is Well", "Nothing that Crawlspace watches has a problem") } else { ("Nothing New", "All else that Crawlspace watches is well") };
+        l.push(Line::row("well", ic::CHECK, title, text).state(GOOD, "Good"));
+    }
+    if !o.dismissed.is_empty() {
+        let names = o.dismissed.iter().map(|(i, _)| i.title.as_str()).collect::<Vec<_>>().join(", ");
+        l.push(Line::row("dismissed", ic::INFO, "Dismissed Warnings", names).state(IDLE, format!("{} dismissed", o.dismissed.len())).opens());
     }
     section(&mut l, "To Do", "");
     let (title, about, can) = &o.updates;
@@ -156,7 +164,27 @@ pub fn overview(o: &Overview) -> Sheet {
         l.last_mut().unwrap().action = "Show All".into();
         l.extend(o.history.latest(3).enumerate().map(event));
     }
-    Sheet { title: "Overview".into(), state: if !bad.is_empty() { BAD } else if n > 0 { LOOK } else { GOOD }, state_text: looks(n), tools: vec!["Check Now".into()], lines: l, ..Default::default() }
+    Sheet { title: "Overview".into(), state: if !bad.is_empty() { BAD } else if n > 0 { LOOK } else { GOOD }, state_text: if n == 0 && !o.dismissed.is_empty() { "Nothing new".into() } else { looks(n) }, tools: vec!["Check Now".into()], lines: l, ..Default::default() }
+}
+
+fn dismissed_rows(l: &mut Vec<Line>, all: &[(Item, i64)], opens: bool) {
+    for (i, at) in all {
+        let mut r = Line::row(&format!("item {}", i.key), icon_of(i), &i.title, format!("{}. Dismissed {}", open_end(&i.text), when(*at))).state(IDLE, "Dismissed").act("Show Again");
+        r.opens = opens && i.place != Place::Nowhere;
+        l.push(r);
+    }
+}
+
+const COMES_BACK: &str = "They come back with a notice when they get worse: more errors, another drive, or a pool that gets fuller";
+
+/// The warnings that the user dismissed and that are still true.
+pub fn dismissed(all: &[(Item, i64)]) -> Sheet {
+    let mut l = vec![Line::hint("how", format!("{COMES_BACK}."))];
+    if all.is_empty() {
+        l = vec![Line::row("none", ic::CHECK, "None", "No warning is dismissed")];
+    }
+    dismissed_rows(&mut l, all, true);
+    Sheet { title: "Dismissed Warnings".into(), lines: l, ..Default::default() }
 }
 
 fn count(n: usize, one: &str, more: &str) -> String {
@@ -193,7 +221,7 @@ pub fn history(h: &History) -> Sheet {
 
 // ---------------------------------------------------------------- one TrueNAS
 
-pub fn nas(address: &str, r: &Reading, temps: &BTreeMap<String, i64>, limit: u32, can_ssh: bool, busy: &[String]) -> Sheet {
+pub fn nas(address: &str, r: &Reading, temps: &BTreeMap<String, i64>, limit: u32, can_ssh: bool, busy: &[String], dismissed: &[(Item, i64)]) -> Sheet {
     let h = &r.health;
     let short = address.split('.').next().unwrap_or(address);
     let problems = h.problems(short);
@@ -219,6 +247,10 @@ pub fn nas(address: &str, r: &Reading, temps: &BTreeMap<String, i64>, limit: u32
         let text = open_end(&a.text);
         let (title, sub) = if text.chars().count() <= 50 { (text, at) } else { (if a.level == Level::Note { "News".into() } else { "Reported by the TrueNAS".to_string() }, [text, at].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(". ")) };
         l.push(Line::row(&key, icon, title, sub).state(dot, word).act("Dismiss").off(busy.contains(&key)));
+    }
+    if !dismissed.is_empty() {
+        section(&mut l, "Dismissed Warnings", COMES_BACK);
+        dismissed_rows(&mut l, dismissed, false);
     }
     section(&mut l, "Pools", "");
     for p in &r.space {
@@ -777,7 +809,7 @@ mod tests {
             kept(&Kept { look: &l, naming: Some("x y"), storage: 0, can_plan: true, busy: None }),
             older(640 << 30, 38 << 30, Some(&versions), true, 30, false, &Nights { days: Some(14), backup: None, busy: false }),
             weekly(&Weekly::default(), &[("a@b".into(), "b".into(), false)], true, ""),
-            nas("nas.lan", &Reading { health: health::demo(), ..Default::default() }, &BTreeMap::new(), 80, true, &[]),
+            nas("nas.lan", &Reading { health: health::demo(), ..Default::default() }, &BTreeMap::new(), 80, true, &[], &[]),
         ];
         for s in all {
             let mut keys: Vec<&String> = s.lines.iter().map(|l| &l.key).collect();
@@ -809,14 +841,18 @@ mod tests {
 
     #[test]
     fn the_overview_counts_and_offers() {
-        let item = Item { key: "app web x".into(), state: State::Bad, title: "x on web Has Stopped".into(), text: "It ended.".into(), place: Place::Machine("a/1".into()), action: "Restart" };
+        let item = Item { key: "app web x".into(), state: State::Bad, title: "x on web Has Stopped".into(), text: "It ended.".into(), place: Place::Machine("a/1".into()), action: "Restart", marks: Default::default() };
         let hosts = super::super::machines::demo();
-        let s = overview(&Overview { items: &[item], busy: &[], windows: &[], certificates: &[("a/2".into(), "desk".into())], updates: ("13 Updates on 2 Servers".into(), String::new(), true), old_shares: Default::default(), weekly: &Weekly::default(), hosts: &hosts, nas: &[], history: &super::super::history::demo(1_800_000_000), limit: 80 });
+        let s = overview(&Overview { items: std::slice::from_ref(&item), dismissed: &[], busy: &[], windows: &[], certificates: &[("a/2".into(), "desk".into())], updates: ("13 Updates on 2 Servers".into(), String::new(), true), old_shares: Default::default(), weekly: &Weekly::default(), hosts: &hosts, nas: &[], history: &super::super::history::demo(1_800_000_000), limit: 80 });
         assert_eq!((s.state, s.state_text.as_str()), (BAD, "2 need a look"));
         let l = line(&s, "item app web x");
         assert_eq!((l.sub.as_str(), l.action.as_str(), l.opens), ("It ended", "Restart", true));
         assert_eq!(line(&s, "updates").action, "Update All");
         assert_eq!(line(&s, "head What Crawlspace Did").action, "Show All");
+        assert_eq!(l.other, "Dismiss");
+        let s = overview(&Overview { items: &[], dismissed: &[(item, 0)], busy: &[], windows: &[], certificates: &[], updates: Default::default(), old_shares: Default::default(), weekly: &Weekly::default(), hosts: &hosts, nas: &[], history: &Default::default(), limit: 80 });
+        assert_eq!((s.state, s.state_text.as_str(), line(&s, "well").title.as_str()), (GOOD, "Nothing new", "Nothing New"));
+        assert_eq!((line(&s, "dismissed").sub.as_str(), line(&s, "dismissed").opens), ("x on web Has Stopped", true));
         assert_eq!((of(41 << 30, 64 << 30), looks(0)), ("41 of 64 GB".into(), "All is well".into()));
     }
 

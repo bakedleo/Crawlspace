@@ -175,13 +175,14 @@ impl Copy {
         let t = self.task.as_ref().filter(|t| w.backups && t.went != Went::Off)?;
         let old = t.at.map_or(0, |at| (now - at) / DAY);
         let name = t.source.rsplit('/').next().unwrap_or(&t.source);
+        let what = if t.went == Went::Bad { "failed" } else { "old" };
         let (state, title, text) = match t.went {
             Went::Bad => (Is::Bad, format!("The Backup of {name} Failed"), format!("{} on {} was not copied to {on}. {}", t.source, t.host, sentence(&t.why))),
             Went::Good | Went::Waiting if old >= 3 => (Is::Bad, format!("The Backup of {name} Is {old} Days Old"), format!("{on} did not copy {} from {} since then. Open it on the Shares page and press Back Up Now.", t.source, t.host)),
             Went::Good => (Is::Fine, String::new(), String::new()),
             _ => (Is::Near, String::new(), String::new()),
         };
-        Some(Item { key: format!("copy {on} {}", self.id), state, title, text, place: Default::default(), action: "" })
+        Some(Item { key: format!("copy {on} {}", self.id), state, title, text, place: Default::default(), action: "", marks: super::watch::mark(what) })
     }
 }
 

@@ -138,13 +138,21 @@ fn sheets(w: &MainWindow, hosts: &[crawlspace::core::machines::Host], name: &str
     let photos = list.iter().find(|a| a.id == "photos-web").unwrap();
     let wish = Wish { cpus: 6, memory: 8 << 10, ..Wish::of(&look.hardware) };
     let weekly = Weekly { on: true, by_hand: vec!["alex@garage-pi".into()], done: [("alex@web".to_string(), crawlspace::core::weekly::Done { at: 1_798_500_000, text: "11 packages updated".into(), failed: false })].into(), ..Default::default() };
+    // (on the page of the TrueNAS, its drive with errors is dismissed)
+    let quiet: Vec<_> = watch::health("truenas", &nas.health, &[], &Default::default()).into_iter().map(|i| (i, chrono::Utc::now().timestamp() - 600)).collect();
     let (of, s) = match name {
-        "overview" => {
+        "overview" | "overview-dismissed" | "sheet-dismissed" => {
             let place = || watch::Place::Connections;
             let drive = watch::space(watch::Kind::Drive, "web", &watch::Space { name: "/".into(), used: 29 << 30, total: 32 << 30 }, &Default::default()).unwrap().at(place());
             let items: Vec<_> = watch::health("truenas", &nas.health, &[], &Default::default()).into_iter().chain([drive]).chain(watch::apps("media-server", &list, &[], &Default::default())).map(|i| i.at(place())).collect();
+            let quiet: Vec<_> = items.iter().take(1).cloned().map(|i| (i, chrono::Utc::now().timestamp() - 600)).collect();
+            if name == "sheet-dismissed" {
+                g.set_now(view::sheet(&g.get_now(), &pages::dismissed(&quiet), "Overview"));
+                return g.set_open(true);
+            }
+            let (items, quiet) = if name == "overview" { (items, vec![]) } else { (items[1..].to_vec(), quiet) };
             let spaces = [("truenas.home.arpa".to_string(), "truenas".to_string(), nas.space.clone(), String::new())];
-            let s = pages::overview(&Overview { items: &items, busy: &[], windows: &[], certificates: &[("a".into(), "files".into()), ("b".into(), "desk".into())], updates: ("13 Updates on 2 Servers".into(), "3 of them for security. Checked 21:05".into(), true), old_shares: ("Old Shares".into(), "2 do not answer. Replace or remove them on all servers at once".into()), weekly: &weekly, hosts, nas: &spaces, history: &history::demo(chrono::Utc::now().timestamp()), limit: 80 });
+            let s = pages::overview(&Overview { items: &items, dismissed: &quiet, busy: &[], windows: &[], certificates: &[("a".into(), "files".into()), ("b".into(), "desk".into())], updates: ("13 Updates on 2 Servers".into(), "3 of them for security. Checked 21:05".into(), true), old_shares: ("Old Shares".into(), "2 do not answer. Replace or remove them on all servers at once".into()), weekly: &weekly, hosts, nas: &spaces, history: &history::demo(chrono::Utc::now().timestamp()), limit: 80 });
             return g.set_overview(view::sheet(&g.get_overview(), &s, ""));
         }
         "sheet-hardware" => ("media-server", pages::hardware(&look, "attic", 101, &wish, Some(5222 << 20), Some(&drive), true, None)),
@@ -153,7 +161,7 @@ fn sheets(w: &MainWindow, hosts: &[crawlspace::core::machines::Host], name: &str
         "sheet-host" => ("Hardware", pages::move_to(&look, "attic", (0, 0), None)),
         "sheet-snapshots" => ("media-server", pages::kept(&Kept { look: &look, naming: Some("before-cleanup"), storage: 0, can_plan: true, busy: None })),
         "sheet-app" => ("media-server", pages::app(&OneApp { app: photos, details: Some(&apps::demo_details(photos)), host: "media-server.home.arpa", shares: &[("/mnt/videos".into(), "truenas.home.arpa:/mnt/tank/videos".into(), true)], group: &[list.iter().find(|a| a.id == "photos-database").unwrap()], follow: false, copied: false, busy: None })),
-        "sheet-truenas" => ("Shares", pages::nas("truenas.home.arpa", &nas, &[("sda", 34), ("sdb", 35), ("sdc", 34), ("sdd", 41)].into_iter().map(|(n, t)| (n.to_string(), t)).collect(), 80, true, &[])),
+        "sheet-truenas" => ("Shares", pages::nas("truenas.home.arpa", &nas, &[("sda", 34), ("sdb", 35), ("sdc", 34), ("sdd", 41)].into_iter().map(|(n, t)| (n.to_string(), t)).collect(), 80, true, &[], &quiet)),
         "sheet-older" => ("photos", pages::older(678 << 30, 38 << 30, Some(&health::demo_versions("tank/photos")), true, 30, false, &pages::Nights { days: Some(14), backup: None, busy: false })),
         "sheet-weekly" => ("Overview", pages::weekly(&weekly, &[("alex@web".into(), "web".into(), true), ("alex@garage-pi".into(), "garage-pi".into(), false)], true, "The next time is Sunday at 04:00")),
         "sheet-history" => ("Overview", pages::history(&history::demo(chrono::Utc::now().timestamp()))),
@@ -615,6 +623,8 @@ fn main() {
             ("people-group", 8, &hosts, "", 0, 1040, 600),
             ("people-numbers", 8, &hosts, "", 0, 1040, 760),
             ("overview", 10, &hosts, "", 0, 1040, 1300),
+            ("overview-dismissed", 10, &hosts, "", 0, 1040, 900),
+            ("sheet-dismissed", 10, &hosts, "", 0, 1040, 600),
             ("sheet-hardware", 0, &hosts, "", 0, 1040, 900),
             ("sheet-disk", 0, &hosts, "", 0, 1040, 600),
             ("sheet-number", 0, &hosts, "", 0, 1040, 600),
