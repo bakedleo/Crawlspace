@@ -1145,7 +1145,7 @@ impl App {
                     }
                     Task::Disk(slot, size, _) => {
                         if here(&self.sheets, &At::Disk(who.clone(), slot.clone())) {
-                            self.sheets.to = (0, 0);
+                            self.back();
                         }
                         // (Ubuntu uses the new room right away)
                         match (size, self.server_of(&who)) {

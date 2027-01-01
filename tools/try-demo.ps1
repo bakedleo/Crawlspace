@@ -116,7 +116,8 @@ function Reach($name) {
 }
 $failed = @()
 function Part($name, $steps) {
-  try { & $steps; "fine: $name" }
+  # (a menu entry that is picked already does nothing for this script, so each starts elsewhere)
+  try { Press "About"; & $steps; "fine: $name" }
   catch {
     "FAILED: $name, $_, at $($_.InvocationInfo.ScriptLineNumber)"
     Shot "failed-$name"
@@ -350,7 +351,8 @@ try {
   Gone "Open /mnt/old-nas"
   Reach "Add Again /mnt/old-nas"   # it stays in the list of what the server had
   Shot "6-ubuntu-server-had"
-  Press "Back"
+  Press "Overview"
+  Reach "Open Old Shares"
   Press "Open Old Shares"       # another one instead, from the page for all servers
   Choose "Instead of 192.168.1.9:/volume1/video" "{DOWN 3}{ENTER}"
   Shot "6-old-shares"
@@ -358,6 +360,7 @@ try {
   [void](Find "Done" 40)
   Shot "6-old-shares-done"
   Press "Back"
+  Press "Machines"
   Press "Open media-server"
   Reach "Open /mnt/old-nas"
   Press "Open /mnt/old-nas"
