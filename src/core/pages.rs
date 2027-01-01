@@ -49,6 +49,8 @@ pub struct Overview<'a> {
     pub busy: &'a [String],
     /// The machines with old certificates for Secure Boot: key and name.
     pub certificates: &'a [(String, String)],
+    /// The same for Windows, which may ask for its recovery key afterwards.
+    pub windows: &'a [(String, String)],
     /// The updates of the servers: title, line, and the button.
     pub updates: (String, String, bool),
     pub old_shares: (String, String),
@@ -79,7 +81,7 @@ fn open_end(t: &str) -> String {
 pub fn overview(o: &Overview) -> Sheet {
     let mut l = vec![];
     let bad: Vec<&Item> = o.items.iter().filter(|i| i.state == State::Bad).collect();
-    let n = bad.len() + !o.certificates.is_empty() as usize;
+    let n = bad.len() + !o.certificates.is_empty() as usize + o.windows.len();
     if o.hosts.is_empty() && o.nas.is_empty() {
         l.push(Line::row("set up", ic::SERVER, "No Server Yet", "Add a Proxmox server or a TrueNAS, and this page shows how they are.").act("Set Up Crawlspace").first());
         return Sheet { title: "Overview".into(), lines: l, ..Default::default() };
@@ -102,6 +104,9 @@ pub fn overview(o: &Overview) -> Sheet {
                 .ask(if one { format!("Shut {} down, renew its certificates, and start it again?", names[0]) } else { "Shut them down one after another, renew the certificates, and start them again?".into() }, "Renew")
                 .off(o.busy.iter().any(|b| b == "certificates")),
         );
+    }
+    for (key, name) in o.windows {
+        l.push(Line::row(&format!("certificate {key}"), ic::SHIELD, format!("{name} Has Old Secure Boot Certificates"), "It is Windows. Its page says what to look at first").state(LOOK, "Needs a look").opens());
     }
     if n == 0 {
         l.push(Line::row("well", ic::CHECK, "All Is Well", "Nothing that Crawlspace watches has a problem").state(GOOD, "Good"));

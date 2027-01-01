@@ -653,21 +653,35 @@ pub fn clipboard() -> Option<String> {
 
 /// Lets the user pick a file. Waits for that, so not on the UI thread.
 pub fn pick_file(title: &str) -> Option<PathBuf> {
+    file_dialog(title, None)
+}
+
+/// Where the user wants to keep a file, which may be there already: Windows asks about that.
+pub fn pick_place(title: &str, name: &str) -> Option<PathBuf> {
+    file_dialog(title, Some(name))
+}
+
+fn file_dialog(title: &str, save: Option<&str>) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
-    use windows::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OPENFILENAMEW};
+    use windows::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OPENFILENAMEW};
     let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
-    let filter: Vec<u16> = "All Files\0*.*\0\0".encode_utf16().collect();
+    let filter: Vec<u16> = if save.is_some() { "Settings\0*.json\0\0" } else { "All Files\0*.*\0\0" }.encode_utf16().collect();
+    let end: Vec<u16> = "json\0".encode_utf16().collect();
     let mut name = [0u16; 1024];
+    for (to, c) in name.iter_mut().zip(save.unwrap_or_default().encode_utf16().take(200)) {
+        *to = c;
+    }
     let mut o = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         lpstrFilter: windows::core::PCWSTR(filter.as_ptr()),
         lpstrFile: windows::core::PWSTR(name.as_mut_ptr()),
         nMaxFile: name.len() as u32,
         lpstrTitle: windows::core::PCWSTR(title.as_ptr()),
-        Flags: OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR,
+        lpstrDefExt: if save.is_some() { windows::core::PCWSTR(end.as_ptr()) } else { windows::core::PCWSTR::null() },
+        Flags: OFN_HIDEREADONLY | OFN_NOCHANGEDIR | if save.is_some() { OFN_OVERWRITEPROMPT } else { OFN_FILEMUSTEXIST },
         ..Default::default()
     };
-    unsafe { GetOpenFileNameW(&mut o) }.as_bool().then(|| std::ffi::OsString::from_wide(&name[..name.iter().position(|c| *c == 0).unwrap_or(0)]).into())
+    unsafe { if save.is_some() { GetSaveFileNameW(&mut o) } else { GetOpenFileNameW(&mut o) } }.as_bool().then(|| std::ffi::OsString::from_wide(&name[..name.iter().position(|c| *c == 0).unwrap_or(0)]).into())
 }
 
 /// The key that ssh uses by itself.

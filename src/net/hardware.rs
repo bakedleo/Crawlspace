@@ -109,6 +109,11 @@ impl Machine {
         Ok(now["status"] != "stopped")
     }
 
+    /// Whether Secure Boot still has the old certificates, and whether it is Windows.
+    pub async fn old_certificates(&self) -> Option<(bool, bool)> {
+        self.hardware().await.ok().map(|h| (h.certificates == Certificates::Old, h.windows))
+    }
+
     /// Reads all of it. What a host does not tell is left empty.
     pub async fn look(&self, others: &[String]) -> Result<Look, String> {
         let c = &self.client;

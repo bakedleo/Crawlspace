@@ -368,6 +368,11 @@ impl App {
                 all.retain(|p| p != path);
             }
         }
+        for (on, path) in &work.resets {
+            let name = path.rsplit('/').next().unwrap_or_default();
+            let bad: Vec<&str> = work.bad.iter().filter(|b| work.resets.len() == 1 || b.contains(name)).map(String::as_str).collect();
+            self.record(crawlspace::core::history::About::Access, format!("Reset the Permissions of {name} on {}", super::watch::short(on)), bad.join(" "), !bad.is_empty());
+        }
         if work.bad.is_empty() {
             self.say_nas(&work.said, false);
         } else {

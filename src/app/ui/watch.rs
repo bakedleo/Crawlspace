@@ -6,11 +6,13 @@ use crate::{Watch, WarnRow};
 use crawlspace::core::copies::Went;
 use crawlspace::core::nas::Reading as Read;
 use crawlspace::core::ubuntu::{Mount, Report};
-use crawlspace::core::watch::{self as eye, Item, Kind, Space, State as Is, Warn};
+use crawlspace::core::watch::{self as eye, Item, Kind, Space, Place, State as Is, Warn};
 use std::collections::BTreeMap;
 
 const NAS_EVERY: Duration = Duration::from_secs(600);
 const SERVERS_EVERY: Duration = Duration::from_secs(1800);
+/// What `warn` gets when the Proxmox hosts were looked at.
+const HOSTS: &str = "hosts";
 const SOON: Duration = Duration::from_secs(90);
 
 #[derive(Default)]
@@ -24,19 +26,32 @@ pub struct State {
     missing: Vec<String>,
     /// What the servers said last, by user@host.
     seen: BTreeMap<String, (Vec<Mount>, Vec<Space>)>,
+    /// The apps on them.
+    pub apps: BTreeMap<String, Vec<crawlspace::core::apps::App>>,
+}
+
+impl State {
+    pub fn drives(&self, target: &str) -> Option<&Vec<Space>> {
+        self.seen.get(target).map(|s| &s.1)
+    }
+
+    pub fn mounts(&self, target: &str) -> Vec<Mount> {
+        self.seen.get(target).map(|s| s.0.clone()).unwrap_or_default()
+    }
 }
 
 pub enum News {
     /// The TrueNAS, what was known when it was asked, and what there is.
     Nas(String, Box<Option<Read>>, Result<Box<Read>, String>),
     Server(String, Box<Report>),
+    Apps(String, Vec<crawlspace::core::apps::App>),
 }
 
 pub fn wire(g: &Watch<'_>) {
     g.on_edited(|| click(Click::Warn));
 }
 
-fn short(address: &str) -> &str {
+pub fn short(address: &str) -> &str {
     let host = address.split(':').next().unwrap_or_default();
     if host.parse::<std::net::IpAddr>().is_ok() { host } else { host.split('.').next().unwrap_or(host) }
 }
@@ -50,7 +65,8 @@ impl App {
         let now = Instant::now();
         if self.watch.compared.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
             self.watch.compared = Some(now);
-            self.warn("");
+            self.warn(HOSTS);
+            self.show_sheets();
         }
         let at = *self.watch.nas_at.get_or_insert(now + NAS_EVERY);
         // (not under a page that is being worked on)
@@ -97,7 +113,10 @@ impl App {
             let around = self.around(&s.id, s.vmid, &s.target, &crawlspace::net::ubuntu::Job::Check);
             self.rt.spawn(async move {
                 if let Some(r) = crawlspace::net::ubuntu::watch(&around).await {
-                    push(Cmd::Watch(News::Server(around.target, Box::new(r))));
+                    push(Cmd::Watch(News::Server(around.target.clone(), Box::new(r))));
+                    if let Some(apps) = crawlspace::net::ubuntu::apps(&around).await {
+                        push(Cmd::Watch(News::Apps(around.target, apps)));
+                    }
                 }
             });
         }
@@ -125,6 +144,14 @@ impl App {
                 self.care_seen(&target, &r);
                 looked = target;
             }
+            News::Apps(target, apps) => {
+                // (not over the answer of a job that began meanwhile)
+                if !self.care.get(&target).is_some_and(|c| c.is_busy()) {
+                    self.watch.apps.insert(target.clone(), apps.clone());
+                    self.on_care(target.clone(), care::News::Apps(Some(apps)));
+                }
+                return;
+            }
         }
         self.warn(&looked);
     }
@@ -132,44 +159,73 @@ impl App {
     /// What a server has, from a check or from a look in the background.
     pub fn seen(&mut self, target: &str, r: &Report) {
         self.watch.seen.insert(target.into(), (r.mounts.clone(), r.drives.clone()));
+        if let Some(apps) = &r.apps {
+            self.watch.apps.insert(target.into(), apps.clone());
+        }
         if !self.settings.known_servers.iter().any(|k| k == target) {
             self.settings.known_servers.push(target.into());
             self.save();
         }
     }
 
-    fn items(&self) -> Vec<Item> {
-        let w = &self.settings.warn;
+    pub fn items(&self) -> Vec<Item> {
+        let (w, told) = (&self.settings.warn, &self.settings.warned);
         let mut all = vec![];
         for (address, r) in self.nas.readings() {
-            all.extend(r.space.iter().filter_map(|s| eye::space(Kind::Pool, short(address), s, w)));
-            all.extend(r.copies.iter().filter_map(|c| c.watch(short(address), chrono::Local::now().timestamp_millis(), w)));
+            let here = || Place::Nas(address.clone());
+            all.extend(eye::health(short(address), &r.health, told, w).into_iter().map(|i| i.at(here())));
+            all.extend(r.space.iter().filter_map(|s| eye::space(Kind::Pool, short(address), s, w)).map(|i| i.at(here())));
+            all.extend(r.copies.iter().filter_map(|c| Some(c.watch(short(address), chrono::Local::now().timestamp_millis(), w)?.at(Place::Copy(format!("{address}/{}", c.id))))));
         }
-        for h in machines::shown(&self.hosts).filter(|h| h.link == Link::Connected) {
+        let shown: Vec<&Host> = machines::shown(&self.hosts).collect();
+        // (when nothing at all answers, this PC is not at home, or its own network is off)
+        let away = shown.len() + self.nas.list.len() > 1 && shown.iter().all(|h| matches!(h.link, Link::Failed(_))) && self.nas.list.values().all(|o| !o.answers());
+        for h in &shown {
+            match &h.link {
+                Link::Failed(why) if !away => all.extend(eye::host(&h.name, Some(why), w).map(|i| i.at(Place::Connections))),
+                Link::Connected => {
+                    all.extend(eye::host(&h.name, None, w));
+                    if h.reading.nodes.len() > 1 {
+                        all.extend(h.reading.nodes.iter().filter_map(|n| eye::host(&n.name, (!n.online).then_some("The other hosts of its cluster say that it is off, or can't be reached."), w)).map(|i| i.at(Place::Connections)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for h in shown.iter().filter(|h| h.link == Link::Connected) {
             for n in &h.reading.nodes {
                 let on = if h.reading.nodes.len() > 1 { &n.name } else { &h.name };
                 all.extend(n.stores.iter().filter_map(|s| eye::space(Kind::Storage, on, s, w)));
             }
         }
         for s in self.servers() {
-            let Some((mounts, drives)) = self.watch.seen.get(&s.target) else { continue };
-            all.extend(drives.iter().filter_map(|d| eye::space(Kind::Drive, &s.name, d, w)));
-            all.extend(mounts.iter().filter_map(|m| eye::share(&s.name, m, w)));
+            let key = format!("{}/{}", self.whole(&s.id), s.vmid);
+            if let Some((mounts, drives)) = self.watch.seen.get(&s.target) {
+                let here = || Place::Machine(key.clone());
+                // (the disk of one that is not on Proxmox can't be made larger from here)
+                all.extend(drives.iter().filter_map(|d| eye::space(Kind::Drive, &s.name, d, w)).map(|i| Item { action: if s.id == care::OWN { "" } else { i.action }, ..i.at(here()) }));
+                all.extend(mounts.iter().filter_map(|m| eye::share(&s.name, m, w)).map(|i| i.at(here())));
+            }
+            if let Some(apps) = self.apps_of(&s.target) {
+                let kind = |k: &str| apps.iter().find(|a| k == format!("app {} {}", s.name, a.id)).map(|a| Place::App(key.clone(), a.kind == crawlspace::core::apps::Kind::Container, a.id.clone()));
+                all.extend(eye::apps(&s.name, apps, told, w).into_iter().map(|i| { let at = kind(&i.key).unwrap_or_default(); i.at(at) }));
+            }
         }
         all
     }
 
     /// Tells what is new, and shows what is wrong in the panel. `looked`: the server that was just
-    /// looked at, or "". Shares count only then, as they have to be away twice.
+    /// looked at, or HOSTS, or "". What has to be away twice counts only then.
     pub fn warn(&mut self, looked: &str) {
         let now = self.items();
-        let name = self.servers().into_iter().find(|s| s.target == looked).map(|s| format!("share {} ", s.name));
-        let count: Vec<Item> = now.iter().filter(|i| !i.key.starts_with("share ") || name.as_ref().is_some_and(|n| i.key.starts_with(n))).cloned().collect();
+        let name = self.servers().into_iter().find(|s| s.target == looked).map(|s| s.name);
+        let mine = |k: &str| name.as_ref().is_some_and(|n| ["share", "app"].iter().any(|w| k.starts_with(&format!("{w} {n} ")))) || looked == HOSTS && k.starts_with("host ");
+        let count: Vec<Item> = now.iter().filter(|i| !eye::needs_two(&i.key) || mine(&i.key)).cloned().collect();
         let away = self.watch.missing.len();
         let mut told = std::mem::take(&mut self.settings.warned);
         let before = told.clone();
         let news = eye::news(&mut told, &mut self.watch.missing, &count);
-        if self.watch.missing.len() > away {
+        if self.watch.missing.len() > away && looked != HOSTS {
             // (to know soon whether it stays away)
             self.watch.servers_at = Some(Instant::now() + SOON * 3);
         }
@@ -188,6 +244,7 @@ impl App {
     }
 
     fn show_watch(&self, now: &[Item]) {
+        self.show_sheets();
         let Some(w) = &self.panel else { return };
         let g = w.global::<Watch>();
         let rows: Vec<_> = self.nas.spaces().flat_map(|(address, space, problem)| view::pools(short(address), space, problem, &self.settings.warn)).collect();
@@ -197,8 +254,8 @@ impl App {
         // (a pool that is full is red in its own line already)
         let pools: Vec<String> = self.nas.readings().flat_map(|(a, r)| r.space.iter().map(move |s| format!("space {} {}", short(a), s.name))).collect();
         let told = |i: &&Item| i.state == Is::Bad && !pools.contains(&i.key) && (self.demo || self.settings.warned.contains(&i.key));
-        let rows: Vec<WarnRow> = now.iter().filter(told).map(|i| WarnRow { title: i.title.as_str().into(), text: i.text.as_str().into() }).collect();
-        if let Some(all) = view::renew(&g.get_warnings(), rows, |a, b| a.title == b.title && a.text == b.text, |_, r| r) {
+        let rows: Vec<WarnRow> = now.iter().filter(told).map(|i| WarnRow { title: i.title.as_str().into(), text: i.text.as_str().into(), key: i.key.as_str().into(), opens: i.place != Place::Nowhere }).collect();
+        if let Some(all) = view::renew(&g.get_warnings(), rows, |a, b| a.key == b.key, |_, r| r) {
             g.set_warnings(all);
         }
     }
@@ -209,15 +266,20 @@ impl App {
         g.set_space(s.space);
         g.set_shares(s.shares);
         g.set_backups(s.backups);
+        g.set_health(s.health);
+        g.set_hosts(s.hosts);
+        g.set_apps(s.apps);
         g.set_limit(eye::LIMITS.iter().position(|l| *l == s.limit).unwrap_or(1) as i32);
     }
 
     pub fn save_warn_settings(&mut self) {
         let Some(w) = &self.main else { return };
         let g = w.global::<Watch>();
-        let new = Warn { space: g.get_space(), limit: eye::LIMITS[(g.get_limit().max(0) as usize).min(eye::LIMITS.len() - 1)], shares: g.get_shares(), backups: g.get_backups() };
+        let new = Warn { space: g.get_space(), limit: eye::LIMITS[(g.get_limit().max(0) as usize).min(eye::LIMITS.len() - 1)], shares: g.get_shares(), backups: g.get_backups(), health: g.get_health(), hosts: g.get_hosts(), apps: g.get_apps() };
         // (switched on again: what is wrong then is told anew)
-        for (on, was, key) in [(new.space, self.settings.warn.space, "space "), (new.shares, self.settings.warn.shares, "share "), (new.backups, self.settings.warn.backups, "copy ")] {
+        let was = &self.settings.warn;
+        let health = (new.health, was.health);
+        for ((on, was), key) in [((new.space, was.space), "space "), ((new.shares, was.shares), "share "), ((new.backups, was.backups), "copy "), (health, "drive "), (health, "pool "), (health, "files "), (health, "alert "), ((new.hosts, was.hosts), "host "), ((new.apps, was.apps), "app ")] {
             if on && !was {
                 self.settings.warned.retain(|k| !k.starts_with(key));
             }

@@ -170,6 +170,7 @@ pub fn is_found(find: &str, names: &[&str]) -> bool {
 fn sheet_line(l: &Line) -> SheetLine {
     SheetLine {
         show: l.show as i32,
+        room: 0.0,
         key: l.key.as_str().into(),
         icon: l.icon.into(),
         title: l.title.as_str().into(),

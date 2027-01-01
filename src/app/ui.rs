@@ -31,6 +31,7 @@ mod import;
 mod copies;
 mod nas;
 mod people;
+mod sheets;
 mod tidy;
 mod updates;
 mod watch;
@@ -49,7 +50,7 @@ pub enum Cmd {
     Acted(String, u32, Action, Result<(), Error>),
     KeyChecked(String, KeyState),
     /// Whether a Proxmox server lets the app set processor affinity.
-    Affinity(String, bool),
+    Affinity(String, ssh::Root),
     /// About a server, by user@host.
     Care(String, care::News),
     /// Whether UniFi lets the app in.
@@ -83,6 +84,7 @@ pub enum Cmd {
     /// Affinity was tried again for the machine that was made.
     AffinitySet(Result<(), String>),
     Tidy(tidy::Done),
+    Sheet(sheets::Done),
     Click(Click),
 }
 
@@ -91,6 +93,7 @@ pub enum Click {
     Entry(entry::Click),
     Nas(nas::Click),
     People(people::Click),
+    Sheet(sheets::Click),
     SaveUpdates,
     CheckUpdates,
     InstallUpdate,
@@ -185,7 +188,7 @@ pub fn start(demo: bool, show_main: bool, rt: tokio::runtime::Handle) {
     APP.with(|a| *a.borrow_mut() = Some(app));
     push(Cmd::Tick);
     if show_main || first || demo {
-        push(Cmd::Click(Click::OpenMain(if first { 2 } else { 0 })));
+        push(Cmd::Click(Click::OpenMain(if first { 2 } else { 10 })));
     }
 }
 
@@ -241,6 +244,9 @@ struct App {
     update: updates::State,
     /// By connection: whether the server lets the app set processor affinity.
     affinity: HashMap<String, bool>,
+    /// The same for all that it lets the app do as root.
+    root: HashMap<String, ssh::Root>,
+    sheets: sheets::State,
     /// The connections whose token the server refuses.
     bad_token: Vec<String>,
     /// What is known of the Ubuntu servers, by user@host.
@@ -314,6 +320,8 @@ impl App {
             people: Default::default(),
             update: Default::default(),
             affinity: HashMap::new(),
+            root: HashMap::new(),
+            sheets: Default::default(),
             bad_token: vec![],
             care: HashMap::new(),
             moves: Default::default(),
@@ -338,6 +346,7 @@ impl App {
             copied: None,
             styled: Cell::new(true),
         };
+        app.sheets.history = if demo { crawlspace::core::history::demo(chrono::Utc::now().timestamp()) } else { crawlspace::core::history::History::load(&sys::config_dir().join("history.json")) };
         if !demo {
             if !sys::use_key(&app.settings.key) {
                 log::warn!("the imported key is gone, so the PC's own is used");
@@ -461,7 +470,7 @@ impl App {
                     h.reading = reading;
                     self.put_typed();
                 }
-                if self.main.as_ref().is_some_and(|w| w.get_page() == 0 && w.window().is_visible()) {
+                if self.main.as_ref().is_some_and(|w| matches!(w.get_page(), 0 | 10) && w.window().is_visible()) {
                     // one that has just started
                     self.check_keys(false);
                     self.check_servers(false);
@@ -523,13 +532,17 @@ impl App {
         if !h.usable(&m) || !action.fits(m.running) {
             return;
         }
+        if self.is_worked_on(&id, vmid) {
+            return self.notice(&format!("{} is being changed now. Try again when that has ended.", m.name), true);
+        }
+        let Some(h) = self.host(&id) else { return };
         h.set_note(vmid, Some(Progress::Busy(action)));
         if demo {
             slint::Timer::single_shot(Duration::from_secs(3), move || push(Cmd::Acted(id, vmid, action, Ok(()))));
         } else if let Some(run) = self.runs.get(&id) {
             let client = run.client.clone();
             self.rt.spawn(async move {
-                let mut r = client.act(&m.node, vmid, action).await;
+                let mut r = if m.container { client.act_container(&m.node, vmid, action).await } else { client.act(&m.node, vmid, action).await };
                 // what the list shows next must be the new state
                 if r.is_ok() {
                     if let Err(e) = client.read().await {
@@ -580,7 +593,7 @@ impl App {
             w.global::<Machines>().set_unifi(self.unifi.is_some());
             let more = |id: &str| {
                 let c = self.settings.connections.iter().find(|c| c.id == id);
-                (c.map(|c| c.token_id.clone()).unwrap_or_default(), self.bad_token.iter().any(|x| x == id), self.affinity.get(id) == Some(&false))
+                (c.map(|c| c.token_id.clone()).unwrap_or_default(), self.bad_token.iter().any(|x| x == id), self.root.get(id).is_some_and(|r| *r != ssh::Root::All))
             };
             let all = view::connections(&w.get_connections(), &self.hosts, |id| self.new_certificate.iter().any(|x| x == id), more);
             if let Some(all) = all {
@@ -597,6 +610,7 @@ impl App {
         self.show_keys();
         self.show_servers();
         self.show_unfinished();
+        self.show_sheets();
     }
 
     /// Leaves the page of a machine that is gone, for the list.
@@ -695,7 +709,7 @@ impl App {
         self.restyle();
         bring_to_front(self.main.as_ref().unwrap().window());
         // (a page that was there before does not say that it is shown)
-        if page == 0 && hidden {
+        if matches!(page, 0 | 10) && hidden {
             self.open_servers();
         }
     }
@@ -747,6 +761,8 @@ impl App {
         self.fix = None;
         self.show_entry("", false);
         self.show_servers();
+        self.look_at(&(id.clone(), vmid));
+        self.show_sheets();
         if self.unifi.is_some() && id != care::OWN {
             self.open_entry(id, vmid);
         }
@@ -1013,6 +1029,11 @@ impl App {
                 machines::demo_made(h, &m.plan);
             }
         }
+        if m.finished() {
+            self.record(crawlspace::core::history::About::Machine, format!("Created {}", m.plan.name), if m.no_shares.is_empty() { "" } else { "Not all of its shares are mounted" }, false);
+        } else if let Some(why) = &m.failed {
+            self.record(crawlspace::core::history::About::Machine, format!("Creating {}", m.plan.name), why.to_string(), true);
+        }
         if m.finished() && !self.new_page().is_some_and(|n| n.get_open()) {
             self.notice(&format!("{} is ready.", m.plan.name), false);
         }
@@ -1056,7 +1077,8 @@ impl App {
                 }
             }
             w.on_dismissed(|| click(Click::ClosePanel));
-            w.on_settings(|| click(Click::OpenMain(0)));
+            w.on_settings(|| click(Click::OpenMain(10)));
+            w.global::<crate::Watch>().on_open(|key| click(Click::Sheet(sheets::Click::Warning(key.into()))));
             w.on_set_up(|| click(Click::OpenMain(2)));
             w.on_quit(|| click(Click::Quit));
             self.panel = Some(w);
@@ -1177,8 +1199,8 @@ impl App {
         let Some(run) = self.runs.get(id).filter(|_| !self.demo) else { return };
         let (id, address) = (id.to_string(), run.client.address());
         self.rt.spawn_blocking(move || {
-            let ready = match sys::affinity_key().map(|(file, _)| ssh::affinity_args(&address, &file.to_string_lossy(), 0, "check")) {
-                Ok(Some(args)) => sys::ssh_quiet(&args).ok().and_then(|(code, said)| ssh::affinity_ready(code, &said)),
+            let ready = match sys::affinity_key().map(|(file, _)| ssh::root_args(&address, &file.to_string_lossy(), "version")) {
+                Ok(Some(args)) => sys::ssh_quiet(&args).ok().and_then(|(code, said)| ssh::root_state(code, &said)),
                 _ => None,
             };
             if let Some(ready) = ready {
@@ -1463,13 +1485,14 @@ impl App {
     fn on(&mut self, c: Cmd) {
         match c {
             Cmd::TrayClick => self.tray_click(),
-            Cmd::Show => self.open_main(0),
+            Cmd::Show => self.open_main(10),
             Cmd::Tick => {
                 if !self.styled.get() {
                     self.style_frames();
                 }
                 self.check_panel();
                 self.watch();
+                self.sheets_tick();
                 if self.copied.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
                     self.copied = None;
                     if let Some(w) = &self.main {
@@ -1494,7 +1517,8 @@ impl App {
             Cmd::Read(id, number, r) => self.on_read(id, number, r),
             Cmd::Acted(id, vmid, a, r) => self.on_acted(id, vmid, a, r),
             Cmd::Affinity(id, ready) => {
-                self.affinity.insert(id, ready);
+                self.affinity.insert(id.clone(), ready >= ssh::Root::Processors);
+                self.root.insert(id, ready);
                 self.show_affinity();
                 self.show_state();
             }
@@ -1600,6 +1624,7 @@ impl App {
             Cmd::Places(r) => self.on_places(r),
             Cmd::Making(m) => self.on_making(*m),
             Cmd::Tidy(d) => self.on_tidy(d),
+            Cmd::Sheet(d) => self.on_sheet(d),
             Cmd::AffinitySet(r) => {
                 if let Some(m) = &mut self.making {
                     m.no_affinity = r.err();
@@ -1619,6 +1644,7 @@ impl App {
             Click::Entry(c) => self.on_entry_click(c),
             Click::Nas(c) => self.on_nas_click(c),
             Click::People(c) => self.on_people_click(c),
+            Click::Sheet(c) => self.on_sheet_click(c),
             Click::SaveUpdates => self.save_updates(),
             Click::CheckUpdates => self.check_updates(),
             Click::InstallUpdate => self.update_now(),
@@ -1634,7 +1660,7 @@ impl App {
                     if let Some(m) = h.machine(vmid).filter(|_| !self.demo) {
                         let address = self.runs.get(&id).map_or(h.address.clone(), |r| r.client.address());
                         let port = if address.contains(':') { "" } else { ":8006" };
-                        sys::open_url(&format!("https://{address}{port}/?console=kvm&novnc=1&vmid={vmid}&node={}&resize=scale", m.node));
+                        sys::open_url(&format!("https://{address}{port}/?console=KIND&novnc=1&vmid={vmid}&node={}&resize=scale", m.node).replacen("console=KIND", if m.container { "console=lxc" } else { "console=kvm" }, 1));
                     }
                 }
                 self.hide_panel();
@@ -1660,6 +1686,11 @@ impl App {
             Click::PageShown(page) => {
                 match page {
                     0 => self.open_servers(),
+                    10 => {
+                        self.look_certificates(false);
+                        self.open_servers();
+                        self.show_sheets();
+                    }
                     8 => self.open_people(),
                     7 => {
                         self.open_people();
@@ -2024,6 +2055,7 @@ fn wire_main(w: &MainWindow) {
     updates::wire(w);
     w.on_open_licenses(|| click(Click::Licenses));
     tidy::wire_main(w);
+    sheets::wire(w);
     w.on_edit_unifi(|| click(Click::EditUnifi));
     w.on_save_unifi(|| click(Click::SaveUnifi));
     w.on_remove_unifi(|| click(Click::RemoveUnifi));

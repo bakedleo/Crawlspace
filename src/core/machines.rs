@@ -244,7 +244,7 @@ impl Host {
     }
 
     /// The name in DNS of one of the hosts.
-    fn ssh_name(&self, node: &str) -> Option<String> {
+    pub fn ssh_name(&self, node: &str) -> Option<String> {
         let own = || self.address.split(':').next().unwrap_or_default().to_string();
         let name = match self.reading.nodes.len() {
             0 | 1 => own(),

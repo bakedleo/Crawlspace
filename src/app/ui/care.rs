@@ -39,6 +39,10 @@ impl Care {
         self.busy.is_some()
     }
 
+    pub fn problem(&self) -> &str {
+        &self.problem
+    }
+
     /// What it does now.
     pub fn step(&self) -> Option<String> {
         self.busy.clone()
@@ -304,11 +308,12 @@ impl App {
                 about: a.details().into(),
                 state: match a.state {
                     State::On if !a.sick => 0,
-                    State::Failed => 2,
+                    State::Failed | State::Lost => 2,
                     State::Off => 3,
                     _ => 1,
                 },
                 state_text: a.state_text().into(),
+                web: self.has_web(&s.target, a),
                 first: word(0),
                 second: word(1),
             }
@@ -559,16 +564,26 @@ impl App {
             News::Apps(now) => {
                 c.looking = false;
                 // (a job that began meanwhile tells it itself)
-                if let (Some(now), Some(r), None) = (now, &mut c.report, &c.busy) {
-                    r.apps = Some(now);
+                if let (Some(now), None) = (now, &c.busy) {
+                    if let Some(r) = &mut c.report {
+                        r.apps = Some(now.clone());
+                    }
+                    self.watch.apps.insert(target.clone(), now);
+                    self.warn(&target);
                 }
             }
-            News::Done(Job::App(..), done, now) => {
+            News::Done(job, done, now) if job.is_app() => {
                 c.busy = None;
-                if let (Some(now), Some(r)) = (now, &mut c.report) {
-                    r.apps = now.apps;
+                if let Some(apps) = now.and_then(|n| n.apps) {
+                    self.watch.apps.insert(target.clone(), apps.clone());
+                    if let Some(r) = &mut c.report {
+                        r.apps = Some(apps);
+                    }
                 }
-                c.problem = done.err().unwrap_or_default();
+                c.problem = done.as_ref().err().cloned().unwrap_or_default();
+                self.record_job(&target, &job, &done);
+                self.warn(&target);
+                self.app_done(&target);
                 self.server_was_busy(&target);
             }
             News::Busy(Told::Step(s)) => (c.busy, c.doing) = (Some(s), None),
@@ -610,7 +625,10 @@ impl App {
                         self.remember_share(&s);
                     }
                 }
-                if job == Job::Update {
+                self.record_job(&target, &job, &done);
+                let weekly = self.sheets.weekly.contains(&target);
+                let restarts = weekly && matches!(job, Job::Update | Job::Restart) && self.weekly_done(&target, &job, &done);
+                if job == Job::Update && !restarts || job == Job::Restart && weekly {
                     self.next_update(done.is_ok());
                 }
                 if let Some(r) = seen {
@@ -620,12 +638,16 @@ impl App {
                     self.warn(&target);
                 }
                 self.server_done(&target, &done);
+                if matches!(job, Job::Remove(_)) {
+                    self.let_go(&target, &done);
+                }
                 self.moved(&target, &job, &done);
                 if matches!(job, Job::Add(_) | Job::Replace(..)) && !self.demo {
                     // (the TrueNAS let it in, or got NFS turned on)
                     self.read_nas();
                 }
                 match &job {
+                    Job::Update if weekly => {}
                     Job::Update if self.updating.is_empty() || done.is_err() => self.tell(&target, &job, &done),
                     Job::Upgrade(_) => self.tell(&target, &job, &done),
                     // (Crawlspace was closed while it ran)
@@ -640,6 +662,38 @@ impl App {
         }
         self.renew_old();
         self.show_servers();
+        self.show_sheets();
+    }
+
+    /// Writes down what was done on a server.
+    fn record_job(&mut self, target: &str, job: &Job, done: &Result<(), String>) {
+        use crawlspace::core::apps::name;
+        use crawlspace::core::history::About;
+        let on = self.servers().into_iter().find(|s| s.target == target).map_or(target.to_string(), |s| s.name);
+        let mut text = String::new();
+        let (about, title) = match job {
+            Job::Check => return,
+            Job::Update => {
+                text = self.care.get(target).and_then(|c| c.report.as_ref()?.last.as_ref()).map(|w| w.about("").trim_start_matches(", ").to_string()).unwrap_or_default();
+                (About::Updates, format!("Updated {on}"))
+            }
+            Job::Upgrade(to) => (About::Updates, if to.is_empty() { format!("Upgraded {on}") } else { format!("Upgraded {on} to Ubuntu {to}") }),
+            Job::Restart | Job::ForceRestart => (About::Machine, format!("Restarted {on}")),
+            Job::Apply(d) => (About::Machine, format!("{} on {on}", d.title())),
+            Job::TurnOn(_, site) => (About::Updates, format!("Turned On {site} on {on}")),
+            Job::Add(s) => (About::Share, format!("Mounted {} on {on}", s.target())),
+            Job::Mount(t) | Job::PutBack(t, _) => (About::Share, format!("Mounted {t} on {on}")),
+            Job::Remove(t) | Job::ForceRemove(t) => (About::Share, format!("Took {t} off {on}")),
+            Job::Replace(t, ..) => (About::Share, format!("Changed {t} on {on}")),
+            Job::App(kind, id, p) => (About::App, format!("{} {} on {on}", match p { Power::Start => "Started", Power::Stop => "Stopped", Power::Restart => "Restarted", Power::Install => "Installed" }, name(id, *kind))),
+            Job::AppBoot(kind, id, yes) => (About::App, format!("{} Starts with {on}{}", name(id, *kind), if *yes { "" } else { " No Longer" })),
+            Job::AppUpdate(id) => (About::App, format!("Updated {id} on {on}")),
+            Job::GrowDisk(_) => (About::Disk, format!("{on} Uses the Larger Disk")),
+        };
+        if let Err(why) = done {
+            text = why.clone();
+        }
+        self.record(about, title, text, done.is_err());
     }
 
     /// The shares and drives as they were seen in the background.
@@ -690,7 +744,7 @@ impl App {
         self.update_these(all);
     }
 
-    fn update_these(&mut self, all: Vec<(String, u32)>) {
+    pub fn update_these(&mut self, all: Vec<(String, u32)>) {
         let on_its_way = !self.updating.is_empty();
         for one in all {
             if !self.updating.contains(&one) {
@@ -729,7 +783,10 @@ impl App {
     /// Every machine that can be picked.
     fn all_pickable(&self) -> BTreeSet<(String, u32)> {
         let own = (0..self.settings.servers.len()).map(|i| (OWN.to_string(), i as u32));
-        machines::shown(&self.hosts).flat_map(|h| h.reading.machines.iter().filter(|m| h.usable(m)).map(|m| (h.whole().to_string(), m.vmid))).chain(own).collect()
+        // (and that is not hidden by what is looked for)
+        let find = self.main.as_ref().map(|w| w.global::<Machines>().get_find().to_string()).unwrap_or_default();
+        let own = own.filter(|(_, i)| self.settings.servers.get(*i as usize).is_some_and(|s| view::is_found(&find, &[&s.name, &s.address])));
+        machines::shown(&self.hosts).flat_map(|h| h.reading.machines.iter().filter(|m| h.usable(m) && view::is_found(&find, &[&m.name, m.address().unwrap_or_default(), &m.vmid.to_string()])).map(|m| (h.whole().to_string(), m.vmid))).chain(own).collect()
     }
 
     pub fn on_pick(&mut self, p: Pick) {

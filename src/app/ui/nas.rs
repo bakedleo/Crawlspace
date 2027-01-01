@@ -24,6 +24,10 @@ pub struct One {
 }
 
 impl One {
+    pub fn problem(&self) -> &str {
+        &self.problem
+    }
+
     pub fn is_reading(&self) -> bool {
         self.busy
     }
@@ -62,6 +66,19 @@ impl All {
     /// A dataset is open.
     pub fn is_open(&self) -> bool {
         !self.edits.is_empty()
+    }
+
+    /// The one dataset whose page is open, as TrueNAS and id.
+    pub fn opened_dataset(&self) -> Option<(String, String)> {
+        let [e] = &self.edits[..] else { return None };
+        Some((e.nas.clone(), e.id.clone()))
+    }
+
+    /// What a TrueNAS is like after something was done on it.
+    pub fn renew(&mut self, address: &str, r: Read) {
+        if let Some(o) = self.list.get_mut(address) {
+            o.reading = Some(r);
+        }
     }
 
     pub fn close(&mut self) {
@@ -437,7 +454,7 @@ impl App {
             .iter()
             .map(|(address, o)| {
                 let ready = o.reading.as_ref().map(|r| r.on.iter().any(|s| s == "ssh") && (self.demo || shares::has_key(&r.keys, &key)));
-                let row = view::nas_row(address, o.reading.as_ref(), &o.problem, o.busy, &g.get_find(), |r, d| self.about(address, r, d));
+                let row = view::nas_row(address, o.reading.as_ref(), &o.problem, o.busy, &w.global::<Shares>().get_find(), |r, d| self.about(address, r, d));
                 crate::NasRow { ssh: match ready { Some(true) => "Open SSH", Some(false) => "Set Up SSH", None => "" }.into(), ..row }
             })
             .collect();
@@ -543,7 +560,7 @@ impl App {
 
     // ---- the open dataset
 
-    fn dataset(&self, nas: &str, id: &str) -> Option<(&Read, &Dataset)> {
+    pub(super) fn dataset(&self, nas: &str, id: &str) -> Option<(&Read, &Dataset)> {
         let r = self.nas.list.get(nas)?.reading.as_ref()?;
         Some((r, r.datasets.iter().find(|d| d.id == id)?))
     }
@@ -583,7 +600,8 @@ impl App {
 
     /// Every dataset that can be picked.
     fn pickable(&self) -> BTreeSet<(String, String)> {
-        self.nas.list.iter().filter(|(_, o)| !o.busy).flat_map(|(a, o)| o.reading.iter().flat_map(|r| &r.datasets).filter(|d| !d.locked && !d.path.is_empty() && !self.people.is_resetting(a, &d.path)).map(move |d| (a.clone(), d.id.clone()))).collect()
+        let find = self.main.as_ref().map(|w| w.global::<Shares>().get_find().to_string()).unwrap_or_default();
+        self.nas.list.iter().filter(|(_, o)| !o.busy).flat_map(|(a, o)| o.reading.iter().flat_map(|r| &r.datasets).filter(|d| !d.locked && !d.path.is_empty() && !self.people.is_resetting(a, &d.path) && view::is_found(&find, &[&d.id])).map(move |d| (a.clone(), d.id.clone()))).collect()
     }
 
     /// Opens the page of the reset from that of the dataset, or goes back there.
@@ -1051,7 +1069,7 @@ impl App {
         rows
     }
 
-    fn show_edit(&self) {
+    pub(super) fn show_edit(&self) {
         let Some(w) = &self.main else { return };
         let g = w.global::<Shares>();
         let Some(e) = self.nas.edits.first() else {
@@ -1575,6 +1593,7 @@ impl App {
             }
             return self.show_nas();
         }
+        self.record(crawlspace::core::history::About::Access, format!("Changed {} on {}", a.name, super::watch::short(&a.nas)), a.problems.join(" "), !a.problems.is_empty());
         self.nas.done.push(Outcome { nas: a.nas, name: a.name, problems: a.problems, notes: a.notes });
         if a.lost {
             for e in std::mem::take(&mut self.nas.queue) {
@@ -1664,6 +1683,7 @@ impl App {
                 self.show_people();
                 self.show_nas();
                 self.warn("");
+                self.show_sheets();
             }
             Done::Changed(address, done, r, what) => {
                 if let Some(o) = self.nas.list.get_mut(&address) {

@@ -185,9 +185,64 @@ pub struct Updates {
     pub bad_versions: Vec<String>,
 }
 
+/// Says in the file what it is.
+const FILE: &str = "crawlspaceSettings";
+
 impl Settings {
     pub fn version_days(&self) -> u32 {
         self.keep_versions.unwrap_or(30)
+    }
+
+    /// For a file of the user's: everything but what only this PC may have, or can use.
+    pub fn to_file(&self) -> String {
+        let mut s = self.clone();
+        s.connections.iter_mut().for_each(|c| c.token_secret_enc.clear());
+        s.truenas.iter_mut().for_each(|t| t.key_enc.clear());
+        s.unifi.iter_mut().for_each(|u| u.password_enc.clear());
+        // (what is under way or was told belongs to this PC)
+        s.key.clear();
+        s.unfinished.clear();
+        s.open_change = None;
+        s.warned.clear();
+        s.weekly.done.clear();
+        let mut v = serde_json::to_value(&s).unwrap_or_default();
+        v[FILE] = crate::VERSION.into();
+        serde_json::to_string_pretty(&v).unwrap_or_default()
+    }
+
+    /// The settings in such a file. Connections that are here already keep their secrets, if the
+    /// file means the same server and the same user.
+    pub fn from_file(&self, text: &str) -> Result<Settings, String> {
+        let wrong = || "This file does not have settings of Crawlspace.".to_string();
+        let v: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|_| wrong())?;
+        if !v[FILE].is_string() {
+            return Err(wrong());
+        }
+        let mut s = serde_json::from_value::<Settings>(v).map_err(|e| {
+            log::warn!("settings file: {e}");
+            "Something in this file is not right, so nothing was loaded.".to_string()
+        })?;
+        for c in &mut s.connections {
+            let same = self.connections.iter().find(|o| o.address == c.address && o.token_id == c.token_id);
+            c.token_secret_enc = same.map(|o| o.token_secret_enc.clone()).unwrap_or_default();
+            c.fingerprint = same.map(|o| o.fingerprint.clone()).unwrap_or_default();
+            c.peers = same.map(|o| o.peers.clone()).unwrap_or_default();
+        }
+        for t in &mut s.truenas {
+            let same = self.truenas.iter().find(|o| o.address == t.address && o.user == t.user);
+            t.key_enc = same.map(|o| o.key_enc.clone()).unwrap_or_default();
+            t.fingerprint = same.map(|o| o.fingerprint.clone()).unwrap_or_default();
+            t.key_ours = same.is_some_and(|o| o.key_ours);
+        }
+        if let Some(u) = &mut s.unifi {
+            let same = self.unifi.as_ref().filter(|o| o.address == u.address && o.user == u.user);
+            u.password_enc = same.map(|o| o.password_enc.clone()).unwrap_or_default();
+            u.fingerprint = same.map(|o| o.fingerprint.clone()).unwrap_or_default();
+        }
+        (s.key, s.unfinished, s.open_change, s.warned) = (self.key.clone(), self.unfinished.clone(), self.open_change.clone(), self.warned.clone());
+        // (not right away for a time that passed on the other PC)
+        s.weekly.last = s.weekly.last.max(chrono::Utc::now().timestamp());
+        Ok(s.without_ips().with_names())
     }
 
     /// Nothing that was known of a TrueNAS counts for another one that gets its name later.
@@ -391,6 +446,25 @@ pub fn proxmox_command(suffix: Option<&str>, key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_has_no_secrets() {
+        let c = Connection { id: "a".into(), address: "pve.lan".into(), token_id: "t@pve!x".into(), token_secret_enc: "S3CRET".into(), fingerprint: "ab".into(), ..Default::default() };
+        let t = Truenas { address: "nas.lan".into(), user: "admin".into(), key_enc: "S3CRET".into(), key_ours: true, fingerprint: "cd".into() };
+        let u = Unifi { address: "unifi.lan".into(), user: "x".into(), password_enc: "S3CRET".into(), ..Default::default() };
+        let here = Settings { connections: vec![c.clone()], truenas: vec![t.clone()], unifi: Some(u), key: "mine".into(), ssh_user: "alex".into(), ..Default::default() };
+        let text = here.to_file();
+        assert!(!text.contains("S3CRET") && !text.contains("mine") && text.contains("alex"));
+        // here it all works again, and on another PC the secrets are missing
+        let again = here.from_file(&text).unwrap();
+        assert_eq!((&again.connections, &again.truenas, &again.unifi, &again.key), (&here.connections, &here.truenas, &here.unifi, &here.key));
+        let other = Settings::default().from_file(&text).unwrap();
+        assert!(other.connections[0].token_secret_enc.is_empty() && other.ssh_user == "alex");
+        // (a file that names another server gets nothing of this one)
+        let moved = here.from_file(&text.replace("nas.lan", "evil.lan")).unwrap();
+        assert!(moved.truenas[0].key_enc.is_empty() && !moved.truenas[0].key_ours);
+        assert!(here.from_file("{}").is_err() && here.from_file("x").is_err());
+    }
 
     #[test]
     fn addresses() {
