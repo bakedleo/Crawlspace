@@ -22,11 +22,15 @@ A Windows tray app that looks after the virtual machines on your Proxmox servers
 - Set the IP address and DNS name of a machine in UniFi, and delete a machine with its entry there
 - Open SSH in PowerShell, or Remote Desktop for Windows machines, with one click
 
+**Lists**
+
+- Machines, apps, shares, users and groups have a search, Show and Sort By in the same place, and the first three Group By. Each list keeps how you sort and group it. Rows stay where they are while you work with them, also when their state changes
+
 **Ubuntu servers**, on the same pages
 
 - See what each server lacks of your standard setup, its updates and its mounts, and put that right
 - Start, stop and restart the programs you installed on a server and its Docker containers. The services that come with Ubuntu are left out
-- See the apps and Docker containers of all your Ubuntu servers on one page, and start, stop or restart them there
+- See the apps and Docker containers of all your Ubuntu servers on one page, and start, stop or restart one or several of them there
 - See the log of an app, open its web page, and update its image, with the old one coming back if the new one does not start
 - Update all servers each week by themselves, one after another
 - Follow updates while they run, and see afterwards what they changed

@@ -438,7 +438,7 @@ component WayPick inherits Rectangle {
 // What a list says when the search and Show leave nothing of it.
 export component NothingFits inherits Hint {
     in property <bool> here;
-    text: root.here ? "Nothing here fits the search and Show." : "Nothing fits. Clear the search, or pick All under Show.";
+    text: root.here ? "Nothing here fits what is picked above." : "Nothing fits. Clear the search, or pick All under Show.";
 }
 
 // A line of the bar at the bottom of a page.
@@ -524,7 +524,7 @@ export component Page inherits VerticalLayout {
         Text { text: root.title; font-size: 28px; font-weight: 600; color: Look.text; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; accessible-role: text; accessible-label: root.title; }
         if root.state-text != "": HorizontalLayout { horizontal-stretch: 0; padding-right: 18px; State { state: root.state; text: root.state-text; } }
         if root.finds: Mid { LineEdit { width: Look.window-width < 900px ? 150px : 200px; placeholder-text: "Search"; accessible-label: "Search"; text <=> root.find; edited => { root.found(); } } }
-        HorizontalLayout { horizontal-stretch: 0; spacing: 8px; for t in root.tools: Mid { Button { text: t; clicked => { root.tool(t); } } } }
+        if root.tools.length > 0: HorizontalLayout { horizontal-stretch: 0; spacing: 8px; for t in root.tools: Mid { Button { text: t; clicked => { root.tool(t); } } } }
     }
     if root.finds && root.ways.filters.length > 0: bar := HorizontalLayout {
         property <length> each: min(236px, (root.width - 56px - 2 * self.spacing) / 3);

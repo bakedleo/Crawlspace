@@ -396,7 +396,7 @@ component MachineList inherits Page {
     for g[i] in Machines.by-host ? [] : Machines.groups: VerticalLayout {
         spacing: 6px;
         if i > 0 || Machines.making != "" || Machines.unfinished.length > 0: Gap { }
-        if g.title != "" || Machines.selecting: Heading { text: g.title != "" ? g.title : "All Machines"; selecting: Machines.selecting; picked: g.picked; can-pick: g.can-pick; pick(on) => { Machines.pick-group(g.title, on); } }
+        if g.title != "": Heading { text: g.title; selecting: Machines.selecting; picked: g.picked; can-pick: g.can-pick; pick(on) => { Machines.pick-group(g.title, on); } }
         for m in g.machines: MachineCard { host: m.host; whole: m.whole; own: m.host == "own"; placed: true; m: m; asked <=> root.asked; }
     }
     if !Machines.by-host && Machines.groups.length == 0 && Machines.hosts.length > 0: NothingFits { }

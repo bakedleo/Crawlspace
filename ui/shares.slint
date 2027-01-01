@@ -330,7 +330,7 @@ export component SharesPage inherits Rectangle {
         for g[i] in Shares.by-nas ? [] : Shares.groups: VerticalLayout {
             spacing: 6px;
             if i > 0: Gap { }
-            if g.title != "" || Shares.selecting: Heading { text: g.title != "" ? g.title : "All Datasets"; selecting: Shares.selecting; picked: g.picked; can-pick: g.can-pick; pick(on) => { Shares.pick-group(g.title, on); } }
+            if g.title != "": Heading { text: g.title; selecting: Shares.selecting; picked: g.picked; can-pick: g.can-pick; pick(on) => { Shares.pick-group(g.title, on); } }
             for d in g.datasets: DatasetCard { d: d; }
         }
         if !Shares.by-nas && Shares.groups.length == 0 && Shares.rows.length > 0: NothingFits { }

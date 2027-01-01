@@ -1,14 +1,14 @@
 // What runs on the servers that Ubuntu did not bring: on the page of its server, and of all of them on
 // a page of the menu.
 import { Button } from "std-widgets.slint";
-import { Look, Ic, Gap, Mid, AskRow, EmptyCard, Heading, ListWays } from "shared.slint";
+import { Look, Ic, Gap, Mid, RowCard, BulkRow, EmptyCard, Heading, ListWays } from "shared.slint";
 
 // first, second: what its buttons do, "Start", "Restart", "Stop" or ""
-export struct AppRow { id: string, container: bool, name: string, about: string, state: int, state-text: string, first: string, second: string, web: bool, ready: bool,
+export struct AppRow { id: string, container: bool, name: string, about: string, state: int, state-text: string, first: string, second: string, web: bool, ready: bool, picked: bool,
     // where it runs: user@host, the name of the server, and the connection with its number
     at: string, on: string, host: string, vmid: int }
 // Those below one heading. title: "" while the list is not grouped
-export struct AppGroup { title: string, apps: [AppRow] }
+export struct AppGroup { title: string, apps: [AppRow], picked: bool, can-pick: bool }
 // A server that did not say which apps it has. key: for its page
 export struct AwayRow { key: string, name: string, about: string, bad: bool }
 
@@ -31,29 +31,47 @@ export global Apps {
     callback searched();
     callback look-all();
     callback machine(string);
+    // several at once
+    in property <bool> selecting;
+    in property <string> selected;
+    in property <[BulkRow]> bulk;
+    callback select(bool);
+    callback select-all();
+    // all below one heading
+    callback pick-group(string, bool);
+    // user@host, whether it is a container, its id
+    callback pick(string, bool, string, bool);
+    callback start-bulk(string);
 }
 
-export component AppCard inherits AskRow {
+export component AppCard inherits RowCard {
     in property <AppRow> a;
     // it is in the list of all servers
     in property <bool> all;
-    spoken: root.all ? root.a.name + " on " + root.a.on : root.a.name;
-    icon: root.a.container ? Ic.storage : Ic.desktop;
-    name: root.a.name;
-    about: root.a.about;
-    state: root.a.state;
-    state-text: root.a.state-text;
+    property <string> spoken: root.all ? root.a.name + " on " + root.a.on : root.a.name;
     // (in a small window its name needs the room, and its web page is a button on its page, too)
     property <bool> small: Look.window-width < 900px;
-    buttons: root.small ? 150px : 236px;
+    property <bool> alone: root.a.first != "Start" && root.a.first != "Restart" && root.a.second == "";
+    icon: root.a.container ? Ic.storage : Ic.desktop;
+    title: root.a.name;
+    sub: root.a.about;
+    state: root.a.state;
+    state-text: root.a.state-text;
     opens: true;
     open => { Apps.open(root.a.host, root.a.vmid, root.a.container, root.a.id); }
-    action: root.a.first;
-    ready: root.a.ready;
-    act => { Apps.act(root.a.host, root.a.vmid, root.a.container, root.a.id, root.a.first); }
-    other: root.a.second;
-    other-act => { Apps.act(root.a.host, root.a.vmid, root.a.container, root.a.id, root.a.second); }
-    if root.a.web && !root.small: Mid { Button { text: "Open"; accessible-label: "Open the Web Page of " + root.spoken; clicked => { Apps.web(root.a.host, root.a.vmid, root.a.container, root.a.id); } } }
+    selecting: root.all && Apps.selecting;
+    picked: root.a.picked;
+    can-pick: !root.alone;
+    pick(on) => { Apps.pick(root.a.at, root.a.container, root.a.id, on); }
+    // Each button has its own place, also when one is not there, so that they are below each other.
+    buttons: root.selecting ? 0px : root.small ? 136px : 204px;
+    if !root.selecting: Rectangle {
+        width: root.small ? 136px : 204px;
+        horizontal-stretch: 0;
+        if root.a.first != "": Button { x: 0px; width: root.alone ? 136px : 72px; text: root.a.first; accessible-label: root.a.first + " " + root.spoken; enabled: root.a.ready; clicked => { Apps.act(root.a.host, root.a.vmid, root.a.container, root.a.id, root.a.first); } }
+        if root.a.second != "": Button { x: 80px; width: 56px; text: root.a.second; accessible-label: root.a.second + " " + root.spoken; enabled: root.a.ready; clicked => { Apps.act(root.a.host, root.a.vmid, root.a.container, root.a.id, root.a.second); } }
+        if root.a.web && !root.small: Button { x: 144px; width: 60px; text: "Open"; accessible-label: "Open the Web Page of " + root.spoken; clicked => { Apps.web(root.a.host, root.a.vmid, root.a.container, root.a.id); } }
+    }
 }
 
 export component AppList inherits VerticalLayout {

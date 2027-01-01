@@ -364,6 +364,11 @@ pub fn machines_in_view(m: &Machines) -> Vec<MachineRow> {
     all
 }
 
+/// It can be started or stopped. One that was removed can only be installed again.
+pub fn can_pick_app(r: &AppRow) -> bool {
+    ["Start", "Restart"].contains(&r.first.as_str())
+}
+
 /// The apps of all servers, as far as the search and Show leave them.
 pub fn apps(g: &Apps, all: Vec<AppRow>, o: &mut Order) {
     let find = g.get_find();
@@ -404,7 +409,11 @@ pub fn apps(g: &Apps, all: Vec<AppRow>, o: &mut Order) {
         }
     };
     let rows = all.iter().map(one).collect();
-    let group = |g: crawlspace::core::arrange::Group| AppGroup { title: g.title.into(), apps: ModelRc::new(VecModel::from(g.rows.into_iter().map(|i| all[i].clone()).collect::<Vec<_>>())) };
+    let group = |g: crawlspace::core::arrange::Group| {
+        let rows: Vec<AppRow> = g.rows.into_iter().map(|i| all[i].clone()).collect();
+        let (picked, can_pick) = (all_picked(rows.iter().filter(|r| can_pick_app(r)).map(|r| r.picked)), rows.iter().any(can_pick_app));
+        AppGroup { title: g.title.into(), picked, can_pick, apps: ModelRc::new(VecModel::from(rows)) }
+    };
     let keep = |was: &AppGroup, new: AppGroup| AppGroup { apps: renew(&was.apps, new.apps.iter().collect(), |a, b| a.at == b.at && a.id == b.id && a.container == b.container, |_, r| r).unwrap_or(was.apps.clone()), ..new };
     if let Some(all) = renew(&g.get_groups(), o.place(rows).into_iter().map(group).collect(), |a, b| a.title == b.title, keep) {
         g.set_groups(all);
