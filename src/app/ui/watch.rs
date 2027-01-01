@@ -254,7 +254,13 @@ impl App {
         // (a pool that is full is red in its own line already)
         let pools: Vec<String> = self.nas.readings().flat_map(|(a, r)| r.space.iter().map(move |s| format!("space {} {}", short(a), s.name))).collect();
         let told = |i: &&Item| i.state == Is::Bad && !pools.contains(&i.key) && (self.demo || self.settings.warned.contains(&i.key));
-        let rows: Vec<WarnRow> = now.iter().filter(told).map(|i| WarnRow { title: i.title.as_str().into(), text: i.text.as_str().into(), key: i.key.as_str().into(), opens: i.place != Place::Nowhere }).collect();
+        let mut rows: Vec<WarnRow> = now.iter().filter(told).map(|i| WarnRow { title: i.title.as_str().into(), text: i.text.as_str().into(), key: i.key.as_str().into(), opens: i.place != Place::Nowhere }).collect();
+        // (the machines are what the panel is for: the overview has room for all of them)
+        if rows.len() > 3 {
+            let more = rows.len() - 2;
+            rows.truncate(2);
+            rows.push(WarnRow { title: format!("{more} More Warnings").into(), text: "The overview has all of them".into(), key: SharedString::new(), opens: true });
+        }
         if let Some(all) = view::renew(&g.get_warnings(), rows, |a, b| a.key == b.key, |_, r| r) {
             g.set_warnings(all);
         }

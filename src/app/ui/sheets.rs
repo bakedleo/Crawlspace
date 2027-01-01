@@ -1312,7 +1312,9 @@ impl App {
         }
         if self.demo {
             let d = self.apps_of(target).and_then(|a| a.iter().find(|a| a.kind == *kind && a.id == *id)).map(crawlspace::core::apps::demo_details);
-            self.sheets.details = d;
+            // (what was updated here stays so)
+            let updated = self.sheets.history.events.iter().any(|e| e.title.starts_with(&format!("Updated {id} on ")));
+            self.sheets.details = d.map(|d| if updated { Details { newer: Some(false), made: chrono::Utc::now().timestamp(), ..d } } else { d });
             return self.show_sheets();
         }
         let Some(s) = self.servers().into_iter().find(|s| s.target == *target) else { return };
