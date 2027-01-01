@@ -393,7 +393,7 @@ impl App {
                 id: "tank/backups/truenas-archive".into(),
                 path: "/mnt/tank/backups/truenas-archive".into(),
                 used: 1434 << 30,
-                task: Some(crawlspace::core::copies::Task { id: 1, source: "tank/archive".into(), host: "truenas.home.arpa".into(), days: 30, hour: 2, went: crawlspace::core::copies::Went::Good, at: Some(chrono::Local::now().timestamp_millis() - 3_600_000), why: String::new(), whole: true }),
+                task: Some(crawlspace::core::copies::Task { id: 1, source: "tank/archive".into(), host: "truenas.home.arpa".into(), days: 30, hour: 2, went: crawlspace::core::copies::Went::Good, at: Some(chrono::Local::now().timestamp_millis() - 3_600_000), whole: true, ..Default::default() }),
             };
             let two = Read { copies: vec![copy], datasets: vec![Dataset { id: "tank/backup".into(), path: "/mnt/tank/backup".into(), used: 900 << 30, ..Default::default() }], space: vec![crawlspace::core::watch::Space { name: "tank".into(), used: 3110 << 30, total: 3725 << 30 }], smb: vec![], nfs: vec![found(1, "192.168.1.21"), found(2, "web.home.arpa")], ..shares::demo() };
             let one = One { client: Arc::new(Nas::new("truenas-2.home.arpa", shares::ADMIN, Secret::Key(String::new()), Arc::default())), pins: Arc::default(), reading: Some(two), problem: String::new(), busy: false, can_ask: true };
@@ -446,7 +446,11 @@ impl App {
     }
 
     pub fn show_nas(&self) {
-        let Some(w) = self.main.as_ref().filter(|w| matches!(w.get_page(), 2 | 7)) else { return };
+        let Some(w) = self.main.as_ref().filter(|w| matches!(w.get_page(), 2 | 7 | 12)) else { return };
+        if w.get_page() == 12 {
+            self.show_copy();
+            return self.show_sheets();
+        }
         let key = sys::public_key().and_then(|k| std::fs::read_to_string(k).ok()).unwrap_or_default();
         let rows = self
             .nas

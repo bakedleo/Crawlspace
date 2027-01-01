@@ -255,6 +255,8 @@ export component RowCard inherits Card {
     in property <bool> selecting;
     in property <bool> picked;
     in property <bool> can-pick: true;
+    // how much is done of something that is going on, from 0 to 1. Below 0 there is no bar
+    in property <float> part: -1;
     callback pick(bool);
     callback open();
     min-height: 62px;
@@ -272,6 +274,15 @@ export component RowCard inherits Card {
             if (e.text == " " || e.text == "\n") { root.open(); return accept; }
             return reject;
         }
+    }
+    if root.part >= 0: Rectangle {
+        x: 18px;
+        y: root.height - 5px;
+        width: root.width - 36px;
+        height: 3px;
+        border-radius: 1.5px;
+        background: Look.line;
+        Rectangle { x: 0; width: parent.width * clamp(root.part, 0, 1); height: 3px; border-radius: 1.5px; background: Look.accent; }
     }
     ta := TouchArea { enabled: root.selecting ? root.can-pick : root.opens; clicked => { if (root.selecting) { root.pick(!root.picked); } else { root.open(); } } }
     HorizontalLayout {

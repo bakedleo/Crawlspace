@@ -17,6 +17,7 @@ A Windows tray app that looks after the virtual machines on your Proxmox servers
 - Install an app with a new Ubuntu machine, in Docker: Jellyfin, Sonarr, Radarr, Prowlarr, Lidarr, SABnzbd, Uptime Kuma, or Docker alone
 - Change the processors, memory and disks of a machine, its number, and the host that it runs on
 - Take snapshots and go back to them, and back up a machine now or each night to a storage for backups
+- See all backups on one page, of machines and of datasets: when the last one was, what runs now and how far it is. Stop one that runs
 - Renew old Secure Boot certificates
 - Install the updates of a Proxmox host
 - Set the IP address and DNS name of a machine in UniFi, and delete a machine with its entry there
@@ -64,7 +65,7 @@ Creating Ubuntu machines also needs a storage that may hold system images: on th
 ## How it keeps secrets
 
 - The token is encrypted for your Windows account, and never written to the log.
-- Processor affinity, a nightly backup and the updates of the host are things that Proxmox lets only root change. The command therefore also adds an SSH key of the app to the server, which can start one small script and nothing else. The script sets affinity, plans the nightly backup of a machine, and lists and installs the updates of the host. The key's file is in `%AppData%\Crawlspace`.
+- Processor affinity, a nightly backup and the updates of the host are things that Proxmox lets only root change. The command therefore also adds an SSH key of the app to the server, which can start one small script and nothing else. The script sets affinity, plans the nightly backup of a machine, stops a backup, unlocks a machine that a stopped backup has left locked, and lists and installs the updates of the host. The key's file is in `%AppData%\Crawlspace`.
 - Crawlspace connects by DNS name and never by IP address. It makes the DNS name from the machine's name in Proxmox, by the pattern on the General page, and checks that the name leads to the machine. You can type another name for each machine, on its Network page.
 - UniFi is optional. With a local admin of the gateway, Crawlspace reserves the address of a new machine and adds its DNS name. This uses the API of UniFi's own web page, which Ubiquiti does not support for others. The app adds entries, and never changes one that somebody filled in. It deletes one only together with its machine, found by the MAC address, or when you pick it in the list of entries that are left over. On the Network page of a machine you change the entry of a machine that exists. A name that another device has is only moved after you say yes. The password is encrypted for your Windows account.
 - You can import a private key of your own. It is kept in your `.ssh` folder under a new name, readable only by your Windows account, and nothing that is there is overwritten. With a passphrase it is kept without it, because Crawlspace signs in by itself.
@@ -72,7 +73,7 @@ Creating Ubuntu machines also needs a storage that may hold system images: on th
 - A server's certificate is remembered at first contact. If it changes, the app stops and says so.
 - Your TrueNAS password is used once, to make an API key on the TrueNAS. Crawlspace keeps only the key, encrypted for your Windows account, and deletes it on the TrueNAS when you remove the connection.
 - Only the servers that you pick can connect to an NFS share, by their DNS names. TrueNAS looks up these names when a share changes. A dataset gets two shares when some servers may change files and others only read. You can open one to a whole network instead.
-- For a backup, the TrueNAS with the copy signs in to the other one by SSH, with a key that is made there and stays there. It signs in as the user that Crawlspace uses, who may then run `zfs`, and nothing else, with sudo and no password. The backups go on without this PC.
+- For a backup, the TrueNAS with the copy signs in to the other one by SSH, with a key that is made there and stays there. It signs in as the user that Crawlspace uses, who may then run `zfs`, and nothing else, with sudo and no password. The backups go on without this PC. TrueNAS can’t stop a copy that runs, so for a stop Crawlspace makes a cron job that is turned off, starts it once to end the `zfs recv` of that copy, and deletes it again.
 - Remote Desktop is Windows' own program. It asks for the password and can remember it; Crawlspace never sees it.
 - The app never sees the password of a server. When it puts a key there, you type the password into `ssh` and `sudo` themselves.
 

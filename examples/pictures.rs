@@ -90,6 +90,7 @@ fn copies(w: &MainWindow, name: &str) {
     let one = |id: &str, gb: u64, task| Copy { id: format!("tank/backups/truenas-{id}"), path: format!("/mnt/tank/backups/truenas-{id}"), used: gb << 30, task };
     let task = |id: &str, went, why: &str| Some(Task { source: format!("tank/{id}"), host: "truenas.home.arpa".into(), days: 30, hour: 2, went, at: at(1), why: why.into(), whole: true, ..Default::default() });
     let photos = one("photos", 640, task("photos", Went::Good, ""));
+    let running = || task("photos", Went::Running, "").map(|t| Task { moved: crawlspace::core::copies::Moved { percent: Some(37), sent: 18 << 30, total: 48 << 30 }, ..t });
     let g = w.global::<Shares>();
     let c = w.global::<Copies>();
     match name {
@@ -106,7 +107,10 @@ fn copies(w: &MainWindow, name: &str) {
             c.set_places(view::strings(["truenas-2.home.arpa: tank, 1.4 TB free"].into_iter()));
             c.set_warning("Both TrueNAS servers are virtual machines on pve. This copy helps when a file or a pool is lost, but not when that host is.".into());
         }
-        "shares-copy" => {
+        "shares-copy" | "backups-copy" => {
+            let photos = if name == "backups-copy" { one("photos", 640, running()) } else { photos };
+            c.set_running(name == "backups-copy");
+            c.set_part(0.37);
             c.set_opened("truenas-2.home.arpa/tank/backups/truenas-photos".into());
             c.set_row(view::copy_row("truenas-2.home.arpa", &photos));
             c.set_renewed(true);
@@ -140,7 +144,28 @@ fn sheets(w: &MainWindow, hosts: &[crawlspace::core::machines::Host], name: &str
     let weekly = Weekly { on: true, by_hand: vec!["alex@garage-pi".into()], done: [("alex@web".to_string(), crawlspace::core::weekly::Done { at: 1_798_500_000, text: "11 packages updated".into(), failed: false })].into(), ..Default::default() };
     // (on the page of the TrueNAS, its drive with errors is dismissed)
     let quiet: Vec<_> = watch::health("truenas", &nas.health, &[], &Default::default()).into_iter().map(|i| (i, chrono::Utc::now().timestamp() - 600)).collect();
+    let board = crawlspace::core::backups::demo("attic", chrono::Utc::now().timestamp());
     let (of, s) = match name {
+        "backups" | "backups-small" => {
+            use crawlspace::core::backups::{self as b, Host};
+            use crawlspace::core::copies::{Copy, Moved, Task, Went};
+            let at = Some(chrono::Local::now().timestamp_millis() - 7 * 3_600_000);
+            let copy = |id: &str, gb: u64, went, moved| Copy { id: format!("tank/backups/truenas-{id}"), path: "/mnt/x".into(), used: gb << 30, task: Some(Task { source: format!("tank/{id}"), host: "truenas.home.arpa".into(), days: 30, hour: 2, went, at, whole: true, moved, ..Default::default() }) };
+            let (one, two) = (copy("archive", 1434, Went::Good, Moved::default()), copy("photos", 640, Went::Running, Moved { percent: Some(37), sent: 18 << 30, total: 48 << 30 }));
+            let other = b::demo("basement", chrono::Utc::now().timestamp());
+            let all = [Host { id: "attic", name: "Attic", machines: &hosts[0].reading.machines, board: Some(Ok(&board)) }, Host { id: "basement", name: "Basement", machines: &hosts[1].reading.machines, board: Some(Ok(&other)) }];
+            let s = b::page(&b::Page { hosts: &all, nas: 2, reading: false, copies: &[("truenas-2.home.arpa", "truenas-2", &one), ("truenas-2.home.arpa", "truenas-2", &two)], more: true, starting: &[], stopping: &[], stopped: &[], now: chrono::Local::now() });
+            return g.set_backups(view::sheet(&g.get_backups(), &s, ""));
+        }
+        "backups-add" => {
+            let all: Vec<_> = nas.datasets.iter().filter(|d| d.is_ours()).map(|d| (d.id.clone(), d.name().to_string(), format!("{} on truenas, {}", d.id, crawlspace::core::machines::size(d.used)))).collect();
+            ("Backups", crawlspace::core::backups::pick(&all))
+        }
+        "backups-machine" => {
+            let run = board.runs.first().map(|r| crawlspace::core::backups::run_line("attic", r, Some("Backing Up"), false));
+            let page = pages::kept(&Kept { look: &look, naming: None, storage: 0, can_plan: true, running: run, busy: None });
+            ("Backups", crawlspace::core::sheet::Sheet { title: "Backups of media-server".into(), ..page })
+        }
         "overview" | "overview-dismissed" | "sheet-dismissed" => {
             let place = || watch::Place::Connections;
             let drive = watch::space(watch::Kind::Drive, "web", &watch::Space { name: "/".into(), used: 29 << 30, total: 32 << 30 }, &Default::default()).unwrap().at(place());
@@ -159,7 +184,7 @@ fn sheets(w: &MainWindow, hosts: &[crawlspace::core::machines::Host], name: &str
         "sheet-disk" => ("Hardware", pages::disk(&look, "scsi0", (2, 1), true, None)),
         "sheet-number" => ("Hardware", pages::number(&look, 101, "110", Some(true), None)),
         "sheet-host" => ("Hardware", pages::move_to(&look, "attic", (0, 0), None)),
-        "sheet-snapshots" => ("media-server", pages::kept(&Kept { look: &look, naming: Some("before-cleanup"), storage: 0, can_plan: true, busy: None })),
+        "sheet-snapshots" => ("media-server", pages::kept(&Kept { look: &look, naming: Some("before-cleanup"), storage: 0, can_plan: true, running: None, busy: None })),
         "sheet-app" => ("media-server", pages::app(&OneApp { app: photos, details: Some(&apps::demo_details(photos)), host: "media-server.home.arpa", server: "media-server", shares: &[("/mnt/videos".into(), "truenas.home.arpa:/mnt/tank/videos".into(), true)], group: &[list.iter().find(|a| a.id == "photos-database").unwrap()], follow: false, copied: false, busy: None })),
         "sheet-truenas" => ("Shares", pages::nas("truenas.home.arpa", &nas, &[("sda", 34), ("sdb", 35), ("sdc", 34), ("sdd", 41)].into_iter().map(|(n, t)| (n.to_string(), t)).collect(), 80, true, &[], &quiet)),
         "sheet-older" => ("photos", pages::older(678 << 30, 38 << 30, Some(&health::demo_versions("tank/photos")), true, 30, false, &pages::Nights { days: Some(14), backup: None, busy: false })),
@@ -541,6 +566,9 @@ fn main() {
     // for a PC without Windows' fonts
     let icon_font = std::env::var("CRAWLSPACE_ICON_FONT").unwrap_or("Segoe Fluent Icons".into());
 
+    // only those with this in their name
+    let only = std::env::var("CRAWLSPACE_ONLY").ok();
+
     let mut hosts = demo();
     hosts[1].set_note(101, Some(Progress::Busy(Action::Restart)));
     let mut nameless = demo();
@@ -624,6 +652,11 @@ fn main() {
             ("shares-copy", 7, &hosts, "", 0, 1040, 700),
             ("shares-copies", 7, &hosts, "", 0, 1040, 760),
             ("shares-none", 7, &hosts, "", 0, 1040, 480),
+            ("backups", 12, &hosts, "", 0, 1040, 1130),
+            ("backups-small", 12, &hosts, "", 0, 780, 520),
+            ("backups-copy", 12, &hosts, "", 0, 1040, 760),
+            ("backups-add", 12, &hosts, "", 0, 1040, 600),
+            ("backups-machine", 12, &hosts, "", 0, 1040, 900),
             ("people", 8, &hosts, "", 0, 1040, 900),
             ("people-add", 8, &hosts, "", 0, 1040, 760),
             ("people-person", 8, &hosts, "", 0, 1040, 760),
@@ -656,6 +689,9 @@ fn main() {
             ("making-done", 0, &hosts, "", 0, 1040, 900),
             ("making-done-no-affinity", 0, &hosts, "", 0, 1040, 1000),
         ] {
+            if only.as_ref().is_some_and(|o| !name.contains(o.as_str())) {
+                continue;
+            }
             let w = MainWindow::new().unwrap();
             w.global::<Look>().set_icon_font(icon_font.as_str().into());
             view::look(&w.global::<Look>(), &shot.palette(dark), &ICONS[0]);

@@ -318,7 +318,7 @@ pub fn connections(old: &ModelRc<ConnectionRow>, hosts: &[Host], new_certificate
             }
             if more(&now.id).2 {
                 todo += if todo.is_empty() { "" } else { " " };
-                todo += "Processor affinity is not set up yet.";
+                todo += "What needs root on the host is missing or from an older version.";
             }
             if todo.is_empty() && crawlspace::core::settings::is_ip(&h.address) {
                 todo = "It is saved with an IP address. Press Set Up and type its DNS name.".into();
@@ -371,7 +371,7 @@ pub fn copy_row(address: &str, c: &Copy) -> CopyRow {
         Went::Good => Dot::Good,
         Went::Running | Went::Waiting => Dot::Busy,
         Went::Bad => Dot::Problem,
-        Went::Off => Dot::Idle,
+        Went::Off | Went::Stopped => Dot::Idle,
     };
     CopyRow { key: format!("{address}/{}", c.id).into(), name: c.name().into(), details: details.into(), state: dot as i32, state_text: text.into() }
 }

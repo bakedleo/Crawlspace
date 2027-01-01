@@ -25,6 +25,7 @@ export global Sheets {
     in property <int> number;
     in property <SheetPage> now;
     in property <SheetPage> overview;
+    in property <SheetPage> backups;
     // on the page of a machine: how much it uses now, and its rows under More
     in property <[SheetLine]> live;
     in property <[SheetLine]> machine;
@@ -137,6 +138,7 @@ component LineView inherits VerticalLayout {
         opens: root.l.opens;
         ready: !root.l.off;
         buttons: root.l.room;
+        part: root.l.meters.length > 0 ? root.l.meters[0].part : -1;
         act => { Sheets.act(root.l.key, root.l.action); }
         other-act => { Sheets.act(root.l.key, root.l.other); }
         open => { Sheets.opened(root.l.key); }

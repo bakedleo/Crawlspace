@@ -1399,7 +1399,7 @@ impl Session {
         self.wait(job, Duration::from_secs(120)).await
     }
 
-    async fn wait(&mut self, job: Value, limit: Duration) -> Said<()> {
+    pub(super) async fn wait(&mut self, job: Value, limit: Duration) -> Said<()> {
         let start = std::time::Instant::now();
         while start.elapsed() < limit {
             let row = self.rows::<Row>("core.get_jobs", json!([[["id", "=", job]]])).await?.into_iter().next();

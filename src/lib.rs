@@ -4,6 +4,7 @@ pub mod core {
     pub mod accounts;
     pub mod appearance;
     pub mod apps;
+    pub mod backups;
     pub mod copies;
     pub mod create;
     pub mod hardware;
@@ -30,6 +31,7 @@ pub mod core {
 }
 
 pub mod net {
+    pub mod backups;
     pub mod copies;
     pub mod create;
     pub mod hardware;

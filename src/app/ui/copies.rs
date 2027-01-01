@@ -15,6 +15,10 @@ pub enum Click {
     Picked,
     Start,
     Now,
+    /// The one with this key, from the page Backups.
+    NowOf(String),
+    /// The one that is open, while it runs.
+    Halt,
     Save,
     Share(bool),
     Stop,
@@ -29,6 +33,7 @@ pub fn wire(w: &MainWindow) {
     g.on_picked(move || send(Click::Picked));
     g.on_start(move || send(Click::Start));
     g.on_now(move || send(Click::Now));
+    g.on_halt(move || send(Click::Halt));
     g.on_save(move || send(Click::Save));
     g.on_share(move |on| send(Click::Share(on)));
     g.on_stop(move || send(Click::Stop));
@@ -74,7 +79,10 @@ impl App {
 
     /// The TrueNAS and the copy that are open.
     fn opened(&self) -> Option<(String, Copy)> {
-        let key = self.main.as_ref()?.global::<Copies>().get_opened();
+        self.copy_at(&self.main.as_ref()?.global::<Copies>().get_opened())
+    }
+
+    pub(super) fn copy_at(&self, key: &str) -> Option<(String, Copy)> {
         let (on, id) = key.split_once('/')?;
         let c = self.nas.list.get(on)?.reading.as_ref()?.copies.iter().find(|c| c.id == id)?;
         Some((on.into(), c.clone()))
@@ -137,6 +145,8 @@ impl App {
         if let Some(t) = &c.task {
             g.set_host(t.host.as_str().into());
             g.set_running(t.went == Went::Running);
+            g.set_part(t.moved.percent.map_or(-1.0, |p| p as f32 / 100.0));
+            g.set_stopping(self.is_stopping(&on, &c.id));
             let (hour, days) = hour_and_days(&g);
             g.set_changed_times(hour != t.hour || keep(days) != keep(t.days));
         } else {
@@ -244,14 +254,29 @@ impl App {
                     Ok(String::new())
                 }));
             }
-            Click::Now | Click::Save | Click::Share(_) | Click::Stop | Click::Use => {
+            Click::Halt => {
+                if let Some((on, c)) = self.opened() {
+                    self.stop_copy(on, c);
+                }
+            }
+            Click::NowOf(_) if self.nas.is_busy() => self.say_sheet("Something else is done on the TrueNAS servers now. Try again in a moment.", true),
+            Click::NowOf(key) => {
+                if let Some((on, copy)) = self.copy_at(&key) {
+                    self.copy_now(on, copy);
+                }
+            }
+            Click::Now => {
+                if let Some((on, copy)) = self.opened() {
+                    self.copy_now(on, copy);
+                }
+            }
+            Click::Save | Click::Share(_) | Click::Stop | Click::Use => {
                 let Some((on, copy)) = self.opened() else { return };
                 let from = copy.task.as_ref().and_then(|t| self.origin(t)).map(|(a, _)| a.clone());
                 let away = copy.task.as_ref().map(|t| format!("{} is not connected.", t.host)).unwrap_or_default();
                 let shared = self.is_shared(&on, &copy);
                 let name = copy.name().to_string();
                 match c {
-                    Click::Now => self.two(from, on, String::new(), false, move |a, b| Box::pin(async move { work::run(a.as_ref().ok_or(away)?, &b, &copy).await.map(|()| String::new()) })),
                     Click::Save => self.two(from, on, String::new(), false, move |a, b| Box::pin(async move { work::change(a.as_ref().ok_or(away)?, &b, &copy, days, hour).await.map(|()| String::new()) })),
                     Click::Share(open) => self.two(None, on, String::new(), false, move |_, b| Box::pin(async move { work::share(&b, &copy, open).await.map(|()| String::new()) })),
                     Click::Stop => self.two(from, on, format!("{name} is not renewed any more. It stays as it is."), true, move |a, b| Box::pin(async move { work::stop(a.as_deref(), &b, &copy, shared).await })),
@@ -271,6 +296,18 @@ impl App {
                 }
             }
         }
+    }
+
+    fn copy_now(&mut self, on: String, copy: Copy) {
+        if self.demo {
+            return self.demo_copy(&on, &copy.id);
+        }
+        let from = copy.task.as_ref().and_then(|t| self.origin(t)).map(|(a, _)| a.clone());
+        let away = copy.task.as_ref().map(|t| format!("{} is not connected.", t.host)).unwrap_or_default();
+        if !self.nas.is_busy() {
+            self.backups.starting = Some(format!("copy {on}/{}", copy.id));
+        }
+        self.two(from, on, String::new(), false, move |a, b| Box::pin(async move { work::run(a.as_ref().ok_or(away)?, &b, &copy).await.map(|()| String::new()) }));
     }
 
     /// Work on the TrueNAS with a copy, and on the one that it comes from if that is connected.
@@ -300,6 +337,7 @@ impl App {
 
     pub fn copy_done(&mut self, why: Option<&str>, text: &str, ends: bool) {
         self.nas.copying = false;
+        self.backups.starting = None;
         let Some(w) = &self.main else { return };
         let g = w.global::<Copies>();
         g.set_message(why.unwrap_or_default().into());
@@ -310,8 +348,16 @@ impl App {
                 self.nas.close();
                 w.global::<Shares>().set_opened(SharedString::new());
             }
-            self.say_nas(text, false);
+            if self.on_backups() {
+                self.say_sheet(text, false);
+            } else {
+                self.say_nas(text, false);
+            }
+        } else if g.get_of().is_empty() && g.get_opened().is_empty() && self.on_backups() {
+            // (started from the list, which has no line for it)
+            self.say_sheet(why.unwrap_or_default(), true);
         }
+        self.look_at_backups();
         self.look_again();
     }
 

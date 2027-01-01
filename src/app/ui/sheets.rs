@@ -19,7 +19,7 @@ use crawlspace::net::ubuntu::{self, Job};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A machine: the connection and its number.
-type Who = (String, u32);
+pub type Who = (String, u32);
 
 /// A page above the one of the menu.
 #[derive(Debug, Clone, PartialEq)]
@@ -38,6 +38,8 @@ pub enum At {
     History,
     Dismissed,
     Node(String, String),
+    /// The datasets without a backup.
+    AddBackup,
 }
 
 /// What is done with a machine.
@@ -58,7 +60,7 @@ pub enum Task {
 }
 
 impl Task {
-    fn busy(&self) -> &'static str {
+    pub(super) fn busy(&self) -> &'static str {
         match self {
             Task::Save(_, true) => "Saving, and then it restarts…",
             Task::Save(..) => "Saving…",
@@ -116,13 +118,13 @@ struct Dropping {
 
 #[derive(Default)]
 pub struct State {
-    stack: Vec<At>,
+    pub(super) stack: Vec<At>,
     /// Another one for each page that opens.
     number: i32,
     looks: HashMap<Who, Result<Seen, String>>,
     asking: BTreeSet<Who>,
     /// What is done with a machine now, in words.
-    working: HashMap<Who, String>,
+    pub(super) working: HashMap<Who, String>,
     /// Secure Boot has the old certificates; true: it is Windows.
     old: BTreeMap<Who, bool>,
     /// The machines whose certificates are renewed one after another.
@@ -148,7 +150,7 @@ pub struct State {
     tidy_at: Option<Instant>,
     dropping: Option<Dropping>,
     nodes: HashMap<(String, String), Node>,
-    message: String,
+    pub(super) message: String,
     message_bad: bool,
     pub history: History,
     /// The servers that are updated by the weekly plan now.
@@ -235,7 +237,7 @@ fn short(address: &str) -> String {
 
 /// Asks the script that the command of the Connections page put on a Proxmox host. `line` gets
 /// each line as it comes.
-async fn root(address: String, ask: String, limit: u64, line: impl Fn(&str) + Send + 'static) -> Result<String, String> {
+pub(super) async fn root(address: String, ask: String, limit: u64, line: impl Fn(&str) + Send + 'static) -> Result<String, String> {
     let work = tokio::task::spawn_blocking(move || {
         let (file, _) = sys::affinity_key().map_err(|e| {
             log::error!("key for the host: {e}");
@@ -343,7 +345,7 @@ impl App {
         self.hosts.iter().find(|h| h.id == who.0)?.machine(who.1)
     }
 
-    fn name_of(&self, who: &Who) -> String {
+    pub(super) fn name_of(&self, who: &Who) -> String {
         self.machine_of(who).map_or(format!("VM {}", who.1), |m| m.name.clone())
     }
 
@@ -432,7 +434,7 @@ impl App {
         }
     }
 
-    fn close_sheets(&mut self) {
+    pub(super) fn close_sheets(&mut self) {
         if !self.sheets.stack.is_empty() {
             self.sheets.stack.clear();
             self.sheets.message.clear();
@@ -454,6 +456,7 @@ impl App {
             At::History => "What Crawlspace Did",
             At::Dismissed => "Dismissed Warnings",
             At::Node(..) => "Updates",
+            At::AddBackup => "Add a Dataset",
         }
     }
 
@@ -471,6 +474,7 @@ impl App {
         match w.get_page() {
             10 => "Overview".into(),
             11 => "Apps".into(),
+            12 => "Backups".into(),
             7 if self.nas.is_open() => w.global::<Shares>().get_title().into(),
             7 => "Shares".into(),
             _ => match self.opened_machine() {
@@ -487,7 +491,7 @@ impl App {
         if self.sheets.stack.is_empty() && !text.is_empty() {
             if self.main.as_ref().is_some_and(|w| w.get_page() == 7) {
                 self.say_nas(text, bad);
-            } else {
+            } else if !self.on_backups() {
                 self.notice(text, bad);
             }
         }
@@ -514,6 +518,11 @@ impl App {
         if w.get_page() == 10 {
             let now = self.overview();
             g.set_overview(view::sheet(&g.get_overview(), &now, ""));
+        }
+        if w.get_page() == 12 {
+            let here = self.sheets.stack.is_empty();
+            let page = view::sheet(&g.get_backups(), &self.backups_page(), "");
+            g.set_backups(crate::SheetPage { notice: if here { self.sheets.message.as_str() } else { "" }.into(), notice_bad: self.sheets.message_bad, ..page });
         }
         let of = self.opened_machine();
         let (live, more) = match of.as_ref().and_then(|who| Some((who, self.machine_of(who)?))) {
@@ -575,7 +584,12 @@ impl App {
                 At::Disk(_, slot) => pages::disk(look, slot, s.to, self.server_of(who).is_some(), busy(who)),
                 At::Number(_) => pages::number(look, who.1, &s.typed, s.free, busy(who)),
                 At::Host(_) => pages::move_to(look, &node, s.to, busy(who)),
-                _ => pages::kept(&pages::Kept { look, naming: s.naming.as_deref(), storage: s.storage, can_plan: self.demo || self.root.get(&who.0) == Some(&ssh::Root::All), busy: busy(who) }),
+                _ => {
+                    let can_plan = self.demo || self.root.get(&who.0).is_some_and(|r| *r >= ssh::Root::Nightly);
+                    let page = pages::kept(&pages::Kept { look, naming: s.naming.as_deref(), storage: s.storage, can_plan, running: self.running_line(who), busy: busy(who) });
+                    // (from the page Backups, nothing else says which machine it is)
+                    if self.on_backups() { Sheet { title: format!("Backups of {}", self.name_of(who)), ..page } } else { page }
+                }
             };
         }
         match at {
@@ -642,6 +656,7 @@ impl App {
             }
             At::History => pages::history(&s.history),
             At::Dismissed => pages::dismissed(&self.dismissed_items()),
+            At::AddBackup => self.add_page(),
             At::Node(conn, node) => {
                 let none = Node::default();
                 let n = s.nodes.get(&(conn.clone(), node.clone())).unwrap_or(&none);
@@ -702,6 +717,7 @@ impl App {
 
     pub fn on_sheet_click(&mut self, c: Click) {
         let at = self.sheets.stack.last().cloned();
+        let Some(c) = self.backups_click(at.as_ref(), c) else { return };
         match c {
             Click::Back => self.back(),
             Click::Close(number) => {
@@ -718,7 +734,7 @@ impl App {
                 self.show_nas();
             }
             Click::Warning(key) => {
-                let page = if self.items().iter().any(|i| i.key == key && matches!(i.place, Spot::Nas(_) | Spot::Copy(_))) { 7 } else { 10 };
+                let page = match self.items().iter().find(|i| i.key == key).map(|i| &i.place) { Some(Spot::Nas(_)) => 7, Some(Spot::Copy(_)) => 12, _ => 10 };
                 self.open_main(page);
                 if !self.main.as_ref().is_some_and(|w| w.global::<Nav>().get_asking()) {
                     self.close_sheets();
@@ -762,7 +778,7 @@ impl App {
             Spot::Nas(a) => self.open_sheet(At::Nas(a)),
             Spot::Machine(key) => self.show_machine(key),
             Spot::Copy(key) => {
-                self.open_main(7);
+                self.open_main(12);
                 self.on_copy_click(copies::Click::Open(key));
             }
             Spot::App(key, container, id) => {
@@ -1107,7 +1123,7 @@ impl App {
         self.sheets.working.contains_key(&(id.to_string(), vmid))
     }
 
-    fn start_task(&mut self, who: &Who, t: Task) {
+    pub(super) fn start_task(&mut self, who: &Who, t: Task) {
         if self.sheets.working.contains_key(who) || self.machine_of(who).is_none() || self.server_of(who).is_some_and(|s| self.care.get(&s.target).is_some_and(|c| c.is_busy())) {
             return self.say_sheet("Something else is done with this machine now. Try again when that has ended.", true);
         }
@@ -1133,6 +1149,14 @@ impl App {
     fn task_done(&mut self, who: Who, t: Task, r: Result<String, String>) {
         let name = self.name_of(&who);
         self.sheets.working.remove(&who);
+        if let Task::BackUp(_) = t {
+            self.look_at_backups();
+            // (what the user stopped is no failure, and the stop says by itself how it went)
+            if self.was_stopped(&who) && r.is_err() {
+                self.look_at(&who);
+                return self.show_state();
+            }
+        }
         let (about, title) = t.did(&name);
         self.record(about, title, match &r { Ok(note) => note.clone(), Err(why) => why.clone() }, r.is_err());
         if let Some(run) = self.runs.get(&who.0) {
@@ -1586,7 +1610,7 @@ impl App {
     // ------------------------------------------------------------ the hosts
 
     /// Where SSH reaches a host of Proxmox: its name, or its address when DNS has no name.
-    fn node_address(&self, conn: &str, node: &str) -> Option<String> {
+    pub(super) fn node_address(&self, conn: &str, node: &str) -> Option<String> {
         let h = self.hosts.iter().find(|h| h.id == conn)?;
         h.ssh_name(node).or_else(|| h.reading.nodes.iter().find(|n| n.name == node)?.address.clone()).or_else(|| self.own.get(&format!("{conn}/{node}")).map(|a| a.to_string())).or_else(|| (h.reading.nodes.len() == 1).then(|| self.runs.get(conn).map(|r| r.client.address())).flatten())
     }
