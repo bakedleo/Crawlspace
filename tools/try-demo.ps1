@@ -230,11 +230,14 @@ try {
   }
   Part "right-click" {
     Press "Shares"
+    Fill "Search" "photos"       # (or it is below the edge of the small screen)
+    Gone "Open archive"
     RightClick "Open photos"
     Shot "11-menu"
     [System.Windows.Forms.SendKeys]::SendWait("{DOWN}{DOWN}{ENTER}")
     [void](Find "Older Versions of photos")
     Press "Back"
+    Fill "Search" ""
     Press "Machines"
     RightClick "Open media-server"
     Shot "11-menu-machine"
@@ -292,6 +295,7 @@ try {
     Press "Stop"
     [void](Find "The backup of home-assistant is stopped." 40)
     [void](Find "Nothing Is Running")
+    Gone "Running"                  # in the menu, too
     Shot "12-backups-stopped"
     Press "OK"
     Press "Back Up Now media-server"

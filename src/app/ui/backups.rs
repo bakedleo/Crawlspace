@@ -102,8 +102,8 @@ impl App {
 
     /// Something runs, as far as known: the menu says so.
     pub(super) fn backups_run(&self) -> bool {
-        let copies = || self.nas.readings().any(|(_, r)| r.copies.iter().any(|c| c.task.as_ref().is_some_and(|t| t.went == Went::Running)));
-        self.backups.boards.values().flatten().any(|b| !b.runs.is_empty()) || copies()
+        // (by what the page shows: two connections to one cluster both know a backup)
+        !self.backup_runs().is_empty()
     }
 
     /// Everything is asked again at the next tick.
