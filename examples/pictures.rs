@@ -550,6 +550,8 @@ fn main() {
     let more = crawlspace::core::machines::Node { name: "basement".into(), ..cluster[1].reading.nodes[0].clone() };
     cluster[0].reading.nodes.push(more);
     cluster[0].reading.id = "c1".into();
+    let way = |node: &str, used| crawlspace::core::machines::Way { address: format!("{node}.home.arpa"), node: node.into(), used, foreign: false };
+    cluster[0].reading.ways = vec![way("attic", true), way("basement", false)];
     cluster[1].reading = cluster[0].reading.clone();
 
     for dark in [false, true] {
@@ -591,7 +593,10 @@ fn main() {
             ("connections-empty", 2, &nobody, "", 0, 1040, 760),
             ("connections-small", 2, &hosts, "", 0, 780, 700),
             ("connections-add", 2, &hosts, "", 0, 1040, 760),
-            ("connections-edit", 2, &cluster, "", 0, 1040, 760),
+            ("connections-add-cluster", 2, &hosts, "", 0, 1040, 860),
+            ("connections-edit", 2, &cluster, "", 0, 1040, 860),
+            ("connections-edit-small", 2, &cluster, "", 0, 780, 700),
+            ("connections-edit-server", 2, &hosts, "", 0, 1040, 760),
             ("connections-replace", 2, &hosts, "", 0, 780, 760),
             ("connect-truenas", 2, &hosts, "", 0, 1040, 760),
             ("edit-truenas", 2, &hosts, "", 0, 1040, 600),
@@ -659,9 +664,15 @@ fn main() {
                 w.set_u_user("crawlspace".into());
             }
             w.set_c_address_was("pve1.home.arpa".into());
-            if ["connections-add", "connections-edit", "connections-replace"].contains(&name) {
-                w.set_c_form(if name == "connections-add" { 1 } else { 2 });
-                if name != "connections-add" {
+            if name.starts_with("connections-add") || name.starts_with("connections-edit") || name == "connections-replace" {
+                let adding = name.starts_with("connections-add");
+                w.set_c_form(if adding { 1 } else { 2 });
+                w.set_c_cluster(["connections-add-cluster", "connections-edit", "connections-edit-small"].contains(&name));
+                view::renew_hosts(&w, if adding { vec![Default::default(); 2] } else { view::host_lines(&[], Some(&hosts[0])) });
+                if !adding {
+                    w.set_c_nameless(view::nameless(&hosts[0]).into());
+                }
+                if !adding {
                     w.set_c_row(w.get_connections().row_data(0).unwrap());
                     w.set_c_name("Attic".into());
                     w.set_c_address("pve1.home.arpa".into());
@@ -859,6 +870,22 @@ mod tests {
     }
 
     /// A machine is open and a name half typed while the servers are read again.
+    #[test]
+    fn what_is_typed_in_the_list_of_hosts_stays() {
+        let _ = slint::platform::set_platform(Box::new(Paper(Instant::now())));
+        let w = MainWindow::new().unwrap();
+        let line = |address: &str, state| crate::HostLine { address: address.into(), was: address.into(), state, ..Default::default() };
+        let now = |w: &MainWindow| w.get_c_hosts().iter().map(|h| (h.address.to_string(), h.state)).collect::<Vec<_>>();
+        view::renew_hosts(&w, vec![line("a.lan", 0)]);
+        view::renew_hosts(&w, vec![line("a.lan", 0), line("b.lan", 0)]);
+        assert_eq!(now(&w), [("a.lan".into(), 0), ("b.lan".into(), 0)]);
+        // the user moves b up and types another name for a, while b goes off and c is found
+        w.set_c_hosts(slint::ModelRc::new(slint::VecModel::from(vec![line("b.lan", 0), crate::HostLine { was: "a.lan".into(), ..line("attic.lan", 0) }])));
+        w.set_c_hosts_changed(true);
+        view::renew_hosts(&w, vec![line("a.lan", 0), line("b.lan", 2), line("c.lan", 0)]);
+        assert_eq!(now(&w), [("b.lan".into(), 2), ("attic.lan".into(), 0)]);
+    }
+
     #[test]
     fn a_refresh_moves_nothing() {
         let _ = slint::platform::set_platform(Box::new(Paper(Instant::now())));

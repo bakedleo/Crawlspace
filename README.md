@@ -57,7 +57,7 @@ A Windows tray app that looks after the virtual machines on your Proxmox servers
 
 Every build on the [Actions page](https://github.com/bakedleo/Crawlspace/actions) has an installer in it. It is not signed; those of the releases will be. It installs for your Windows account, without administrator rights, and keeps the settings of a copy you used before. `Crawlspace.exe --demo` shows the app with made-up servers and saves nothing.
 
-To use it with your servers, open Connections and press Copy Command. The command makes a Proxmox user and a token with only the rights the app needs. It is written for Proxmox VE 9. A cluster needs the command and the connection only once: the app shows the machines of all its hosts, and goes on through another host when the connected one is off. After an update of the app, run it again if the app says that a right is missing.
+To use it with your servers, open Connections and press Copy Command. The command makes a Proxmox user and a token with only the rights the app needs. It is written for Proxmox VE 9. Press Add Server for one Proxmox host on its own, or Add Cluster for hosts that are joined in a cluster. A cluster needs the command and the connection only once: the app shows the machines of all its hosts. Put the hosts in order of preference there. The app uses the first one that answers, and goes back to one higher up when that is on again. After an update of the app, run it again if the app says that a right is missing.
 
 Creating Ubuntu machines also needs a storage that may hold system images: on the Proxmox web page, Datacenter > Storage, edit `local` and add Import to its content.
 
