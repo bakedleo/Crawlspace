@@ -9,6 +9,7 @@ slint::include_modules!();
 mod view;
 
 use crawlspace::core::appearance::palette;
+use crawlspace::core::arrange::{self, Order};
 use crawlspace::core::create::{demo_places, mac_of};
 use crawlspace::core::icon::{icon_style, ICONS};
 use crawlspace::core::pattern::Pattern;
@@ -95,7 +96,7 @@ fn copies(w: &MainWindow, name: &str) {
     match name {
         "shares-copies" => {
             let r = crawlspace::core::nas::Reading { datasets: vec![], copies: vec![one("archive", 1434, task("archive", Went::Bad, "Connection refused")), photos], ..crawlspace::core::nas::demo() };
-            let row = view::nas_row("truenas-2.home.arpa", Some(&r), "", false, "", |_, _| Default::default());
+            let row = view::nas_row("truenas-2.home.arpa", Some(&r), "", false, |_, _| Default::default());
             let first = g.get_rows().row_data(0).unwrap();
             g.set_rows(ModelRc::new(VecModel::from(vec![row, first])));
         }
@@ -175,12 +176,23 @@ fn known(h: &crawlspace::core::machines::Host, m: &crawlspace::core::machines::M
     }
 }
 
-/// The made-up Ubuntu server that is open, and one that is not on Proxmox.
+/// The list of machines, with one that is not on Proxmox.
+fn machines(m: &Machines, hosts: &[crawlspace::core::machines::Host], name: &str) {
+    let own = view::Known { target: "alex@garage-pi.home.arpa".into(), key: Some(KeyState::Works), system: "Ubuntu 24.04.3 LTS".into(), word: Some((1, "1 update".into())), updates: true, ..Default::default() };
+    let mut o = Order::new(&arrange::MACHINES);
+    match name {
+        "machines-grouped" | "machines-grouped-small" => o.pick(2, 1),
+        "machines-filtered" => o.pick(0, 3),
+        _ => {}
+    }
+    m.set_ways(view::ways(&o));
+    view::machines(m, hosts, known, vec![("garage-pi.home.arpa".into(), view::own_row(0, "garage-pi", "garage-pi.home.arpa", own))], &mut o);
+}
+
+/// The made-up Ubuntu server that is open.
 fn servers(w: &MainWindow, name: &str) {
     let g = w.global::<Servers>();
     let m = w.global::<Machines>();
-    let own = view::Known { target: "alex@garage-pi.home.arpa".into(), key: Some(KeyState::Works), system: "Ubuntu 24.04.3 LTS".into(), word: Some((1, "1 update".into())), ..Default::default() };
-    m.set_own(ModelRc::new(VecModel::from(vec![view::own_row(0, "garage-pi", "garage-pi.home.arpa", own)])));
     g.set_summary("13 Updates on 2 Servers".into());
     g.set_about_summary("3 of them for security. Checked 21:05".into());
     g.set_can_update_all(true);
@@ -216,7 +228,12 @@ fn servers(w: &MainWindow, name: &str) {
             (all[0].picked, all[1].picked) = (true, true);
         }
         all.push(AppRow { on: "web".into(), at: "web".into(), web: true, ..app(true, "uptime-kuma", "On web", 0, "Running") });
-        g.set_all(ModelRc::new(VecModel::from(all)));
+        let mut o = Order::new(&arrange::APPS);
+        if name == "apps-grouped" {
+            o.pick(2, 1);
+        }
+        g.set_ways(view::ways(&o));
+        view::apps(&g, all, &mut o);
         g.set_any(true);
         if name == "apps-select" {
             g.set_selecting(true);
@@ -288,7 +305,9 @@ fn people(g: &People, name: &str) {
     let all = accounts::demo();
     g.set_servers(2);
     g.set_ready(true);
-    view::people(g, &all);
+    let mut o = Order::new(&arrange::PEOPLE);
+    g.set_ways(view::ways(&o));
+    view::people(g, &all, &mut o);
     let members = view::members(&all);
     let with = |names: &[&str], kind| ModelRc::new(VecModel::from(names.iter().map(|n| PickRow { key: (*n).into(), name: (*n).into(), details: members(n).into(), kind, on: true, ..Default::default() }).collect::<Vec<_>>()));
     let form = |f, name: &str| {
@@ -357,8 +376,14 @@ fn about(d: &crawlspace::core::nas::Dataset, selecting: bool) -> view::About {
 fn truenas(g: &Shares, name: &str) {
     use crawlspace::core::nas::{changes, demo, Wish};
     let r = demo();
-    let row = view::nas_row("truenas.home.arpa", Some(&r), "", false, "", |_, d| about(d, name == "shares-select"));
-    view::nas(g, vec![NasRow { ssh: "Set Up SSH".into(), ..row }]);
+    let row = view::nas_row("truenas.home.arpa", Some(&r), "", false, |_, d| about(d, name == "shares-select"));
+    let mut o = Order::new(&arrange::SHARES);
+    if name == "shares-sorted" {
+        o.pick(1, 2);
+        o.pick(2, 1);
+    }
+    g.set_ways(view::ways(&o));
+    view::nas(g, vec![NasRow { ssh: "Set Up SSH".into(), ..row }], &mut o);
     let d = &r.datasets[2];
     let w = Wish { smb: true, nfs: true, writers: vec!["media-server.home.arpa".into()], owner: Some(("media".into(), "media".into())), ..Default::default() };
     let row = |(t, d): (String, String)| ChangeRow { title: t.into(), details: d.into() };
@@ -556,6 +581,9 @@ fn main() {
         for (name, page, hosts, opened, ask, width, height) in [
             ("machines", 0, &hosts, "", 0, 1040, 1000),
             ("machines-small", 0, &hosts, "", 0, 780, 480),
+            ("machines-grouped", 0, &hosts, "", 0, 1040, 1000),
+            ("machines-grouped-small", 0, &hosts, "", 0, 780, 480),
+            ("machines-filtered", 0, &hosts, "", 0, 1040, 760),
             ("machines-select", 0, &hosts, "", 0, 1040, 760),
             ("machines-problem", 0, &broken, "", 0, 1040, 760),
             ("machine", 0, &hosts, "attic/101", 0, 1040, 1600),
@@ -584,6 +612,7 @@ fn main() {
             ("standard-setup", 0, &hosts, "", 0, 1040, 760),
             ("ssh-key", 0, &hosts, "", 0, 1040, 760),
             ("apps", 11, &hosts, "", 0, 1040, 760),
+            ("apps-grouped", 11, &hosts, "", 0, 1040, 760),
             ("apps-select", 11, &hosts, "", 0, 1040, 760),
             ("apps-small", 11, &hosts, "", 0, 780, 480),
             ("connections", 2, &cluster, "", 0, 1040, 760),
@@ -601,6 +630,7 @@ fn main() {
             ("appearance", 4, &hosts, "", 0, 1040, 900),
             ("about", 5, &hosts, "", 0, 1040, 760),
             ("shares", 7, &hosts, "", 0, 1040, 760),
+            ("shares-sorted", 7, &hosts, "", 0, 1040, 1000),
             ("shares-open", 7, &hosts, "", 0, 1040, 1300),
             ("shares-open-small", 7, &hosts, "", 0, 780, 480),
             ("shares-add-people", 7, &hosts, "", 0, 1040, 760),
@@ -650,7 +680,7 @@ fn main() {
             w.global::<Look>().set_icon_font(icon_font.as_str().into());
             view::look(&w.global::<Look>(), &shot.palette(dark), &ICONS[0]);
             w.invoke_set_scheme(dark);
-            view::machines(&w.global::<Machines>(), hosts, known);
+            machines(&w.global::<Machines>(), hosts, name);
             let token = "crawlspace@pve!app-1a2b".to_string();
             w.set_connections(view::connections(&Default::default(), hosts, |id| id == "basement" && matches!(hosts[1].link, Link::Failed(_)), |id| (token.clone(), false, id == "attic")).unwrap_or_default());
             w.set_c_form(match name { "connect-truenas" => 3, "edit-truenas" => 4, "connect-unifi" => 5, "edit-unifi" => 6, _ => 0 });
@@ -763,7 +793,7 @@ fn main() {
             w.global::<Look>().set_icon_font(icon_font.as_str().into());
             view::look(&w.global::<Look>(), &shot.palette(dark), &ICONS[0]);
             w.invoke_set_scheme(dark);
-            view::machines(&w.global::<Machines>(), hosts, known);
+            view::machines(&w.global::<Machines>(), hosts, known, vec![], &mut Order::new(&arrange::MACHINES));
             w.set_asked(opened.into());
             if !hosts.is_empty() {
                 let g = w.global::<Watch>();
@@ -822,7 +852,7 @@ mod tests {
             hosts[0].reading.machines.push(crawlspace::core::machines::Machine { vmid: 900 + i, name: format!("zebra-{i:02}"), node: "pve".into(), ..Default::default() });
         }
         let w = MainWindow::new().unwrap();
-        view::machines(&w.global::<Machines>(), &hosts, known);
+        machines(&w.global::<Machines>(), &hosts, "");
         w.show().unwrap();
         let top = draw();
         let win = LAST.with(|l| l.borrow().clone().unwrap());
@@ -871,7 +901,7 @@ mod tests {
         hosts[1].reading = hosts[0].reading.clone();
         let w = MainWindow::new().unwrap();
         let m = w.global::<Machines>();
-        view::machines(&m, &hosts, known);
+        machines(&m, &hosts, "");
         w.set_opened("c1/101".into());
         w.global::<Servers>().set_inside(5);
         w.show().unwrap();
@@ -900,17 +930,79 @@ mod tests {
             let n = (0..now.len()).filter(far).count();
             assert!(n < 40, "{what}: {n} dots changed, in lines {:?}", differs(now, &typed));
         };
-        view::machines(&m, &hosts, known);
+        machines(&m, &hosts, "");
         same(&draw(), "the same again");
         // the first way to the cluster is lost for a moment, and the second one takes over
         hosts[0].link = Link::Failed("No answer.".into());
-        view::machines(&m, &hosts, known);
+        machines(&m, &hosts, "");
         assert_eq!(m.get_hosts().row_data(0).unwrap().id, "basement");
         same(&draw(), "the other host answers");
         // a new machine is no matter of this page
         hosts[1].reading.machines.push(crawlspace::core::machines::Machine { vmid: 900, name: "zebra".into(), node: "pve".into(), ..Default::default() });
-        view::machines(&m, &hosts, known);
+        machines(&m, &hosts, "");
         same(&draw(), "a new machine");
+    }
+
+    /// A list that is filtered and sorted stays as it is while its machines change.
+    #[test]
+    fn rows_stay_while_the_user_works_with_them() {
+        let _ = slint::platform::set_platform(Box::new(Paper(Instant::now())));
+        let w = MainWindow::new().unwrap();
+        let m = w.global::<Machines>();
+        let mut hosts = demo();
+        let mut o = Order::new(&arrange::MACHINES);
+        let plain = |_: &crawlspace::core::machines::Host, _: &crawlspace::core::machines::Machine| view::Known::default();
+        let own = || vec![("pi.home.arpa".to_string(), view::own_row(0, "pi", "pi.home.arpa", view::Known { word: Some((1, "1 update".into())), updates: true, ..Default::default() }))];
+        let names = |hosts: &[crawlspace::core::machines::Host], o: &mut Order| {
+            view::machines(&m, hosts, plain, own(), o);
+            view::machines_in_view(&m).iter().map(|r| r.name.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&hosts, &mut o), ["desk", "home-assistant", "media-server", "test-bench", "files", "web", "pi"]);
+        o.pick(0, 1);
+        o.pick(1, 2);
+        assert_eq!(names(&hosts, &mut o), ["desk", "media-server", "home-assistant", "files", "web", "pi"]);
+        o.pick(2, 1);
+        let running = ["pi", "desk", "media-server", "files", "home-assistant", "web"];
+        assert_eq!(names(&hosts, &mut o), running);
+        // one that is shut down keeps its place, until the user comes back to the page
+        hosts[0].reading.machines[0].running = false;
+        assert_eq!(names(&hosts, &mut o), running);
+        o.again();
+        assert_eq!(names(&hosts, &mut o).len(), 5);
+        m.set_find("PI.home".into());
+        assert_eq!(names(&hosts, &mut o), ["pi"]);
+        // and every machine still has its page
+        assert_eq!(m.get_hosts().iter().map(|h| h.machines.row_count()).sum::<usize>(), 6);
+        m.set_find("".into());
+        o.pick(0, 4);
+        assert_eq!(names(&hosts, &mut o), ["pi"]);
+    }
+
+    #[test]
+    fn datasets_below_other_headings() {
+        let _ = slint::platform::set_platform(Box::new(Paper(Instant::now())));
+        let w = MainWindow::new().unwrap();
+        let g = w.global::<Shares>();
+        let r = crawlspace::core::nas::demo();
+        let mut o = Order::new(&arrange::SHARES);
+        let show = |o: &mut Order| {
+            let rows = ["one.lan", "two.lan"].map(|a| view::nas_row(a, Some(&r), "", false, |_, _| Default::default())).to_vec();
+            view::nas(&g, rows, o);
+            view::datasets_in_view(&g)
+        };
+        let all = show(&mut o).len();
+        assert_eq!(all, 2 * r.datasets.len());
+        o.pick(1, 2);
+        o.pick(2, 2);
+        let sizes: Vec<f32> = show(&mut o).iter().map(|d| d.size).collect();
+        assert!(sizes.len() == all && sizes.windows(2).all(|s| s[0] >= s[1]), "{sizes:?}");
+        o.pick(0, 1);
+        let shared = show(&mut o);
+        assert!(shared.iter().all(|d| d.shared && d.details.starts_with("On ")));
+        o.pick(0, 2);
+        assert_eq!(shared.len() + show(&mut o).len(), all);
+        // the servers stay below, with what belongs to them
+        assert_eq!(g.get_rows().iter().filter(|n| n.any && n.datasets.row_count() == 0).count(), 2);
     }
 
     #[test]

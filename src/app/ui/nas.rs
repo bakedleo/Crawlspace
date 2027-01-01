@@ -246,6 +246,8 @@ pub enum Click {
     StartReset(bool),
     Reset,
     PickAll(String, bool),
+    /// All below one heading, when those are not the servers.
+    PickGroup(String, bool),
     Select(bool),
     SelectAll,
     Pick(String, String, bool),
@@ -271,6 +273,11 @@ pub enum Click {
     Remove(String),
 }
 
+/// The rows that can be picked, as they are kept in `picked`.
+fn keys(rows: impl Iterator<Item = crate::DatasetRow>) -> BTreeSet<(String, String)> {
+    rows.filter(view::can_pick).map(|d| (d.nas.to_string(), d.id.to_string())).collect()
+}
+
 pub fn wire(w: &MainWindow) {
     let g = w.global::<Shares>();
     let send = |c| click(super::Click::Nas(c));
@@ -286,6 +293,7 @@ pub fn wire(w: &MainWindow) {
     g.on_start_reset(move |on| send(Click::StartReset(on)));
     g.on_reset(move || send(Click::Reset));
     g.on_pick_all(move |n, on| send(Click::PickAll(n.into(), on)));
+    g.on_pick_group(move |title, on| send(Click::PickGroup(title.into(), on)));
     g.on_select(move |on| send(Click::Select(on)));
     g.on_select_all(move || send(Click::SelectAll));
     g.on_pick(move |n, d, on| send(Click::Pick(n.into(), d.into(), on)));
@@ -454,11 +462,11 @@ impl App {
             .iter()
             .map(|(address, o)| {
                 let ready = o.reading.as_ref().map(|r| r.on.iter().any(|s| s == "ssh") && (self.demo || shares::has_key(&r.keys, &key)));
-                let row = view::nas_row(address, o.reading.as_ref(), &o.problem, o.busy, &w.global::<Shares>().get_find(), |r, d| self.about(address, r, d));
+                let row = view::nas_row(address, o.reading.as_ref(), &o.problem, o.busy, |r, d| self.about(address, r, d));
                 crate::NasRow { ssh: match ready { Some(true) => "Open SSH", Some(false) => "Set Up SSH", None => "" }.into(), ..row }
             })
             .collect();
-        view::nas(&w.global::<Shares>(), rows);
+        view::nas(&w.global::<Shares>(), rows, &mut self.orders.borrow_mut().shares);
         let open = self.settings.open_change.as_ref().filter(|_| self.nas.apply.is_none());
         w.global::<Shares>().set_interrupted(open.map(|c| {
             let who = if c.lines.is_empty() { String::new() } else { format!(", and {} its mount", c.lines.iter().map(|l| self.servers().into_iter().find(|s| s.target == l.0).map_or(l.0.clone(), |s| s.name)).collect::<Vec<_>>().join(" and ")) };
@@ -503,7 +511,10 @@ impl App {
         let g = w.global::<Shares>();
         let Some(picked) = &self.nas.picked else { return g.set_selecting(false) };
         let there: Vec<&(String, String)> = picked.iter().filter(|(nas, id)| self.dataset(nas, id).is_some()).collect();
-        g.set_selected(if there.is_empty() { "Pick the datasets that you want to change together.".into() } else { format!("{} selected", there.len()) }.into());
+        g.set_selected(if there.is_empty() { "Pick the datasets that you want to change together.".into() } else { {
+            let shown = view::datasets_in_view(&g);
+            arrange::selected(there.len(), there.iter().filter(|(nas, id)| shown.iter().any(|d| d.nas == nas.as_str() && d.id == id.as_str())).count())
+        } }.into());
         let mut all = vec![];
         if !there.is_empty() {
             all.push("Change");
@@ -598,10 +609,16 @@ impl App {
         }
     }
 
-    /// Every dataset that can be picked.
+    /// Every dataset that can be picked: of those that the list shows now.
     fn pickable(&self) -> BTreeSet<(String, String)> {
-        let find = self.main.as_ref().map(|w| w.global::<Shares>().get_find().to_string()).unwrap_or_default();
-        self.nas.list.iter().filter(|(_, o)| !o.busy).flat_map(|(a, o)| o.reading.iter().flat_map(|r| &r.datasets).filter(|d| !d.locked && !d.path.is_empty() && !self.people.is_resetting(a, &d.path) && view::is_found(&find, &[&d.id])).map(move |d| (a.clone(), d.id.clone()))).collect()
+        keys(self.main.as_ref().map(|w| view::datasets_in_view(&w.global::<Shares>())).unwrap_or_default().into_iter())
+    }
+
+    fn pick_these(&mut self, these: BTreeSet<(String, String)>, on: bool) {
+        if let Some(p) = &mut self.nas.picked {
+            if on { p.extend(these) } else { p.retain(|one| !these.contains(one)) };
+        }
+        self.show_nas();
     }
 
     /// Opens the page of the reset from that of the dataset, or goes back there.
@@ -1790,14 +1807,13 @@ impl App {
                 self.show_nas();
             }
             Click::PickAll(nas, on) => {
-                let all = self.pickable();
-                if let Some(p) = &mut self.nas.picked {
-                    p.retain(|one| one.0 != nas);
-                    if on {
-                        p.extend(all.into_iter().filter(|one| one.0 == nas));
-                    }
-                }
-                self.show_nas();
+                let all = self.pickable().into_iter().filter(|one| one.0 == nas).collect();
+                self.pick_these(all, on);
+            }
+            Click::PickGroup(title, on) => {
+                use slint::Model;
+                let rows = self.main.as_ref().and_then(|w| w.global::<Shares>().get_groups().iter().find(|g| g.title == title.as_str())).map(|g| g.datasets);
+                self.pick_these(keys(rows.iter().flat_map(Model::iter)), on);
             }
             Click::Pick(nas, id, on) => {
                 if let Some(p) = &mut self.nas.picked {

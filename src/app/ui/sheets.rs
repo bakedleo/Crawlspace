@@ -708,10 +708,7 @@ impl App {
                 self.sheets.message.clear();
                 self.show_sheets();
             }
-            Click::Searched => {
-                self.show_servers();
-                self.show_nas();
-            }
+            Click::Searched => self.show_lists(),
             Click::Warning(key) => {
                 let page = if self.items().iter().any(|i| i.key == key && matches!(i.place, Spot::Nas(_) | Spot::Copy(_))) { 7 } else { 10 };
                 self.open_main(page);
@@ -1747,6 +1744,8 @@ impl App {
         self.runs.clear();
         self.hosts.clear();
         *self.pattern.lock().unwrap() = self.settings.names.clone();
+        *self.orders.get_mut() = Orders::load(&self.settings.lists);
+        self.show_ways();
         theme::set_appearance(&self.settings.appearance);
         for c in self.settings.connections.clone() {
             self.hosts.push(Host::new(&c.id, &c.name, &c.address));

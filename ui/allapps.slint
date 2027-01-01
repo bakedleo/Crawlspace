@@ -1,7 +1,7 @@
 // The page with the apps of all servers. It is a file of its own because it shows the notices of the
 // Machines page, which has the list of one server in it.
 
-import { Ic, Gap, RowCard, EmptyCard, Heading, Page, Hint } from "shared.slint";
+import { Ic, Gap, RowCard, EmptyCard, Heading, Page, NothingFits } from "shared.slint";
 import { Apps, AppCard } from "apps.slint";
 import { Machines } from "machines.slint";
 
@@ -12,6 +12,8 @@ export component AppsPage inherits Page {
     finds: Apps.any;
     find <=> Apps.find;
     found => { Apps.searched(); }
+    ways: Apps.ways;
+    way(which, i) => { Apps.way(which, i); }
     tools: !Apps.any ? [] : Apps.selecting ? ["Select All"] : ["Select"];
     tool(t) => { if (t == "Select") { Apps.select(true); } else { Apps.select-all(); } }
     selecting: Apps.selecting;
@@ -24,8 +26,13 @@ export component AppsPage inherits Page {
     close-notice => { Machines.close-notice(); }
     Timer { interval: 60s; running: true; triggered => { Apps.look-all(); } }
     if !Apps.any && Apps.away.length == 0: EmptyCard { icon: Ic.apps; title: "No Apps Yet"; sub: "Programs that you installed on your Ubuntu servers and their Docker containers appear here by themselves"; }
-    VerticalLayout { spacing: 6px; for a in Apps.all: AppCard { a: a; all: true; } }
-    if Apps.any && Apps.all.length == 0: Hint { text: "No app or server fits \u{201C}" + Apps.find + "\u{201D}."; }
+    for g[i] in Apps.groups: VerticalLayout {
+        spacing: 6px;
+        if i > 0: Gap { }
+        if g.title != "": Heading { text: g.title; selecting: Apps.selecting; picked: g.picked; can-pick: g.can-pick; pick(on) => { Apps.pick-group(g.title, on); } }
+        for a in g.apps: AppCard { a: a; all: true; }
+    }
+    if Apps.any && Apps.groups.length == 0: NothingFits { }
     if Apps.away.length > 0: Gap { }
     if Apps.away.length > 0: Heading { text: "Servers Without an Answer"; hint: "Their apps appear above once they say which they have"; }
     for s in Apps.away: RowCard { icon: Ic.server; title: s.name; sub: s.about; bad: s.bad; opens: !Apps.selecting; open => { Apps.machine(s.key); } }
