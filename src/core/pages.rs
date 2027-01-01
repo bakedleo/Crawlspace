@@ -131,7 +131,7 @@ pub fn overview(o: &Overview) -> Sheet {
     let mut todo = vec![];
     let (title, about, can) = &o.updates;
     if !title.is_empty() {
-        let about = if *can && o.weekly.on { format!("{}{}They install by themselves: {}", about, if about.is_empty() { "" } else { ". " }, o.weekly.when()) } else { about.clone() };
+        let about = if *can && o.weekly.on { format!("{}{}They install by themselves on {}", about, if about.is_empty() { "" } else { ". " }, o.weekly.when()) } else { about.clone() };
         let r = Line::row("updates", ic::DOWNLOAD, title, about).opens();
         todo.push(if *can { r.act("Update All").first() } else { r });
     }
@@ -606,6 +606,7 @@ pub fn snapshots(k: &Kept) -> Sheet {
     let mut l = vec![Line::heading("head Snapshots", "Kept Now", "To go back after a change. They are on the same storage as the machine")];
     if k.naming.is_none() {
         l[0].action = "Take One".into();
+        l[0].text = "Take a Snapshot".into();
     }
     if let Some(n) = k.naming {
         l.push(Line::typed("name", ic::CAMERA, "Name of the New Snapshot", "Such as before-new-database", n));
@@ -626,6 +627,7 @@ pub fn backups(k: &Kept) -> Sheet {
         l.push(Line::row("no store", ic::SHIELD, "No Place for Backups Yet", "Add a storage for backups in Proxmox, such as your backup server, and it appears here"));
     } else {
         l[0].action = "Back Up Now".into();
+        l[0].text = "Back Up Now".into();
         if look.backups.is_empty() {
             l.push(Line::row("no backup", ic::SHIELD, "No Backup Yet", ""));
         }
@@ -683,6 +685,7 @@ pub fn host(o: &OneHost) -> Sheet {
     section(&mut l, "Machines", "");
     if n.online {
         l.last_mut().unwrap().action = "Add".into();
+        l.last_mut().unwrap().text = "Add a Machine".into();
     }
     let mut all: Vec<&Machine> = h.reading.machines.iter().filter(|m| !several || m.node == n.name).collect();
     all.sort_by_key(|m| (m.name.to_lowercase(), m.vmid));

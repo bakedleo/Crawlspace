@@ -29,7 +29,7 @@ pub struct Removal {
 fn told(e: Error) -> String {
     log::warn!("removing a machine: {e}");
     match e {
-        Error::NotAllowed => "The token lacks a right. On the Connections page copy the command and run it on this server again.".into(),
+        Error::NotAllowed => "The token lacks a right. On the Connections page copy the command and run it on this host again.".into(),
         Error::Refused(why) => format!("Proxmox refused: {}", why.trim()),
         _ => e.for_people().into(),
     }

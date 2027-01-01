@@ -170,6 +170,7 @@ fn host_row(h: &Host, p: Part, known: &impl Fn(&Host, &Machine) -> Known) -> Hos
     });
     let machines: Vec<MachineRow> = machines.collect();
     HostRow {
+        node: p.node.as_str().into(),
         id: h.id.as_str().into(),
         whole: h.whole().into(),
         note: p.note.into(),

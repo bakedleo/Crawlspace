@@ -105,7 +105,7 @@ async fn answers(name: &str) -> bool {
 fn told(step: Step, e: Error) -> String {
     log::warn!("new machine, {step:?}: {e}");
     match (&e, step) {
-        (Error::NotAllowed, _) => "The token lacks a right. On the Connections page copy the command and run it on this server again, once for a whole cluster, then try again.".into(),
+        (Error::NotAllowed, _) => "The token lacks a right. On the Connections page copy the command and run it on this host again, once for a whole cluster, then try again.".into(),
         (Error::Refused(_), Step::Download) => "The server could not download Ubuntu. Logs on the About page say why.".into(),
         (Error::NoAnswer, _) => "The server does not answer. Check that it is on, then try again.".into(),
         _ => e.for_people().into(),

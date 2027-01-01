@@ -87,6 +87,14 @@ function Choose($name, $keys) {
   [System.Windows.Forms.SendKeys]::SendWait($keys)
   Start-Sleep -Milliseconds 500
 }
+# With the mouse, as its menu opens where that is.
+function RightClick($name) {
+  $b = (Find $name).Current.BoundingRectangle
+  [void][W]::SetCursorPos([int]($b.X + 200), [int]($b.Y + $b.Height / 2))
+  Start-Sleep -Milliseconds 200
+  [W]::mouse_event(8, 0, 0, 0, [UIntPtr]::Zero); [W]::mouse_event(16, 0, 0, 0, [UIntPtr]::Zero)
+  Start-Sleep -Milliseconds 700
+}
 function Fill($name, $text) {
   $is = New-Object System.Windows.Automation.AndCondition(
     (New-Object System.Windows.Automation.PropertyCondition($auto::ProcessIdProperty, $p.Id)),
@@ -117,7 +125,7 @@ function Reach($name) {
 $failed = @()
 function Part($name, $steps) {
   # (a menu entry that is picked already does nothing for this script, so each starts elsewhere)
-  try { Press "About"; & $steps; "fine: $name" }
+  try { Press "Settings"; & $steps; "fine: $name" }
   catch {
     "FAILED: $name, $_, at $($_.InvocationInfo.ScriptLineNumber)"
     Shot "failed-$name"
@@ -171,35 +179,69 @@ try {
   Part "overview" {
     Press "Overview"
     [void](Find "Needs a Look" 60)
-    [void](Find "Open truenas Has a Drive with Errors" 40)
-    Press "Open truenas Has a Drive with Errors"
-    [void](Find "Drives")
+    [void](Find "Open truenas Has a Disk with Errors" 40)
+    Press "Open truenas Has a Disk with Errors"
+    [void](Find "Disks")
     Shot "10-truenas"
     Press "Dismiss News"
     Gone "Dismiss News"
     Press "Start Now Check of All Files"
     Press "Back"
-    [void](Find "Your Servers")
-    Press "Dismiss truenas Has a Drive with Errors"
-    Gone "Open truenas Has a Drive with Errors"
+    [void](Find "Hosts and Storage")
+    Press "Dismiss truenas Has a Disk with Errors"
+    Gone "Open truenas Has a Disk with Errors"
     Press "Open Dismissed Warnings"
     Shot "10-dismissed"
-    Press "Show Again truenas Has a Drive with Errors"
+    Press "Show Again truenas Has a Disk with Errors"
     Press "Back"
-    [void](Find "Open truenas Has a Drive with Errors")
+    [void](Find "Open truenas Has a Disk with Errors")
     Press "Show All What Crawlspace Did"
     Shot "10-history"
     Press "Back"
   }
   Part "weekly" {
-    Press "Overview"
+    Press "Settings"
+    Press "Open Machine Defaults"
     Reach "Open Weekly Updates"
     Press "Open Weekly Updates"
     Press "Update Servers Each Week"
     Choose "Day" "{DOWN}{ENTER}"
     Shot "10-weekly"
     Press "Back"
-    [void](Find "Your Servers")
+    [void](Find "Updates of Ubuntu Servers")
+    Press "Back"
+    [void](Find "Open Machine Defaults")
+  }
+  Part "host" {
+    Press "Overview"
+    Press "Open Attic"
+    [void](Find "4 processors, 8 GB memory")
+    Shot "11-host"
+    Press "Open media-server"
+    [void](Find "SSH and Console")
+    Press "Back"                 # to the host, and not to the list
+    [void](Find "4 processors, 8 GB memory")
+    [System.Windows.Forms.SendKeys]::SendWait("{ESC}")   # the same as Back
+    [void](Find "Hosts and Storage")
+  }
+  Part "right-click" {
+    Press "Shares"
+    RightClick "Open photos"
+    Shot "11-menu"
+    [System.Windows.Forms.SendKeys]::SendWait("{DOWN}{DOWN}{ENTER}")
+    [void](Find "Older Versions of photos")
+    Press "Back"
+    Press "Machines"
+    RightClick "Open media-server"
+    Shot "11-menu-machine"
+    [System.Windows.Forms.SendKeys]::SendWait("{ESC}")
+    Start-Sleep -Milliseconds 300
+    [System.Windows.Forms.SendKeys]::SendWait("^f")      # the search has the focus then
+    Start-Sleep -Milliseconds 300
+    [System.Windows.Forms.SendKeys]::SendWait("desk")
+    Gone "Open media-server"
+    Fill "Search" ""
+    [void](Find "Open media-server")
   }
   Part "hardware" {
     Press "Machines"
@@ -216,9 +258,9 @@ try {
     Shot "10-disk"
     Press "Save"
     Gone "Where It Is"
-    Reach "Open Number"
-    Press "Open Number"
-    Fill "Number" "110"
+    Reach "Open VM Number"
+    Press "Open VM Number"
+    Fill "VM Number" "110"
     [void](Find "101 now. 110 is free" 40)
     Shot "10-number"
     Press "Cancel"
@@ -228,9 +270,9 @@ try {
   Part "snapshots" {
     Press "Machines"
     Press "Open media-server"
-    Reach "Open Snapshots and Backups"
-    Press "Open Snapshots and Backups"
-    Press "Take One Snapshots"
+    Reach "Open Snapshots"
+    Press "Open Snapshots"
+    Press "Take a Snapshot"
     Fill "Name of the New Snapshot" "before-cleanup"
     Press "Take Take It Now"
     [void](Find "before-cleanup" 40)
@@ -265,6 +307,10 @@ try {
     [void](Find "Stop Backing Up" 40)
     Shot "12-backups-machine"
     Press "Back"
+    Choose "Show" "{DOWN}{DOWN}{ENTER}"    # those without one
+    [void](Find "Open test-bench")
+    Gone "Open media-server"
+    Choose "Show" "{UP}{UP}{ENTER}"
     Press "Add Datasets"
     [void](Find "Open photos" 40)
     Press "Open photos"
@@ -275,7 +321,7 @@ try {
   Part "app" {
     Press "Machines"
     Press "Open media-server"
-    Reach "Open photos-web"
+    Press "Open Apps"
     Press "Open photos-web"
     [void](Find "Update A New Version Is There" 40)
     Press "Open SSH Server"      # the demo opens no window
@@ -286,6 +332,7 @@ try {
     Press "Update"
     [void](Find "Up to Date" 60)
     Press "Back"
+    [void](Find "Open photos-web")    # the apps of that server
   }
   Part "older" {
     Press "Shares"
@@ -374,8 +421,9 @@ try {
   Shot "4-select-question"
   Press "Restart"
   Gone "Select All"
-  Reach "Open Standard Setup"
-  Press "Open Standard Setup"
+  Press "Settings"
+  Shot "5-settings"
+  Press "Open Machine Defaults"
   Shot "5-standard-setup"
   Press "Open SSH Key of This PC"
   Shot "5-ssh-key"
@@ -388,7 +436,8 @@ try {
   foreach ($f in "ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard") { if ($held.GetFormats() -notcontains $f) { throw "the clipboard has no $f" } }
   Start-Sleep 6
   if ([System.Windows.Forms.Clipboard]::ContainsText()) { throw "the private key is still in the clipboard" }
-  Press "Connections"
+  Press "Settings"
+  Press "Open Connections"
   Press "Add a TrueNAS"
   [void](Find "Use nas-3.home.arpa")
   Shot "6-connect-truenas"
@@ -400,7 +449,7 @@ try {
   Shot "6-connection-edit"
   Press "Back"                  # asks, because the name is not saved
   Press "Leave"
-  Press "Add a Proxmox Server"
+  Press "Add a Proxmox Host"
   Shot "6-connection-add"
   Press "Cancel"
   Press "Add a Proxmox Cluster"
@@ -415,13 +464,15 @@ try {
   Shot "6-connection-add-cluster"
   Press "Cancel"                # asks, because something is typed
   Press "Leave"
-  Press "General"
+  Press "Settings"
+  Press "Open Machine Defaults"
   [void](Find "pve-photos-1 is photos-1.pve")   # by default
   Fill "Name in Proxmox" "vm-*-#"
   Fill "Name in DNS" "*-#.home.arpa"
   [void](Find "vm-photos-1 is photos-1.home.arpa")
   Shot "6-general"
-  Press "Updates"
+  Press "Settings"
+  Press "Open Updates"
   Press "Check Now"
   Shot "6-updates"
   Press "Machines"
@@ -436,12 +487,14 @@ try {
   Press "Back"
   [void](Find "Restart media-server")
   Shot "6-ubuntu-server"
-  Reach "Stop jellyfin"         # an app of the server: off, and on again
+  Press "Open Apps"             # an app of the server: off, and on again
   Press "Stop jellyfin"
   [void](Find "Start jellyfin" 40)
   Shot "6-ubuntu-server-apps"
   Press "Start jellyfin"
   [void](Find "Stop jellyfin" 40)
+  Press "Back"
+  Press "Open Mounted Shares"
   Press "Mount a Share"
   Choose "Share" "{DOWN}{ENTER}"       # the first one that it does not have yet
   Shot "6-ubuntu-server-pick"
@@ -479,6 +532,7 @@ try {
   Press "Back"
   Press "Machines"
   Press "Open media-server"
+  Press "Open Mounted Shares"
   Reach "Open /mnt/old-nas"
   Press "Open /mnt/old-nas"
   Reach "Force Remove /mnt/old-nas"
@@ -486,7 +540,9 @@ try {
   Shot "6-ubuntu-server-force"
   Press "Force Remove"
   Gone "Open /mnt/old-nas"
-  Scroll "Crawlspace" 40 264
+  Press "Back"
+  Press "Open Ubuntu 24.04.3 LTS"
+  Shot "6-ubuntu-server-page"
   Press "Upgrade media-server"
   Press "Upgrade"               # asked once more
   Gone "Upgrade media-server"
@@ -500,8 +556,7 @@ try {
   Shot "6-shares"
   Press "Open archive"
   Press "SMB for archive"       # the switch only plans it
-  Scroll "Crawlspace" -40 264   # (right of the menu)
-  [void](Find "Share It by SMB")
+  Reach "Share It by SMB"           # at the top of the page
   Press "Save"
   [void](Find "archive is changed." 40)
   Press "OK"
@@ -511,13 +566,11 @@ try {
   Choose "Who Can Connect" "{UP}{ENTER}"
   Shot "6-shares-closing"
   Press "Back"
-  Scroll "Crawlspace" -40 264
-  [void](Find "Remove an NFS Share")
+  Reach "Remove an NFS Share"           # at the top of the page
   Press "Cancel"
   Press "Open videos"
   Press "NFS for videos"        # off: the server lets go of it first
-  Scroll "Crawlspace" -40 264
-  [void](Find "Take It Off media-server")
+  Reach "Take It Off media-server"           # at the top of the page
   Shot "6-shares-open"
   Press "Save"
   [void](Find "videos is changed." 60)
@@ -531,8 +584,7 @@ try {
   Press "Open backup"
   [void](Find "NFS Shares Found")
   Press "Take Over the NFS Shares of backup"
-  Scroll "Crawlspace" -40 264
-  [void](Find "Let the Servers Read and Change All the Files")
+  Reach "Let the Servers Read and Change All the Files"           # at the top of the page
   Shot "6-shares-take-over"
   Press "Save"
   [void](Find "backup is changed." 40)
@@ -590,13 +642,13 @@ try {
   [void](Find "Open SSH to truenas.home.arpa")
   Press "OK"
   Press "Open photos"
-  Press "Back Up photos"
+  Press "Open Backup"
   [void](Find "The dataset has 640 GB, and only 615 GB are free there.")
   Press "Cancel"                # back to the dataset
   Press "Back"
   Scroll "Crawlspace" 40 264
   Press "Open audio"
-  Press "Back Up audio"
+  Press "Open Backup"
   Choose "Every Night At" "{DOWN}{ENTER}"
   Shot "6-backup-start"
   Press "Start the Backup"
@@ -669,12 +721,12 @@ try {
   Press "Add the Machine"       # nothing filled in yet: says what is missing
   Shot "8-new-machine-empty"
   Fill "Name" "photos"
-  Fill "VM ID" "101"
-  [void](Find "The VM ID 101 is taken already.")
-  Fill "VM ID" "150"
+  Fill "VM Number" "101"
+  [void](Find "The VM number 101 is taken already.")
+  Fill "VM Number" "150"
   [void](Find "150 is free.")
   Scroll "Crawlspace" -3 264
-  Press "Processor Affinity"
+  Press "Runs on Processors"
   Scroll "Crawlspace" -2 264
   Press "Processor 4"
   Press "Processor 5"

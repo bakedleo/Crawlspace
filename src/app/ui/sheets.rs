@@ -266,10 +266,10 @@ pub(super) async fn root(address: String, ask: String, limit: u64, line: impl Fn
     let said = work.await.map_err(|_| "It ended before it was done.".to_string())??;
     match said.code {
         Some(0) => Ok(said.output),
-        Some(2) => Err("This needs the newer command. Copy it on the Connections page and run it on the Proxmox server again.".into()),
+        Some(2) => Err("This needs the newer command. Copy it on the Connections page and run it on the Proxmox host again.".into()),
         Some(255) | None => {
             log::warn!("host: {}", said.messages);
-            Err("The host does not let Crawlspace in by SSH. Copy the command on the Connections page and run it on the Proxmox server again.".into())
+            Err("The host does not let Crawlspace in by SSH. Copy the command on the Connections page and run it on the Proxmox host again.".into())
         }
         code => {
             log::warn!("host: {code:?} {}", said.messages);
@@ -932,7 +932,7 @@ impl App {
             }
             ("dismissed", None, _) => self.open_sheet(At::Dismissed),
             ("old", ..) => self.open_old(),
-            ("weekly", ..) => self.open_sheet(At::Weekly),
+            ("weekly", ..) | ("updates", None, _) => self.open_sheet(At::Weekly),
             ("nas", None | Some(At::Nas(_)), _) => self.open_sheet(At::Nas(rest.into())),
             ("node", ..) => {
                 if let Some((conn, node)) = rest.split_once('/') {

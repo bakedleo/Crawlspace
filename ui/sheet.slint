@@ -155,7 +155,7 @@ component LineView inherits VerticalLayout {
         text: root.l.title;
         hint: root.l.sub;
         add: root.l.action;
-        label: root.l.action + " " + root.l.title;
+        label: root.l.text != "" ? root.l.text : root.l.action + " " + root.l.title;
         ready: !root.l.off;
         act => { Sheets.act(root.l.key, root.l.action); }
         if root.l.other != "": Mid { Button { text: root.l.other; accessible-label: root.l.other + " " + root.l.title; clicked => { Sheets.act(root.l.key, root.l.other); } } }

@@ -513,7 +513,7 @@ pub fn demo() -> Vec<Host> {
         reading: Reading {
             version: "9.3".into(),
             id: id.into(),
-            nodes: vec![Node { name: "pve".into(), address: None, online: true, uptime: 31 * 86_400, memory_used: gb(mem.0), memory: gb(mem.1), cpu: if last == 10 { 0.12 } else { 0.04 }, cpus: if last == 10 { 16 } else { 8 }, storage_used: gb(disk.0), storage: gb(disk.1), updates: 0, stores: vec![] }],
+            nodes: vec![Node { name: "pve".into(), address: None, online: true, uptime: 31 * 86_400, memory_used: gb(mem.0), memory: gb(mem.1), cpu: if last == 10 { 0.12 } else { 0.04 }, cpus: if last == 10 { 16 } else { 8 }, storage_used: gb(disk.0), storage: gb(disk.1), updates: 0, stores: vec![crate::core::watch::Space { name: "local-lvm".into(), used: gb(disk.0), total: gb(disk.1) }] }],
             machines,
             ..Default::default()
         },

@@ -219,7 +219,7 @@ impl Plan {
             return Some(format!("There is a machine called {} already.", self.name));
         }
         if place.networks.is_empty() {
-            return Some("This server has no network bridge that Crawlspace may use. On the Connections page copy the command and run it on this server again, once for a whole cluster.".into());
+            return Some("This server has no network bridge that Crawlspace may use. On the Connections page copy the command and run it on this host again, once for a whole cluster.".into());
         }
         let Some(storage) = place.storages.iter().find(|s| s.name == self.storage) else {
             return Some("No storage of this server may hold the disks of machines.".into());

@@ -6,12 +6,12 @@ A Windows tray app that looks after the virtual machines on your Proxmox servers
 
 **Overview**
 
-- The first page says what needs a look, and leads to where it is solved: drives with errors, full disks, apps that failed, lost shares, old Secure Boot certificates, updates
+- The first page says what needs a look, and leads to where it is solved: disks with errors, full disks, apps that failed, lost shares, old Secure Boot certificates, updates
 - How busy each Proxmox host is and how full each pool, and a list of what Crawlspace did
 
 **Machines**
 
-- One list of all machines with their state and updates, and one page for each: power, SSH, updates, shares and network. Pick several to update, start, restart or shut down together
+- One list of all machines with their state and updates, and one page for each: power, SSH, apps, updates, shares, network, snapshots and backups. Right-click one for what you do most. Pick several to update, start, restart or shut down together
 - See the machines of one or more Proxmox servers or clusters, and start, shut down, restart or force them to stop, also from the notification area
 - Create a machine: pick its disk, memory, processors and the ones it runs on. Ubuntu gets your user, your key and the same standard setup every time; other systems start from an installer on the server, and Windows gets the Secure Boot and TPM that version 11 asks for
 - Install an app with a new Ubuntu machine, in Docker: Jellyfin, Sonarr, Radarr, Prowlarr, Lidarr, SABnzbd, Uptime Kuma, or Docker alone
@@ -52,7 +52,7 @@ A Windows tray app that looks after the virtual machines on your Proxmox servers
 
 **Warnings**
 
-- The space of each pool in the notification area, and a message when a pool, a drive or a storage gets full, a server loses a share, a backup fails, a drive has errors, an app fails or a Proxmox host goes off. Each leads to the page where it is solved
+- The space of each pool in the notification area, and a message when a pool, a disk or a storage gets full, a server loses a share, a backup fails, a disk has errors, an app fails or a Proxmox host goes off. Each leads to the page where it is solved
 
 **Settings**
 
@@ -62,7 +62,7 @@ A Windows tray app that looks after the virtual machines on your Proxmox servers
 
 Every build on the [Actions page](https://github.com/bakedleo/Crawlspace/actions) has an installer in it. It is not signed; those of the releases will be. It installs for your Windows account, without administrator rights, and keeps the settings of a copy you used before. `Crawlspace.exe --demo` shows the app with made-up servers and saves nothing.
 
-To use it with your servers, open Connections and press Copy Command. The command makes a Proxmox user and a token with only the rights the app needs. It is written for Proxmox VE 9. Press Add Server for one Proxmox host on its own, or Add Cluster for hosts that are joined in a cluster. A cluster needs the command and the connection only once: the app shows the machines of all its hosts. Put the hosts in order of preference there. The app uses the first one that answers, and goes back to one higher up when that is on again. After an update of the app, run it again if the app says that a right is missing.
+To use it with your servers, open Settings > Connections and press Copy Command. The command makes a Proxmox user and a token with only the rights the app needs. It is written for Proxmox VE 9. Press Add Host for one Proxmox host on its own, or Add Cluster for hosts that are joined in a cluster. A cluster needs the command and the connection only once: the app shows the machines of all its hosts. Put the hosts in order of preference there. The app uses the first one that answers, and goes back to one higher up when that is on again. After an update of the app, run it again if the app says that a right is missing.
 
 Creating Ubuntu machines also needs a storage that may hold system images: on the Proxmox web page, Datacenter > Storage, edit `local` and add Import to its content.
 
@@ -70,7 +70,7 @@ Creating Ubuntu machines also needs a storage that may hold system images: on th
 
 - The token is encrypted for your Windows account, and never written to the log.
 - Processor affinity, a nightly backup and the updates of the host are things that Proxmox lets only root change. The command therefore also adds an SSH key of the app to the server, which can start one small script and nothing else. The script sets affinity, plans the nightly backup of a machine, stops a backup, unlocks a machine that a stopped backup has left locked, and lists and installs the updates of the host. The key's file is in `%AppData%\Crawlspace`.
-- Crawlspace connects by DNS name and never by IP address. It makes the DNS name from the machine's name in Proxmox, by the pattern on the General page, and checks that the name leads to the machine. You can type another name for each machine, on its Network page.
+- Crawlspace connects by DNS name and never by IP address. It makes the DNS name from the machine's name in Proxmox, by the pattern under Settings > Machine Defaults, and checks that the name leads to the machine. You can type another name for each machine, on its Network page.
 - UniFi is optional. With a local admin of the gateway, Crawlspace reserves the address of a new machine and adds its DNS name. This uses the API of UniFi's own web page, which Ubiquiti does not support for others. The app adds entries, and never changes one that somebody filled in. It deletes one only together with its machine, found by the MAC address, or when you pick it in the list of entries that are left over. On the Network page of a machine you change the entry of a machine that exists. A name that another device has is only moved after you say yes. The password is encrypted for your Windows account.
 - You can import a private key of your own. It is kept in your `.ssh` folder under a new name, readable only by your Windows account, and nothing that is there is overwritten. With a passphrase it is kept without it, because Crawlspace signs in by itself.
 - Copy Private Key keeps the key out of the clipboard history and the cloud clipboard, and takes it out of the clipboard after a minute.
