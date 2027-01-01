@@ -337,9 +337,13 @@ impl App {
 
     /// The state above the menu, and the numbers beside its entries.
     pub(super) fn show_menu(&self) {
+        let items = self.open_items();
+        match machines::overview(&self.hosts) {
+            _ if !items.is_empty() => tray::set_status(machines::Dot::Problem, &board::well(items.len())),
+            (dot, text) => tray::set_status(dot, &text),
+        }
         let Some(w) = &self.main else { return };
         let (g, m) = (w.global::<Nav>(), w.global::<Machines>());
-        let items = self.open_items();
         let none = self.hosts.is_empty() && self.nas.list.is_empty();
         m.set_state(if none { 3 } else if items.is_empty() { GOOD } else { BAD });
         m.set_state_text(if none { "No server yet".into() } else { board::well(items.len()) }.into());

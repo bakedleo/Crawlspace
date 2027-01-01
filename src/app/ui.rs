@@ -1,6 +1,7 @@
 //! The app itself: what it knows, what clicks do, and its two windows. Everything here runs on
 //! the UI thread; network work runs in tokio tasks that report back with `push`.
 
+use crate::app::frame::{self, bring_to_front, hwnd_of, panel_frame, pressed_outside, HWND};
 use crate::app::{sys, theme, tray, view};
 use crate::{Look, Machines, MainWindow, Nav, New, PanelWindow};
 use crawlspace::core::appearance::{ThemeMode, DEFAULT_SCHEME};
@@ -22,8 +23,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::*;
 
 mod backups;
 mod care;
@@ -201,6 +200,12 @@ pub fn start(demo: bool, show_main: bool, rt: tokio::runtime::Handle) {
 pub fn stop() {
     APP.with(|a| a.borrow_mut().take());
     tray::remove();
+}
+
+/// The main window, for the pictures of examples/pictures.
+#[allow(dead_code)]
+pub fn main_window() -> Option<slint::Weak<MainWindow>> {
+    APP.with(|a| a.borrow().as_ref()?.main.as_ref().map(|w| w.as_weak()))
 }
 
 /// A task that keeps reading one server.
@@ -706,7 +711,8 @@ impl App {
             wire_main(&w);
             wire_machines(&w.global::<Machines>());
             wire_new(&w);
-            listen(&w);
+            let (back, keys) = (w.as_weak(), w.as_weak());
+            frame::listen(w.window(), move || back.unwrap().invoke_press_back(), move || keys.unwrap().invoke_take_keys());
             self.main = Some(w);
             self.edit("");
         }
@@ -1184,13 +1190,13 @@ impl App {
         }
         let Some(h) = self.panel.as_ref().and_then(|w| hwnd_of(w.window())) else { return };
         let since = *self.panel_ready.get_or_insert_with(Instant::now);
-        let front = unsafe { GetForegroundWindow() };
+        let front = frame::front();
         if pressed_outside(h) {
             return self.hide_panel();
         }
         if since.elapsed() < Duration::from_millis(1500) {
             if front != h {
-                let _ = unsafe { SetForegroundWindow(h) };
+                frame::to_front(h);
             }
             self.panel_front = front.0 as isize;
         } else if front != h && front.0 as isize != self.panel_front {
@@ -2195,31 +2201,6 @@ fn wire_main(w: &MainWindow) {
     w.on_open_logs(|| click(Click::Logs));
 }
 
-/// The button of the mouse that goes back. And a key that nothing on the page has the focus for, as
-/// after the page with the pressed button went away, goes to the window.
-fn listen(w: &MainWindow) {
-    use slint::winit_030::{winit::event::{ElementState, MouseButton, WindowEvent}, EventResult, WinitWindowAccessor};
-    let weak = w.as_weak();
-    w.window().on_winit_window_event(move |window, e| {
-        match e {
-            WindowEvent::MouseInput { state, button: MouseButton::Back, .. } => {
-                if let (ElementState::Pressed, Some(w)) = (state, weak.upgrade()) {
-                    w.invoke_press_back();
-                }
-                return EventResult::PreventDefault;
-            }
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                let nobody = i_slint_core::window::WindowInner::from_pub(window).focus_item.borrow().upgrade().is_none();
-                if let (true, Some(w)) = (nobody, weak.upgrade()) {
-                    w.invoke_take_keys();
-                }
-            }
-            _ => {}
-        }
-        EventResult::Propagate
-    });
-}
-
 /// Looks a few times a second whether the panel still has the focus, while it is open.
 fn watch_panel() {
     slint::Timer::single_shot(Duration::from_millis(120), || {
@@ -2233,53 +2214,4 @@ fn watch_panel() {
             watch_panel();
         }
     });
-}
-
-/// Whether a mouse button went down since the last call, or is down, outside of a window.
-fn pressed_outside(h: HWND) -> bool {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
-    let (mut at, mut r) = (Default::default(), Default::default());
-    unsafe {
-        let pressed = [VK_LBUTTON, VK_RBUTTON].map(|k| GetAsyncKeyState(k.0 as i32) != 0).contains(&true);
-        pressed && GetCursorPos(&mut at).is_ok() && GetWindowRect(h, &mut r).is_ok() && !(r.left..r.right).contains(&at.x) | !(r.top..r.bottom).contains(&at.y)
-    }
-}
-
-/// The native window, once there is one.
-fn hwnd_of(w: &slint::Window) -> Option<HWND> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let handle = w.window_handle();
-    let h = handle.window_handle().ok()?;
-    match h.as_raw() {
-        RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut _)),
-        _ => None,
-    }
-}
-
-/// The panel has rounded corners and no button on the taskbar.
-fn panel_frame(h: HWND, dark: bool) {
-    use windows::Win32::Graphics::Dwm::*;
-    unsafe {
-        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-        let want = (ex | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize);
-        if ex != want {
-            SetWindowLongPtrW(h, GWL_EXSTYLE, want);
-        }
-        let round = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const _, 4);
-        let dark = dark as i32;
-        let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, 4);
-    }
-}
-
-fn bring_to_front(w: &slint::Window) {
-    w.set_minimized(false);
-    if let Some(h) = hwnd_of(w) {
-        unsafe {
-            if IsIconic(h).as_bool() {
-                let _ = ShowWindow(h, SW_RESTORE);
-            }
-            let _ = SetForegroundWindow(h);
-        }
-    }
 }

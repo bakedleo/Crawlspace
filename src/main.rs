@@ -11,6 +11,7 @@ slint::include_modules!();
 
 #[cfg(windows)]
 mod app {
+    pub mod frame;
     pub mod shortcuts;
     pub mod sys;
     pub mod theme;
