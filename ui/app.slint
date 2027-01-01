@@ -248,13 +248,13 @@ export component MainWindow inherits Window {
         Servers.opened = "";
         Servers.inside = 0;
         New.open = false;
-        root.came-from = 0;
+        root.came-from = "";
         root.opened = key;
     }
     public function go(to: int) {
         // (Back leads there, and not always to Settings)
         if (root.is-setting(to) && to != root.page) { root.from = root.is-setting(root.page) || (root.page == 13) ? 13 : root.page; }
-        root.came-from = 0;
+        root.came-from = "";
         Nav.asking = false;
         Nav.dirty = false;
         Nav.at = 0px;
@@ -267,7 +267,7 @@ export component MainWindow inherits Window {
     pure function title-of(p: int) -> string { return p == 10 ? "Overview" : p == 0 ? "Machines" : p == 11 ? "Apps" : p == 7 ? "Shares" : p == 12 ? "Backups" : p == 8 ? "Users and Groups" : "Settings"; }
     property <string> of: root.title-of(root.from);
     // the page that the page of a machine was opened from, if that is not the list
-    in-out property <int> came-from;
+    in-out property <string> came-from;
     callback went-back();
     public function press-back() { Nav.key-back += 1; }
     public function take-keys() { keys.focus(); }
@@ -450,7 +450,7 @@ export component MainWindow inherits Window {
             if Sheets.open && mod(Sheets.number, 2) == 0: SheetView { s: Sheets.now; }
             if Sheets.open && mod(Sheets.number, 2) == 1: SheetView { s: Sheets.now; }
             if root.page == 10 && !Sheets.open && Servers.opened == "": SheetView { s: Sheets.overview; }
-            if root.page == 0 && !Sheets.open && Servers.opened == "": MachinesPage { opened <=> root.opened; ask <=> root.ask; came-from: root.came-from == 0 ? "" : root.title-of(root.came-from); went-back => { root.went-back(); } connections => { root.go(2); } }
+            if root.page == 0 && !Sheets.open && Servers.opened == "": MachinesPage { opened <=> root.opened; ask <=> root.ask; came-from: root.came-from; went-back => { root.went-back(); } connections => { root.go(2); } }
             if root.page == 0 && !Sheets.open && Servers.opened == "add": AddServer { }
             if (root.page == 0 || root.page == 10) && !Sheets.open && Servers.opened == "old": OldShares { }
             if root.page == 13 && !Sheets.open: SheetView { s: Sheets.settings; }

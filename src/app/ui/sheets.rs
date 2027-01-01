@@ -28,7 +28,11 @@ pub enum At {
     Disk(Who, String),
     Number(Who),
     Host(Who),
+    Snapshots(Who),
+    /// Its backups.
     Kept(Who),
+    /// A Proxmox host: the connection, and what Proxmox calls it.
+    Place(String, String),
     /// The server as user@host.
     App(String, AppKind, String),
     Nas(String),
@@ -114,6 +118,16 @@ struct Dropping {
     /// The servers that still have to answer.
     wait: Vec<String>,
     problems: Vec<String>,
+}
+
+/// Where the user was before the page of a machine opened.
+pub struct Came {
+    page: i32,
+    /// How far it was scrolled.
+    at: f32,
+    opened: SharedString,
+    stack: Vec<At>,
+    pub title: String,
 }
 
 #[derive(Default)]
@@ -403,7 +417,7 @@ impl App {
         s.typed.clear();
         s.message.clear();
         match s.stack.last().cloned() {
-            Some(At::Hardware(who) | At::Disk(who, _) | At::Host(who)) => self.look_at(&who),
+            Some(At::Hardware(who) | At::Disk(who, _) | At::Host(who) | At::Snapshots(who)) => self.look_at(&who),
             Some(At::Kept(who)) => {
                 self.look_at(&who);
                 if let Some(Ok(l)) = self.sheets.looks.get(&who) {
@@ -446,9 +460,11 @@ impl App {
         match at {
             At::Hardware(_) => "Hardware",
             At::Disk(..) => "Disk",
-            At::Number(_) => "Number",
+            At::Number(_) => "VM Number",
             At::Host(_) => "Host",
-            At::Kept(_) => "Snapshots and Backups",
+            At::Snapshots(_) => "Snapshots",
+            At::Kept(_) => "Backups",
+            At::Place(..) => "Host",
             At::App(..) => "App",
             At::Nas(_) => "TrueNAS",
             At::Older(..) | At::Group(..) => "Older Versions",
@@ -460,29 +476,68 @@ impl App {
         }
     }
 
+    /// What a page is called where Back leads to it.
+    fn page_name(&self, at: &At) -> String {
+        match at {
+            At::App(_, kind, id) => crawlspace::core::apps::name(id, *kind).to_string(),
+            At::Nas(a) => short(a),
+            At::Place(conn, node) => self.hosts.iter().find(|h| h.id == *conn).map_or(node.clone(), |h| pages::host_name(h, node)),
+            at => Self::title_of(at).into(),
+        }
+    }
+
     /// The page that Back leads to.
     fn below(&self) -> String {
         let s = &self.sheets.stack;
         if s.len() > 1 {
-            return match &s[s.len() - 2] {
-                At::App(_, kind, id) => crawlspace::core::apps::name(id, *kind).to_string(),
-                At::Nas(a) => short(a),
-                at => Self::title_of(at).into(),
-            };
+            return self.page_name(&s[s.len() - 2]);
         }
+        self.name_of_page()
+    }
+
+    /// What is open below the pages that are made of lines.
+    fn name_of_page(&self) -> String {
         let Some(w) = &self.main else { return String::new() };
+        let g = w.global::<Servers>();
         match w.get_page() {
             10 => "Overview".into(),
             11 => "Apps".into(),
             12 => "Backups".into(),
+            13 => "Settings".into(),
+            14 => "Machine Defaults".into(),
             7 if self.nas.is_open() => w.global::<Shares>().get_title().into(),
             7 => "Shares".into(),
-            _ => match self.opened_machine() {
-                Some(who) => self.name_of(&who),
-                None if !w.get_opened().is_empty() => "Server".into(),
-                None => "Machines".into(),
+            _ if w.get_opened().is_empty() => "Machines".into(),
+            _ => match g.get_inside() {
+                7 => g.get_now().system.into(),
+                9 => "Apps".into(),
+                _ => self.opened_machine().map_or(g.get_now().name.into(), |who| self.name_of(&who)),
             },
         }
+    }
+
+    /// Opens the page of a machine, and keeps where the user was: Back leads there again.
+    pub fn come_from(&mut self) -> Option<Came> {
+        let w = self.main.as_ref().filter(|w| w.window().is_visible() && self.panel_shown.is_none())?;
+        let (page, stack) = (w.get_page(), self.sheets.stack.clone());
+        let title = match stack.last() {
+            Some(at) => self.page_name(at),
+            None if matches!(page, 10 | 11) => self.name_of_page(),
+            _ => return None,
+        };
+        Some(Came { page, at: w.global::<Nav>().get_at(), opened: w.get_opened(), stack, title })
+    }
+
+    pub fn go_back(&mut self, c: Came) {
+        let Some(w) = &self.main else { return };
+        w.invoke_go(c.page);
+        w.set_opened(c.opened);
+        w.global::<Nav>().set_at(c.at);
+        if !c.stack.is_empty() {
+            self.sheets.stack = c.stack;
+            self.entered();
+        }
+        self.show_state();
     }
 
     pub fn say_sheet(&mut self, text: &str, bad: bool) {
@@ -491,11 +546,15 @@ impl App {
         if self.sheets.stack.is_empty() && !text.is_empty() {
             if self.main.as_ref().is_some_and(|w| w.get_page() == 7) {
                 self.say_nas(text, bad);
-            } else if !self.on_backups() {
+            } else if !self.on_backups() && !self.on_overview() {
                 self.notice(text, bad);
             }
         }
         self.show_sheets();
+    }
+
+    pub(super) fn on_overview(&self) -> bool {
+        self.main.as_ref().is_some_and(|w| w.get_page() == 10)
     }
 
     /// Writes down what was done.
@@ -512,12 +571,16 @@ impl App {
 
     /// Puts the open page, the overview and the lines on the page of a machine into the window.
     pub fn show_sheets(&self) {
+        self.show_menu();
         let Some(w) = &self.main else { return };
         let g = w.global::<Sheets>();
         w.global::<Servers>().set_weekly(if self.settings.weekly.on { format!("On. {}", self.settings.weekly.when()) } else { "Off. Ubuntu servers can be updated each week by themselves".into() }.into());
         if w.get_page() == 10 {
-            let now = self.overview();
-            g.set_overview(view::sheet(&g.get_overview(), &now, ""));
+            let page = view::sheet(&g.get_overview(), &self.overview(), "");
+            g.set_overview(crate::SheetPage { notice: if self.sheets.stack.is_empty() { self.sheets.message.as_str() } else { "" }.into(), notice_bad: self.sheets.message_bad, ..page });
+        }
+        if w.get_page() == 13 {
+            g.set_settings(view::sheet(&g.get_settings(), &self.settings_page(), ""));
         }
         if w.get_page() == 12 {
             let here = self.sheets.stack.is_empty();
@@ -525,21 +588,25 @@ impl App {
             g.set_backups(crate::SheetPage { notice: if here { self.sheets.message.as_str() } else { "" }.into(), notice_bad: self.sheets.message_bad, ..page });
         }
         let of = self.opened_machine();
-        let (live, more) = match of.as_ref().and_then(|who| Some((who, self.machine_of(who)?))) {
-            None => (vec![], vec![]),
+        let (live, hardware, kept) = match of.as_ref().and_then(|who| Some((who, self.machine_of(who)?))) {
+            None => Default::default(),
             Some((who, m)) => {
                 let look = self.sheets.looks.get(who).and_then(|l| l.as_ref().ok());
-                let mut more = pages::machine_rows(look, m.container);
+                let (mut hardware, mut kept) = (pages::machine_hardware(look), pages::machine_kept(look));
                 if let Some(busy) = self.sheets.working.get(who) {
-                    more.iter_mut().for_each(|l| l.sub = busy.trim_end_matches('…').into());
+                    hardware.iter_mut().chain(&mut kept).for_each(|l| l.sub = busy.trim_end_matches('…').into());
                 }
-                (pages::live(m, self.drive_of(who).as_ref(), pages::limit(&self.settings.warn)).into_iter().collect(), more)
+                (pages::live(m, self.drive_of(who).as_ref(), pages::limit(&self.settings.warn)).into_iter().collect::<Vec<_>>(), hardware, kept)
             }
         };
-        for (was, now, set) in [(g.get_live(), live, true), (g.get_machine(), more, false)] {
-            if let Some(all) = view::lines(&was, &now) {
-                if set { g.set_live(all) } else { g.set_machine(all) }
-            }
+        if let Some(all) = view::lines(&g.get_live(), &live) {
+            g.set_live(all);
+        }
+        if let Some(all) = view::lines(&g.get_machine_hardware(), &hardware) {
+            g.set_machine_hardware(all);
+        }
+        if let Some(all) = view::lines(&g.get_machine_kept(), &kept) {
+            g.set_machine_kept(all);
         }
         let Some(at) = self.sheets.stack.last() else {
             if g.get_open() {
@@ -557,6 +624,52 @@ impl App {
         g.set_open(true);
     }
 
+    /// The counts in the menu, and the line that says how it is, there and on the tray icon.
+    pub fn show_menu(&self) {
+        let problems = self.told_items().iter().filter(|i| i.state == Is::Bad).count();
+        let (dot, text) = machines::with_problems(overview(&self.hosts), problems);
+        tray::set_status(dot, &text);
+        let all = [self.main.as_ref().map(|w| w.global::<Machines>()), self.panel.as_ref().map(|w| w.global::<Machines>())];
+        for m in all.into_iter().flatten() {
+            m.set_state(dot as i32);
+            m.set_state_text(text.as_str().into());
+        }
+        let Some(w) = &self.main else { return };
+        let g = w.global::<Nav>();
+        let count = |n: usize| SharedString::from(if n > 0 { n.to_string() } else { String::new() });
+        g.set_problems(count(problems));
+        let updates: u32 = self.servers().iter().filter_map(|s| self.care.get(&s.target)?.report()?.updates).sum();
+        g.set_updates(if updates > 0 { format!("{updates} update{}", if updates == 1 { "" } else { "s" }) } else { String::new() }.into());
+        let bad = |a: &&One_| a.sick || matches!(a.state, AppState::Failed | AppState::Lost);
+        g.set_apps(count(self.servers().iter().filter_map(|s| self.apps_of(&s.target)).flatten().filter(bad).count()));
+        g.set_backups(if self.backups_run() { "Running" } else { "" }.into());
+    }
+
+    fn settings_page(&self) -> Sheet {
+        use crawlspace::core::appearance::{ThemeMode, DEFAULT_SCHEME};
+        use crawlspace::core::icon::ICONS;
+        let (s, a) = (&self.settings, &self.settings.appearance);
+        let theme = match a.theme { ThemeMode::Windows => "Follows Windows", ThemeMode::Light => "Light", ThemeMode::Dark => "Dark" };
+        let scheme = if a.match_icon { &a.icon } else { &a.scheme };
+        let colors = match ICONS.iter().find(|i| i.id == scheme.as_str()).filter(|_| scheme != DEFAULT_SCHEME) {
+            Some(i) => format!("the colors of the {} icon", i.name),
+            None => "neutral colors".into(),
+        };
+        let (update, newer) = self.update.line();
+        pages::settings(&pages::Set {
+            hosts: &self.hosts,
+            nas: (self.nas.list.len(), self.nas.list.values().filter(|o| o.answers() || o.reading.is_none() && o.is_reading()).count()),
+            unifi: s.unifi.as_ref().map(|_| self.unifi_state.as_ref().map(|r| r.is_ok())),
+            weekly: s.weekly.on,
+            warn: s.warn.clone(),
+            autostart: self.main.as_ref().is_some_and(|w| w.get_autostart()),
+            look: format!("{theme}, {colors}"),
+            update,
+            newer,
+            version: crawlspace::VERSION,
+        })
+    }
+
     fn waiting(&self, at: &At, why: Option<&String>) -> Sheet {
         let l = match why {
             None => Line::row("reading", ic::CLOCK, "Asking Proxmox…", ""),
@@ -568,7 +681,7 @@ impl App {
     fn build(&self, at: &At) -> Sheet {
         let s = &self.sheets;
         let busy = |who: &Who| s.working.get(who).map(String::as_str);
-        if let At::Hardware(who) | At::Disk(who, _) | At::Number(who) | At::Host(who) | At::Kept(who) = at {
+        if let At::Hardware(who) | At::Disk(who, _) | At::Number(who) | At::Host(who) | At::Snapshots(who) | At::Kept(who) = at {
             let look = match s.looks.get(who) {
                 Some(Ok(l)) => l,
                 other => return self.waiting(at, other.and_then(|r| r.as_ref().err())),
@@ -586,9 +699,10 @@ impl App {
                 At::Host(_) => pages::move_to(look, &node, s.to, busy(who)),
                 _ => {
                     let can_plan = self.demo || self.root.get(&who.0).is_some_and(|r| *r >= ssh::Root::Nightly);
-                    let page = pages::kept(&pages::Kept { look, naming: s.naming.as_deref(), storage: s.storage, can_plan, running: self.running_line(who), busy: busy(who) });
-                    // (from the page Backups, nothing else says which machine it is)
-                    if self.on_backups() { Sheet { title: format!("Backups of {}", self.name_of(who)), ..page } } else { page }
+                    let all = pages::Kept { look, naming: s.naming.as_deref(), storage: s.storage, can_plan, running: self.running_line(who), busy: busy(who) };
+                    let page = if matches!(at, At::Snapshots(_)) { pages::snapshots(&all) } else { pages::backups(&all) };
+                    // (from a list, nothing else says which machine it is)
+                    if self.opened_machine().is_none() { Sheet { title: format!("{} of {}", page.title, self.name_of(who)), ..page } } else { page }
                 }
             };
         }
@@ -660,7 +774,12 @@ impl App {
             At::Node(conn, node) => {
                 let none = Node::default();
                 let n = s.nodes.get(&(conn.clone(), node.clone())).unwrap_or(&none);
-                pages::node(&pages::Node { name: node, packages: n.packages.clone(), restart: n.restart, log: &n.log, busy: n.busy.then_some("Installing the updates. Leave Crawlspace open until it is done…") })
+                pages::node(&pages::NodeUpdates { name: node, packages: n.packages.clone(), restart: n.restart, log: &n.log, busy: n.busy.then_some("Installing the updates. Leave Crawlspace open until it is done…") })
+            }
+            At::Place(conn, node) => {
+                let found = self.hosts.iter().find(|h| h.id == *conn).and_then(|h| Some((h, h.reading.nodes.iter().find(|n| n.name == *node)?)));
+                let Some((host, node)) = found else { return Sheet { title: node.clone(), lines: vec![Line::row("gone", ic::INFO, "It Does Not Answer Now", "")], ..Default::default() } };
+                pages::host(&pages::OneHost { host, node, can_ssh: host.ssh_name(&node.name).is_some(), limit: pages::limit(&self.settings.warn) })
             }
             _ => Sheet::default(),
         }
@@ -689,6 +808,7 @@ impl App {
         let hosts: Vec<Host> = machines::shown(&self.hosts).cloned().collect();
         let nas: Vec<(String, String, Vec<Space>, String)> = self.nas.spaces().map(|(a, s, why)| (a.clone(), short(a), s.to_vec(), why.to_string())).collect();
         pages::overview(&pages::Overview {
+            running: self.backup_runs(),
             items: &items,
             dismissed: &self.dismissed_items(),
             busy: &busy,
@@ -794,6 +914,11 @@ impl App {
             _ => self.opened_machine(),
         };
         match (what, at, who) {
+            ("page", ..) => {
+                if let (Ok(page), Some(w)) = (rest.parse(), &self.main) {
+                    w.invoke_visit(page);
+                }
+            }
             ("item", at, _) => {
                 // (the page of a machine, a copy or a connection is one of the menu)
                 if at.is_some() && self.items().iter().any(|i| i.key == rest && !matches!(i.place, Spot::Nas(_) | Spot::App(..))) {
@@ -822,9 +947,16 @@ impl App {
             }
             ("group", Some(At::Older(nas, id)), _) => self.open_sheet(At::Group(nas, id, match rest { "Nightly" => Made::Nightly, "Night" => Made::Night, _ => Made::Schedule })),
             ("hardware", None, Some(who)) => self.open_sheet(At::Hardware(who)),
-            ("snapshots", None, Some(who)) => self.open_sheet(At::Kept(who)),
+            ("snapshots", None, Some(who)) => self.open_sheet(At::Snapshots(who)),
+            ("backups", None, Some(who)) => self.open_sheet(At::Kept(who)),
             ("disk", Some(At::Hardware(_)), Some(who)) => self.open_sheet(At::Disk(who, rest.into())),
             ("host", Some(At::Hardware(_)), Some(who)) => self.open_sheet(At::Host(who)),
+            ("host", ..) => {
+                if let Some((conn, node)) = rest.split_once('/') {
+                    self.open_sheet(At::Place(conn.into(), node.into()));
+                }
+            }
+            ("machine", Some(At::Place(..)), _) => self.show_machine(rest.into()),
             ("number", Some(At::Hardware(_)), Some(who)) => self.open_sheet(At::Number(who)),
             ("app", Some(At::App(target, ..)), _) => {
                 if let Some((kind, id)) = rest.split_once(' ') {
@@ -834,7 +966,6 @@ impl App {
             ("share", Some(At::App(target, ..)), _) => {
                 if let Some(s) = self.servers().into_iter().find(|s| s.target == target) {
                     let key = format!("{}/{}", self.whole(&s.id), s.vmid);
-                    self.close_sheets();
                     self.show_machine(key);
                 }
             }
@@ -857,8 +988,7 @@ impl App {
             ("item", _) if word == "Show Again" => self.show_again(&rest),
             ("item", None) => self.solve(&rest),
             ("certificates", Some(At::Hardware(who))) => self.start_task(&who, Task::Certificates),
-            ("head", Some(At::Kept(who))) if rest == "Snapshots" => {
-                let _ = who;
+            ("head", Some(At::Snapshots(_))) => {
                 self.sheets.naming = Some(String::new());
                 self.show_sheets();
             }
@@ -868,14 +998,14 @@ impl App {
                     self.start_task(&who, Task::BackUp(to));
                 }
             }
-            ("take", Some(At::Kept(who))) => {
+            ("take", Some(At::Snapshots(who))) => {
                 let name = self.sheets.naming.take().filter(|_| word == "Take").and_then(|n| snapshot_name(&n));
                 match name {
                     Some(n) => self.start_task(&who, Task::Take(n)),
                     None => self.show_sheets(),
                 }
             }
-            ("snapshot", Some(At::Kept(who))) => self.start_task(&who, if word == "Delete" { Task::Drop(rest) } else { Task::GoBack(rest) }),
+            ("snapshot", Some(At::Snapshots(who))) => self.start_task(&who, if word == "Delete" { Task::Drop(rest) } else { Task::GoBack(rest) }),
             ("backup", Some(At::Kept(who))) => self.start_task(&who, Task::Restore(rest)),
             (_, Some(At::App(target, kind, id))) => self.app_act(&target, kind, &id, what, &word),
             (_, Some(At::Nas(address))) => self.nas_act(&address, &key, &word),
@@ -884,6 +1014,19 @@ impl App {
                     self.open_version(&nas, &id, &rest);
                 } else {
                     self.drop_version(nas, id, rest);
+                }
+            }
+            ("head", Some(At::Place(conn, node))) => {
+                let label = self.hosts.iter().find(|h| h.id == conn).map(|h| pages::host_name(h, &node)).unwrap_or_default();
+                self.open_new(conn, label);
+            }
+            ("proxmox", Some(At::Place(conn, node))) => {
+                if word == "Open SSH" {
+                    if let Some(name) = self.hosts.iter().find(|h| h.id == conn).and_then(|h| h.ssh_name(&node)) {
+                        self.open_host(&name);
+                    }
+                } else if !self.demo {
+                    self.open_host_page(&conn, &node);
                 }
             }
             ("updates", Some(At::Node(conn, node))) => self.upgrade_node(&conn, &node),
@@ -1003,7 +1146,7 @@ impl App {
                     }
                 }
             }
-            Some(At::Kept(_)) => self.sheets.naming = Some(text),
+            Some(At::Snapshots(_)) => self.sheets.naming = Some(text),
             _ => {}
         }
         self.show_sheets();
@@ -1017,7 +1160,7 @@ impl App {
             At::Hardware(_) => {
                 let Some(mut w) = self.sheets.wish.clone() else { return };
                 let Some(cpus) = affinity(&w.affinity, if l.host_cpus == 0 { 1024 } else { l.host_cpus }) else {
-                    return self.say_sheet(&format!("Runs On: type processors from 0 to {}, such as 0-5,8.", l.host_cpus.max(1) - 1), true);
+                    return self.say_sheet(&format!("Runs on Processors: type processors from 0 to {}, such as 0-5,8.", l.host_cpus.max(1) - 1), true);
                 };
                 if w.affinity != l.hardware.affinity {
                     w.affinity = create::ranges(&cpus);
@@ -1610,6 +1753,32 @@ impl App {
     pub(super) fn node_address(&self, conn: &str, node: &str) -> Option<String> {
         let h = self.hosts.iter().find(|h| h.id == conn)?;
         h.ssh_name(node).or_else(|| h.reading.nodes.iter().find(|n| n.name == node)?.address.clone()).or_else(|| self.own.get(&format!("{conn}/{node}")).map(|a| a.to_string())).or_else(|| (h.reading.nodes.len() == 1).then(|| self.runs.get(conn).map(|r| r.client.address())).flatten())
+    }
+
+    /// The web page of a Proxmox host.
+    fn open_host_page(&self, conn: &str, node: &str) {
+        let Some(h) = self.hosts.iter().find(|h| h.id == conn) else { return };
+        let used = || self.runs.get(conn).map_or(h.address.clone(), |r| r.client.address());
+        let address = if h.reading.nodes.len() > 1 { self.node_address(conn, node).unwrap_or_else(used) } else { used() };
+        sys::open_url(&format!("https://{address}{}", if address.contains(':') { "" } else { ":8006" }));
+    }
+
+    /// From the right-click menu of a machine in a list.
+    pub fn quick(&mut self, id: String, vmid: u32, what: &str) {
+        let who = (id, vmid);
+        match what {
+            "Update" => self.start_job(&who.0, vmid, Job::Update),
+            "Snapshot" => {
+                self.open_sheet(At::Snapshots(who));
+                self.sheets.naming = Some(String::new());
+                self.show_sheets();
+            }
+            "Backup" => {
+                self.open_sheet(At::Kept(who.clone()));
+                self.back_up_machine(&format!("{}/{vmid}", who.0));
+            }
+            _ => {}
+        }
     }
 
     fn ask_node(&mut self, conn: &str, node: &str) {

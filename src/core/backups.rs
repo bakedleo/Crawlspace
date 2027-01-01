@@ -354,10 +354,8 @@ fn dataset(p: &Page, address: &str, on: &str, c: &Copy) -> Line {
     if c.task.is_some() && went != Went::Running { l.act("Back Up Now").off(p.starting.contains(&key)) } else { l }
 }
 
-/// The page Backups.
-pub fn page(p: &Page) -> Sheet {
-    let mut l = vec![];
-    section(&mut l, "Running Now", "");
+/// What runs now, each with its Stop.
+pub fn runs(p: &Page) -> Vec<Line> {
     let mut runs: Vec<Line> = p.copies.iter().filter_map(|(a, on, c)| {
         let key = format!("copy {a}/{}", c.id);
         copy_line(&key, on, c, p.stopping.contains(&format!("stop {key}")))
@@ -369,6 +367,14 @@ pub fn page(p: &Page) -> Sheet {
             runs.push(run_line(h.id, r, name, p.stopping.contains(&format!("run {}/{}", h.id, r.id))));
         }
     }
+    runs
+}
+
+/// The page Backups.
+pub fn page(p: &Page) -> Sheet {
+    let mut l = vec![];
+    section(&mut l, "Running Now", "");
+    let mut runs = runs(p);
     let running = runs.len();
     if runs.is_empty() {
         runs.push(Line::row("nothing", ic::CHECK, "Nothing Is Running", "A backup shows here how far it is, and can be stopped"));

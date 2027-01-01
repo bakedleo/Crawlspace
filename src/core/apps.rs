@@ -247,6 +247,37 @@ pub fn read_list(text: &str) -> Option<Vec<App>> {
     text.lines().any(|l| l == "apps=1").then_some(all)
 }
 
+/// All apps of a server in a line, with a state and a word for it: 0 good, 2 a problem, 3 nothing
+/// that runs.
+pub fn summary(all: &[App]) -> (String, i32, String) {
+    if all.is_empty() {
+        return ("None besides what Ubuntu brings".into(), 3, String::new());
+    }
+    let bad: Vec<&App> = all.iter().filter(|a| a.sick || matches!(a.state, State::Failed | State::Lost)).collect();
+    let off = all.iter().filter(|a| matches!(a.state, State::Off | State::Paused)).count();
+    let run = all.len() - bad.len() - off;
+    let mut parts = vec![];
+    if run > 0 {
+        parts.push(format!("{run} {}", if run == 1 { "runs" } else { "run" }));
+    }
+    if off > 0 {
+        parts.push(format!("{off} {} off", if off == 1 { "is" } else { "are" }));
+    }
+    let mut text = parts.join(", ");
+    if let Some(a) = bad.first() {
+        let why = a.why.trim_end_matches('.');
+        let more = if bad.len() > 1 { format!(", and {} more", bad.len() - 1) } else { String::new() };
+        let how = if why.is_empty() { a.state_text().to_lowercase() } else { why.to_string() };
+        text = [text, format!("{}: {how}{more}", name(&a.id, a.kind))].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(". ");
+    }
+    match bad.len() {
+        0 if run == 0 => (text, 3, "Off".into()),
+        0 => (text, 0, "Good".into()),
+        1 => (text, 2, "1 problem".into()),
+        n => (text, 2, format!("{n} problems")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

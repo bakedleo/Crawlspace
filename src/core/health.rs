@@ -271,7 +271,7 @@ impl Health {
             let names = drives.iter().map(|d| if d.serial.is_empty() { d.name.clone() } else { format!("{} (serial number {})", d.name, d.serial) }).collect::<Vec<_>>().join(", ");
             let works = match p.status.as_str() {
                 "ONLINE" => "still works",
-                "DEGRADED" => "still works, but another failed drive can mean that files are lost",
+                "DEGRADED" => "still works, but another failed disk can mean that files are lost",
                 _ => "does not work",
             };
             if !drives.is_empty() {
@@ -283,7 +283,7 @@ impl Health {
                     marks.insert(format!("errors {id}"), d.errors);
                     marks.insert(format!("state {id}"), rank(&d.status));
                 }
-                all.push((format!("drive {on} {}", p.name), format!("{on} Has {} with Errors", if many { format!("{} Drives", drives.len()) } else { "a Drive".into() }), format!("{names} in {}. The pool {works}. Replace {} soon", p.name, if many { "them" } else { "it" }), marks));
+                all.push((format!("drive {on} {}", p.name), format!("{on} Has {} with Errors", if many { format!("{} Disks", drives.len()) } else { "a Disk".into() }), format!("{names} in {}. The pool {works}. Replace {} soon", p.name, if many { "them" } else { "it" }), marks));
             } else if !p.status.is_empty() && p.status != "ONLINE" {
                 all.push((format!("pool {on} {}", p.name), format!("{} on {on} Has a Problem", p.name), format!("The pool {works}. {}", p.detail).trim().trim_end_matches('.').to_string(), [("pool".to_string(), rank(&p.status)), (p.detail.clone(), 1)].into()));
             }
@@ -563,7 +563,7 @@ mod tests {
         assert_eq!(temperature(&json!({ "sdd": null }), "sdd"), None);
         assert_eq!(h.alerts.iter().map(|a| (a.level, a.text.as_str())).collect::<Vec<_>>(), [(Level::Bad, "Device: /dev/sdd, 8 Currently unreadable sectors."), (Level::Note, "A new version is there.")]);
         let all = h.problems("nas");
-        assert_eq!(all.iter().map(|p| p.1.as_str()).collect::<Vec<_>>(), ["nas Has a Drive with Errors", "nas Reports a Problem"]);
+        assert_eq!(all.iter().map(|p| p.1.as_str()).collect::<Vec<_>>(), ["nas Has a Disk with Errors", "nas Reports a Problem"]);
         assert_eq!(all[0].2, "sdd (serial number ZX1) in tank. The pool still works. Replace it soon");
         assert_eq!(h.pools[0].scrub.as_ref().unwrap().about(|_| "Today".into()), ("Today, took 9 hours. Nothing was damaged".into(), 0, "Good"));
         assert_eq!(since(h.up), "a day");

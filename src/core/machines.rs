@@ -156,6 +156,8 @@ pub struct Reading {
 /// A heading in the windows with its machines below: one host.
 pub struct Part<'a> {
     pub title: String,
+    /// What Proxmox calls the host, or empty while that is not known.
+    pub node: String,
     /// The name in DNS of the host, for SSH, or empty.
     pub ssh: String,
     pub summary: String,
@@ -280,7 +282,7 @@ impl Host {
             Link::Connected => None,
         };
         if let Some((summary, memory, failed)) = lost {
-            let part = |title: &str, ssh, machines| Part { title: title.into(), ssh, summary: summary.clone(), note: String::new(), memory: memory.into(), failed, machines };
+            let part = |title: &str, ssh, machines| Part { title: title.into(), node: String::new(), ssh, summary: summary.clone(), note: String::new(), memory: memory.into(), failed, machines };
             return match several {
                 false => vec![part(&self.name, r.nodes.first().and_then(|n| self.ssh_name(&n.name)).unwrap_or_default(), r.machines.iter().collect())],
                 true => r.nodes.iter().map(|n| part(&n.name, self.ssh_name(&n.name).unwrap_or_default(), r.machines.iter().filter(|m| m.node == n.name).collect())).collect(),
@@ -308,6 +310,7 @@ impl Host {
                 let ssh = self.ssh_name(&n.name).unwrap_or_default();
                 let note = if n.online && ssh.is_empty() { format!("DNS does not know the name {}, so there is no Open SSH.", n.name) } else { String::new() };
                 Part {
+                    node: n.name.clone(),
                     note,
                     ssh: if n.online { ssh } else { String::new() },
                     title: if several { n.name.clone() } else { self.name.clone() },
@@ -440,6 +443,16 @@ pub fn overview(hosts: &[Host]) -> (Dot, String) {
     (dot, format!("{on} of {all} machines running"))
 }
 
+/// The same with the problems of the overview in it. What is not connected is named, unless there
+/// is more.
+pub fn with_problems((dot, text): (Dot, String), problems: usize) -> (Dot, String) {
+    match (dot, problems) {
+        (Dot::Idle, _) | (_, 0) | (Dot::Problem, 1) => (dot, text),
+        (_, 1) => (Dot::Problem, "1 problem".into()),
+        (_, n) => (Dot::Problem, format!("{n} problems")),
+    }
+}
+
 const GB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 fn round(v: f64) -> String {
@@ -500,7 +513,7 @@ pub fn demo() -> Vec<Host> {
         reading: Reading {
             version: "9.3".into(),
             id: id.into(),
-            nodes: vec![Node { name: "pve".into(), address: None, online: true, memory_used: gb(mem.0), memory: gb(mem.1), cpu: if last == 10 { 0.12 } else { 0.04 }, cpus: if last == 10 { 16 } else { 8 }, storage_used: gb(disk.0), storage: gb(disk.1), updates: 0, stores: vec![] }],
+            nodes: vec![Node { name: "pve".into(), address: None, online: true, uptime: 31 * 86_400, memory_used: gb(mem.0), memory: gb(mem.1), cpu: if last == 10 { 0.12 } else { 0.04 }, cpus: if last == 10 { 16 } else { 8 }, storage_used: gb(disk.0), storage: gb(disk.1), updates: 0, stores: vec![] }],
             machines,
             ..Default::default()
         },
@@ -612,6 +625,12 @@ mod tests {
         hosts[1].link = Link::Failed("No answer.".into());
         assert_eq!(overview(&hosts), (Dot::Problem, "Basement is not connected".into()));
         assert_eq!(overview(&[]).0, Dot::Idle);
+        let (on, off) = ((Dot::Good, "5 of 6 machines running".to_string()), (Dot::Problem, "Basement is not connected".to_string()));
+        assert_eq!(with_problems(on.clone(), 0), on);
+        assert_eq!(with_problems(on, 1), (Dot::Problem, "1 problem".into()));
+        assert_eq!(with_problems(off.clone(), 1), off);
+        assert_eq!(with_problems(off, 3).1, "3 problems");
+        assert_eq!(with_problems((Dot::Idle, "Not set up yet".into()), 2).1, "Not set up yet");
     }
 
     /// One cluster of two hosts, connected through each of them.

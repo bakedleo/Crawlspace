@@ -184,7 +184,7 @@ pub fn space(kind: Kind, on: &str, s: &Space, w: &Warn) -> Option<Item> {
     let left = format!("{} of {} are free", s.free(), size(s.total));
     let (title, text) = match kind {
         Kind::Pool => (format!("{} on {on} Is {p}% Full", s.name), format!("{left}. Delete files or old snapshots, or make the pool larger on the web page of the TrueNAS.")),
-        Kind::Drive => (format!("{on} Has a Drive That Is {p}% Full"), format!("At {}, {left}. Delete files there, or make the disk larger.", s.name)),
+        Kind::Drive => (format!("The Disk of {on} Is {p}% Full"), format!("At {}, {left}. Delete files there, or make the disk larger.", s.name)),
         Kind::Storage => (format!("{} on {on} Is {p}% Full", s.name), format!("{left}. When it is full, its virtual machines stop. Move or delete disks in Proxmox.")),
     };
     let action = if kind == Kind::Drive && s.name == "/" { "Make Larger" } else { "" };

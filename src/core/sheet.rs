@@ -25,6 +25,12 @@ pub mod ic {
     pub const WARNING: &str = "\u{E7BA}";
     pub const CHIP: &str = "\u{E950}";
     pub const PULSE: &str = "\u{E9D9}";
+    pub const APPS: &str = "\u{E71D}";
+    /// A container.
+    pub const BOX: &str = "\u{E7B8}";
+    pub const PLUG: &str = "\u{E968}";
+    pub const GEAR: &str = "\u{E713}";
+    pub const COLOR: &str = "\u{E790}";
     pub const CLOCK: &str = "\u{E823}";
 }
 

@@ -383,7 +383,25 @@ impl App {
         };
         let apps = report.and_then(|r| r.apps.as_ref());
         let last = report.and_then(|r| r.last.as_ref()).filter(|w| w.end > 0);
+        let (about_apps, apps_state, apps_text) = apps.map(|a| crawlspace::core::apps::summary(a)).unwrap_or_default();
+        let (about_shares, shares_state, shares_text) = match report {
+            Some(r) => crawlspace::core::ubuntu::shares_summary(&r.mounts),
+            None => ("As it was before it stopped answering".into(), 3, String::new()),
+        };
+        let weekly = &self.settings.weekly;
+        let weekly = match (weekly.on, weekly.takes(&s.target)) {
+            (false, _) => "Off for all Ubuntu servers".into(),
+            (_, false) => "Not for this server".into(),
+            _ => format!("This server takes part. {}", weekly.when()),
+        };
         ServerRow {
+            about_apps: about_apps.into(),
+            apps_state,
+            apps_text: apps_text.into(),
+            about_shares: about_shares.into(),
+            shares_state,
+            shares_text: shares_text.into(),
+            weekly: weekly.into(),
             doing: c.doing.as_ref().map(|p| p.step.as_str()).unwrap_or_default().into(),
             log: c.doing.as_ref().map(|p| p.lines.as_str()).unwrap_or_default().into(),
             last: last.map(Work::title).unwrap_or_default().into(),
@@ -803,14 +821,16 @@ impl App {
                     let g = w.global::<Servers>();
                     g.set_share_message(done.as_ref().err().cloned().unwrap_or_default().into());
                     if done.is_ok() && g.get_inside() == 3 {
-                        g.set_inside(0);
+                        g.set_inside(8);
                     }
                 }
                 if let (Job::Add(s), Some(w)) = (&job, &self.main) {
                     let g = w.global::<Servers>();
                     g.set_share_message(done.as_ref().err().cloned().unwrap_or_default().into());
                     if done.is_ok() {
-                        g.set_inside(0);
+                        if g.get_inside() == 1 {
+                            g.set_inside(8);
+                        }
                         g.set_path(SharedString::new());
                         g.set_name(SharedString::new());
                         self.settings.nas = s.server.clone();

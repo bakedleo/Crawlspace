@@ -102,6 +102,8 @@ pub enum Click {
     InstallUpdate,
     Licenses,
     HostSsh(String),
+    Quick(String, u32, String),
+    WentBack,
     Ssh(String, u32),
     Desktop(String, u32),
     Console(String, u32),
@@ -290,6 +292,8 @@ struct App {
     /// The connection of the server that `making` is about.
     making_on: String,
     panel_shown: Option<Instant>,
+    /// Where Back leads from the page of a machine, if that is not the list.
+    came: Option<sheets::Came>,
     panel_hidden: Option<Instant>,
     /// Since when the panel has a window of Windows, and which one was in front of it last.
     panel_ready: Option<Instant>,
@@ -363,6 +367,7 @@ impl App {
             making: None,
             making_on: String::new(),
             panel_shown: None,
+            came: None,
             panel_hidden: None,
             panel_ready: None,
             panel_front: 0,
@@ -607,8 +612,6 @@ impl App {
 
     /// Puts the machines and their states into the open windows and the tray icon.
     fn show_state(&self) {
-        let (dot, text) = overview(&self.hosts);
-        tray::set_status(dot, &text);
         if let Some(w) = &self.panel {
             view::machines(&w.global::<Machines>(), &self.hosts, |_, _| Default::default(), vec![], &mut Order::new(&arrange::MACHINES));
             w.global::<Machines>().set_unifi(self.unifi.is_some());
@@ -814,12 +817,16 @@ impl App {
             Some((h.id.clone(), vmid))
         });
         let Some((id, vmid)) = found else { return };
+        let from = self.come_from();
         self.open_main(0);
         let Some(w) = &self.main else { return };
         w.invoke_visit_machine(key.into());
         if w.global::<Nav>().get_asking() {
             return;
         }
+        w.set_came_from(from.as_ref().map(|f| f.title.as_str()).unwrap_or_default().into());
+        self.came = from;
+        self.close_sheets();
         self.fix = None;
         self.show_entry("", false);
         self.show_servers();
@@ -858,7 +865,7 @@ impl App {
             machines::shown(&self.hosts).filter(|h| h.link == Link::Connected).filter_map(|h| Some((h.id.clone(), h.name.clone(), self.runs.get(&h.id)?.client.clone()))).collect();
         self.rt.spawn(async move {
             let mut places = vec![];
-            let mut why = "No server is connected. See the Connections page.".to_string();
+            let mut why = "No host is connected. See the Connections page.".to_string();
             for (id, name, client) in asked {
                 match client.places(&id, &name).await {
                     Ok(p) => places.extend(p),
@@ -909,7 +916,7 @@ impl App {
         w.set_ip_note(SharedString::new());
         let Some(first) = self.first_ip(&p.key()) else {
             w.set_ip_bad(w.get_unifi());
-            return w.set_ip_note("No address is suggested, because this host has no first IP address on the General page.".into());
+            return w.set_ip_note("No address is suggested, because this host has no first address under Settings > Machine Defaults.".into());
         };
         if self.demo {
             return push(Cmd::Suggested(p.key(), Some(first), None));
@@ -1025,7 +1032,7 @@ impl App {
             problem = problem.or(Some(w.get_vmid_note().into()));
         }
         if w.get_affinity() && plan.affinity.is_empty() {
-            problem = problem.or(Some("Pick the processors it may run on, or turn Processor Affinity off.".into()));
+            problem = problem.or(Some("Pick the processors it may run on, or turn Runs on Processors off.".into()));
         }
         let mut affinity_key = String::new();
         if !self.demo && problem.is_none() && !plan.affinity.is_empty() {
@@ -1427,11 +1434,7 @@ impl App {
     fn open_ssh(&mut self, id: &str, vmid: u32) {
         let Some(t) = self.target(id, vmid) else {
             // no user name yet: that is asked for in the standard setup
-            self.open_main(0);
-            if let Some(w) = self.main.as_ref().filter(|w| !w.global::<Nav>().get_asking()) {
-                w.global::<crate::Servers>().set_opened("setup".into());
-            }
-            return;
+            return self.open_main(14);
         };
         self.hide_panel();
         if self.demo {
@@ -1642,7 +1645,7 @@ impl App {
                         (Some(_), Some(Ok(()))) => "A suggestion: it is free in UniFi, and nothing answers there.".to_string(),
                         (Some(_), Some(Err(why))) => format!("A suggestion, but without a look into UniFi. {why}"),
                         (Some(_), None) => "A suggestion: DNS has no name for it and nothing answers there. A reservation without a name can't be seen.".into(),
-                        (None, _) => "No free address was found in the range of this host. Type one, or change where the range starts on the General page.".into(),
+                        (None, _) => "No free address was found in the range of this host. Type one, or change where the range starts under Settings > Machine Defaults.".into(),
                     };
                     w.set_ip_note(note.into());
                 }
@@ -1656,7 +1659,7 @@ impl App {
             Cmd::NumberChecked(host, typed, free) => {
                 if let Some((w, _)) = self.place().filter(|(w, p)| p.host == host && w.get_vmid_typed() && w.get_vmid().trim() == typed) {
                     w.set_vmid_bad(!free);
-                    w.set_vmid_note(if free { format!("{typed} is free.") } else { format!("The VM ID {typed} is taken already.") }.into());
+                    w.set_vmid_note(if free { format!("{typed} is free.") } else { format!("The VM number {typed} is taken already.") }.into());
                 }
             }
             Cmd::Entry(d) => self.on_entry(d),
@@ -1746,6 +1749,12 @@ impl App {
                 _ => sys::open_url("https://github.com/bakedleo/Crawlspace/blob/main/LICENSE"),
             },
             Click::HostSsh(name) => self.open_host(&name),
+            Click::Quick(id, vmid, what) => self.quick(id, vmid, &what),
+            Click::WentBack => {
+                if let Some(c) = self.came.take() {
+                    self.go_back(c);
+                }
+            }
             Click::Ssh(id, vmid) => self.open_ssh(&id, vmid),
             Click::Desktop(id, vmid) => self.open_desktop(&id, vmid),
             Click::Console(id, vmid) => {
@@ -1790,6 +1799,7 @@ impl App {
                 match page {
                     0 => self.open_servers(),
                     10 => {
+                        self.sheets.message.clear();
                         self.look_certificates(false);
                         self.open_servers();
                         self.show_sheets();
@@ -2181,6 +2191,7 @@ fn wire_machines(m: &Machines) {
     care::wire_machines(m);
     m.on_act(|id, vmid, a| click(Click::Act(id.into(), vmid as u32, a)));
     entry::wire(m);
+    m.on_quick(|id, vmid, what| click(Click::Quick(id.into(), vmid as u32, what.into())));
     m.on_host_ssh(|name| click(Click::HostSsh(name.into())));
     m.on_desktop(|id, vmid| click(Click::Desktop(id.into(), vmid as u32)));
     m.on_ssh(|id, vmid| click(Click::Ssh(id.into(), vmid as u32)));
@@ -2189,6 +2200,8 @@ fn wire_machines(m: &Machines) {
 }
 
 fn wire_main(w: &MainWindow) {
+    w.on_went_back(|| click(Click::WentBack));
+    w.global::<crate::Apps>().on_ssh(|id, vmid| click(Click::Ssh(id.into(), vmid as u32)));
     w.on_page_shown(|p| click(Click::PageShown(p)));
     w.on_edit_connection(|id| click(Click::Edit(id.into())));
     w.on_remove_connection(|id| click(Click::Remove(id.into())));

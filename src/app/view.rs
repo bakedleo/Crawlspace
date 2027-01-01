@@ -11,7 +11,7 @@ use crawlspace::core::nas::{Dataset, Reading};
 use crawlspace::core::pattern::Pattern;
 use crawlspace::core::accounts::{self, Account, All};
 use crawlspace::core::rights::{Level, Who};
-use crawlspace::core::machines::{keys_of, overview, shown, size, used, Dot, Host, Link, Machine, Part, Progress};
+use crawlspace::core::machines::{keys_of, shown, size, used, Dot, Host, Link, Machine, Part, Progress};
 use crawlspace::core::sheet::{Line, Sheet, Show};
 use crawlspace::core::settings::Peer;
 use crawlspace::core::ssh::KeyState;
@@ -219,7 +219,7 @@ fn arranged(all: &[MachineRow], names: Vec<[String; 2]>, find: &str, o: &mut Ord
             rank: match o.sort() {
                 "State" => (does.rank().0, r.name.to_lowercase()),
                 "Memory" => (-r.memory as i64, r.name.to_lowercase()),
-                "VM ID" => (if r.host == "own" { i64::MAX } else { r.vmid as i64 }, r.name.to_lowercase()),
+                "VM Number" => (if r.host == "own" { i64::MAX } else { r.vmid as i64 }, r.name.to_lowercase()),
                 _ => (0, r.name.to_lowercase()),
             },
             group: match o.group() {
@@ -310,9 +310,6 @@ pub fn sheet(was: &SheetPage, s: &Sheet, of: &str) -> SheetPage {
 
 /// `own`: the servers that are not on Proxmox, each with its address.
 pub fn machines(m: &Machines, hosts: &[Host], known: impl Fn(&Host, &Machine) -> Known, own: Vec<(String, MachineRow)>, o: &mut Order) {
-    let (dot, text) = overview(hosts);
-    m.set_state(dot as i32);
-    m.set_state_text(text.into());
     let mut rows: Vec<HostRow> = shown(hosts).flat_map(|h| h.parts().into_iter().map(|p| host_row(h, p, &known)).collect::<Vec<_>>()).collect();
     let mut all: Vec<MachineRow> = rows.iter().flat_map(|h| h.machines.iter()).collect();
     let address = |r: &MachineRow| hosts.iter().find(|h| r.host == h.id.as_str()).and_then(|h| h.machine(r.vmid as u32)?.address()).unwrap_or_default().to_string();

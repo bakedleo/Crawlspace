@@ -89,7 +89,7 @@ impl App {
         let Some(w) = self.main.as_ref().filter(|w| w.window().is_visible()) else { return false };
         match self.sheets.stack.last() {
             Some(at) => matches!(at, At::Kept(_)),
-            None => w.get_page() == 12 || !w.global::<Copies>().get_opened().is_empty(),
+            None => matches!(w.get_page(), 10 | 12) || !w.global::<Copies>().get_opened().is_empty(),
         }
     }
 
@@ -98,6 +98,12 @@ impl App {
         self.look_at_backups();
         self.show_sheets();
         self.backups_tick();
+    }
+
+    /// Something runs, as far as known: the menu says so.
+    pub(super) fn backups_run(&self) -> bool {
+        let copies = || self.nas.readings().any(|(_, r)| r.copies.iter().any(|c| c.task.as_ref().is_some_and(|t| t.went == Went::Running)));
+        self.backups.boards.values().flatten().any(|b| !b.runs.is_empty()) || copies()
     }
 
     /// Everything is asked again at the next tick.
@@ -116,40 +122,44 @@ impl App {
 
     /// Called every two seconds.
     pub fn backups_tick(&mut self) {
-        if !self.sees_backups() {
+        let sees = self.sees_backups();
+        if !sees {
             self.backups.all_at = None;
-            return;
+            // (the menu says when one runs, as long as the window is there)
+            if !self.main.as_ref().is_some_and(|w| w.window().is_visible()) {
+                return;
+            }
         }
         if self.demo {
             return self.demo_tick();
         }
         let now = Instant::now();
-        let all = self.backups.all_at.is_none_or(|t| now >= t);
+        let all = sees && self.backups.all_at.is_none_or(|t| now >= t);
         let quiet = all || self.backups.quiet_at.is_none_or(|t| now >= t);
         if all {
             self.backups.all_at = Some(now + ALL);
         }
         if quiet {
-            self.backups.quiet_at = Some(now + QUIET);
+            self.backups.quiet_at = Some(now + if sees { QUIET } else { ALL });
         }
         let hosts: Vec<(String, Vec<String>)> = machines::shown(&self.hosts).filter(|h| h.link == Link::Connected).map(|h| (h.id.clone(), h.reading.nodes.iter().filter(|n| n.online).map(|n| n.name.clone()).collect())).collect();
         for (id, nodes) in hosts {
             let Some(client) = self.runs.get(&id).map(|r| r.client.clone()) else { continue };
             let was = self.backups.boards.get(&id).and_then(|b| b.as_ref().ok()).map(|b| b.runs.clone()).unwrap_or_default();
-            if all && self.backups.asking.insert(format!("all {id}")) {
+            let known = self.backups.boards.get(&id).is_some_and(|b| b.is_ok());
+            if (all || quiet && !known) && self.backups.asking.insert(format!("all {id}")) {
                 let (client, id, nodes, was) = (client.clone(), id.clone(), nodes.clone(), was.clone());
                 self.rt.spawn(async move { done(Done::Board(id, client.backup_board(&nodes, &was).await.map(Box::new).map_err(|e| e.to_string()))) });
             }
             // (a list that was never read comes with everything)
-            let known = self.backups.boards.get(&id).is_some_and(|b| b.is_ok());
-            if known && !all && (quiet || !was.is_empty()) && self.backups.asking.insert(format!("runs {id}")) {
+            if known && !all && (quiet || sees && !was.is_empty()) && self.backups.asking.insert(format!("runs {id}")) {
                 self.rt.spawn(async move { done(Done::Runs(id, client.backup_runs(&nodes, &was).await.map_err(|e| e.to_string()))) });
             }
         }
         for (address, client, r) in self.nas.quiet() {
             let copies = r.iter().flat_map(|r| &r.copies).filter_map(|c| c.task.as_ref());
             let (any, runs) = copies.fold((false, false), |(_, runs), t| (true, runs || t.went == Went::Running));
-            if any && (quiet || runs) && !self.nas.is_busy() && self.backups.asking.insert(format!("copies {address}")) {
+            if any && (quiet || sees && runs) && !self.nas.is_busy() && self.backups.asking.insert(format!("copies {address}")) {
                 self.rt.spawn(async move { done(Done::Copies(address, work::look(&client).await)) });
             }
         }
@@ -229,6 +239,15 @@ impl App {
     // ------------------------------------------------------------ the page
 
     pub(super) fn backups_page(&self) -> Sheet {
+        self.with_backups(page::page)
+    }
+
+    /// For the overview: what runs now.
+    pub(super) fn backup_runs(&self) -> Vec<Line> {
+        self.with_backups(page::runs)
+    }
+
+    fn with_backups<R>(&self, make: impl Fn(&Page) -> R) -> R {
         let shown: Vec<&Host> = machines::shown(&self.hosts).collect();
         let hosts: Vec<page::Host> = shown
             .iter()
@@ -248,7 +267,7 @@ impl App {
         let busy = Work::BackUp(String::new()).busy();
         let starting: Vec<String> = self.sheets.working.iter().filter(|(_, t)| *t == busy).map(|((h, v), _)| format!("vm {h}/{v}")).chain(self.backups.starting.clone()).collect();
         let stopping: Vec<String> = self.backups.stopping.iter().cloned().collect();
-        page::page(&Page {
+        make(&Page {
             hosts: &hosts,
             nas: self.nas.list.len(),
             reading: self.nas.list.values().any(|o| o.reading.is_none() && o.is_reading()),
@@ -294,6 +313,11 @@ impl App {
                 self.close_sheets();
                 self.on_copy_click(copies::Click::BackUp(nas.into(), vec![id.into()]));
             }
+            (None, Click::Act(..), "stop" | "run") if self.on_overview() => self.stop_it(&word, &rest),
+            (None, Click::Open(_), "copy") if self.on_overview() => {
+                self.open_main(12);
+                self.on_copy_click(copies::Click::Open(rest));
+            }
             (None, ..) if !self.on_backups() => return Some(c),
             (None, Click::Tool, _) => {
                 self.look_at_backups();
@@ -302,12 +326,7 @@ impl App {
             }
             (None, Click::Act(..), "head") => self.open_sheet(At::AddBackup),
             (None, Click::Act(..), "copy") => self.on_copy_click(copies::Click::NowOf(rest)),
-            (None, Click::Act(..), "stop") => {
-                if let Some((on, c)) = rest.strip_prefix("copy ").and_then(|k| self.copy_at(k)) {
-                    self.stop_copy(on, c);
-                }
-            }
-            (None, Click::Act(..), "run") => self.stop_run(&rest),
+            (None, Click::Act(..), "stop" | "run") => self.stop_it(&word, &rest),
             (None, Click::Act(..), "vm") => self.back_up_machine(&rest),
             (None, Click::Open(_), "copy") => self.on_copy_click(copies::Click::Open(rest)),
             (None, Click::Open(_), "vm") => {
@@ -320,12 +339,20 @@ impl App {
         None
     }
 
+    fn stop_it(&mut self, word: &str, rest: &str) {
+        match (word, rest.strip_prefix("copy ").and_then(|k| self.copy_at(k))) {
+            ("run", _) => self.stop_run(rest),
+            (_, Some((on, c))) => self.stop_copy(on, c),
+            _ => {}
+        }
+    }
+
     fn who(key: &str) -> Option<Who> {
         let (host, vmid) = key.rsplit_once('/')?;
         Some((host.into(), vmid.parse().ok()?))
     }
 
-    fn back_up_machine(&mut self, key: &str) {
+    pub(super) fn back_up_machine(&mut self, key: &str) {
         let Some(who) = Self::who(key) else { return };
         let Some(Ok(b)) = self.backups.boards.get_mut(&who.0) else { return };
         let Some(to) = b.store_for(who.1) else { return };

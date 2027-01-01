@@ -22,7 +22,7 @@ pub struct Ways {
 pub static MACHINES: Ways = Ways {
     name: "machines",
     filters: &["All", "Running", "Off", "Needs a Look", "With Updates", "Ubuntu", "Windows"],
-    sorts: &["Name", "State", "Memory", "VM ID"],
+    sorts: &["Name", "State", "Memory", "VM Number"],
     groups: &["Host", "State", "System", "None"],
 };
 pub static APPS: Ways = Ways {
