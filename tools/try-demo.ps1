@@ -136,6 +136,8 @@ function Part($name, $steps) {
     $script:failed += $name
     # (a page with something not saved asks)
     try { Press "Overview"; Press "Leave" } catch { }
+    # (and the next parts need the whole lists)
+    foreach ($list in "Shares", "Machines") { try { Press $list; Fill "Search" "" } catch { } }
   }
 }
 function Names {

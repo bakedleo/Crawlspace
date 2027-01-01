@@ -67,7 +67,8 @@ export component AppCard inherits RowCard {
     pick(on) => { Apps.pick(root.a.at, root.a.container, root.a.id, on); }
     // Each button has its own place, also when one is not there, so that they are below each other.
     buttons: root.selecting ? 0px : root.small ? 136px : 204px;
-    menu => { ctx.show({ x: 60px, y: root.height / 2 }); }
+    // (it stands in the line of the row and has no width, so it can't take the click itself)
+    menu(x, y) => { ctx.show({ x: x - ctx.absolute-position.x, y: y - ctx.absolute-position.y }); }
     ctx := ContextMenuArea {
         enabled: !root.selecting;
         Menu {

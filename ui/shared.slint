@@ -276,8 +276,8 @@ export component RowCard inherits Card {
     in property <float> part: -1;
     callback pick(bool);
     callback open();
-    // the key for the right-click menu, if the row has one
-    callback menu();
+    // a right click, or the key for that menu: where in the window
+    callback menu(length, length);
     min-height: 62px;
     background: ta.enabled && ta.has-hover ? Look.card-hover : Look.card;
     property <bool> focused;
@@ -291,7 +291,7 @@ export component RowCard inherits Card {
         changed has-focus => { root.focused = self.has-focus; }
         key-pressed(e) => {
             if (e.text == " " || e.text == "\n") { root.open(); return accept; }
-            if (e.text == Key.Menu || (e.modifiers.shift && e.text == Key.F10)) { root.menu(); return accept; }
+            if (e.text == Key.Menu || (e.modifiers.shift && e.text == Key.F10)) { root.menu(root.absolute-position.x + 60px, root.absolute-position.y + root.height / 2); return accept; }
             return reject;
         }
     }
@@ -304,7 +304,11 @@ export component RowCard inherits Card {
         background: Look.line;
         Rectangle { x: 0; width: parent.width * clamp(root.part, 0, 1); height: 3px; border-radius: 1.5px; background: Look.accent; }
     }
-    ta := TouchArea { enabled: root.selecting ? root.can-pick : root.opens; clicked => { if (root.selecting) { root.pick(!root.picked); } else { root.open(); } } }
+    ta := TouchArea {
+        enabled: root.selecting ? root.can-pick : root.opens;
+        clicked => { if (root.selecting) { root.pick(!root.picked); } else { root.open(); } }
+        pointer-event(e) => { if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right && !root.selecting) { root.menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); } }
+    }
     HorizontalLayout {
         padding-left: 18px;
         padding-right: root.opens ? 14px : 18px;

@@ -304,7 +304,8 @@ component DatasetCard inherits RowCard {
     can-pick: !root.d.busy && !root.d.working && !root.d.locked;
     picked: root.d.picked;
     pick(on) => { Shares.pick(root.d.nas, root.d.id, on); }
-    menu => { ctx.show({ x: 60px, y: root.height / 2 }); }
+    // (it stands in the line of the row and has no width, so it can't take the click itself)
+    menu(x, y) => { ctx.show({ x: x - ctx.absolute-position.x, y: y - ctx.absolute-position.y }); }
     // (all of it is on the page of the dataset, too)
     ctx := ContextMenuArea {
         enabled: root.opens && !root.selecting;

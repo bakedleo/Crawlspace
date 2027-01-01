@@ -1002,6 +1002,47 @@ mod tests {
         assert!(middle() == was, "it moved when the list went");
     }
 
+    /// Each list has its menu below the mouse, and what is picked there is done.
+    #[test]
+    fn a_right_click_opens_the_menu() {
+        use std::{cell::RefCell, rc::Rc};
+        let _ = slint::platform::set_platform(Box::new(Paper(Instant::now())));
+        let w = MainWindow::new().unwrap();
+        let g = w.global::<Shares>();
+        truenas(&g, "shares");
+        machines(&w.global::<Machines>(), &demo(), "");
+        let got = Rc::new(RefCell::new(String::new()));
+        let to = got.clone();
+        g.on_quick(move |_, id, what| *to.borrow_mut() = format!("{id} {what}"));
+        w.set_page(7);
+        w.show().unwrap();
+        let win = LAST.with(|l| l.borrow().clone().unwrap());
+        let position = LogicalPosition::new(500.0, 400.0);
+        let key = |k: slint::platform::Key| {
+            win.dispatch_event(WindowEvent::KeyPressed { text: k.into() });
+            win.dispatch_event(WindowEvent::KeyReleased { text: k.into() });
+            draw();
+        };
+        for page in [7, 0] {
+            w.set_page(page);
+            (draw(), draw());
+            win.dispatch_event(WindowEvent::PointerMoved { position });
+            let was = draw();
+            win.dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Right });
+            win.dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Right });
+            let now = draw();
+            let (first, last) = differs(&was, &now).expect("no menu");
+            // (the row below the mouse changes its color, too)
+            assert!(first > 340 && last > 450, "{first} to {last}");
+            if page == 7 {
+                key(slint::platform::Key::DownArrow);
+                key(slint::platform::Key::DownArrow);
+                key(slint::platform::Key::Return);
+                assert!(got.borrow().ends_with(" Older"), "{}", got.borrow());
+            }
+        }
+    }
+
     fn view_key(w: &MainWindow, name: &str) -> String {
         let hosts = w.global::<Machines>().get_hosts();
         let found = hosts.iter().find_map(|h| h.machines.iter().find(|m| m.name == name).map(|m| format!("{}/{}", h.whole, m.vmid)));
