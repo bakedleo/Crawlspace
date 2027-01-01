@@ -238,9 +238,15 @@ pub async fn look(to: &Nas) -> Said<Vec<(String, crate::core::copies::Task)>> {
 /// What the task that stops a copy is called on the TrueNAS, for the moment that it is there.
 const STOPPER: &str = "Crawlspace: stop a backup";
 
-/// Ends the program that writes the copy. TrueNAS has no button and no call for that, and it starts
-/// the program up to five times again, with longer and longer waits. None: a name that does not
-/// belong into a command.
+/// Without a new try for so many looks (about 15 seconds), TrueNAS has given up.
+const QUIET: u32 = 36;
+
+/// Ends a copy, and again each time that TrueNAS starts it: it has no button and no call to stop,
+/// and can go on where it was up to four times, after 1, 2, 4 and 8 seconds. Seen on a real one:
+/// `zfs recv` reads on whatever signal it gets, and ends only when its input does. So the ssh that
+/// feeds it goes, and TrueNAS then takes the try as failed. Each try is a shell with a session of
+/// its own, which tells whose ssh it is. After four seconds all of that session goes by force.
+/// Fails when the program is still there. None: a name that does not belong into a command.
 fn ends(copy: &str) -> Option<String> {
     let plain = |c: char| c.is_ascii_alphanumeric() || "/-_.: ".contains(c);
     let first = copy.chars().next().filter(|c| c.is_ascii_alphanumeric())?;
@@ -249,8 +255,11 @@ fn ends(copy: &str) -> Option<String> {
     }
     // (in brackets, so that the command does not find itself)
     let rest = copy[1..].replace('.', "[.]");
-    Some(format!("for i in 1 2 3 4 5 6; do pkill -TERM -f '^([^ ]*sudo )?([^ ]*/)?zfs (recv|receive) .* [{first}]{rest}$'; sleep 0.5; done; true"))
+    Some(format!("p='^([^ ]*sudo )?([^ ]*/)?zfs (recv|receive) .* [{first}]{rest}$'; i=0; n=0; c=0; while [ $i -lt 200 ] && [ $n -lt {QUIET} ]; do i=$((i+1)); n=$((n+1)); c=$((c+1)); a=$(pgrep -f \"$p\") || c=0; for x in $a; do n=0; s=$(ps -o sid= -p $x | tr -d ' '); case \"$(ps -o comm= -p ${{s:-0}})\" in sh|dash) pkill -x -s $s ssh; [ $c -gt 10 ] && pkill -KILL -s $s;; *) kill $x;; esac; [ $c -gt 10 ] && kill -KILL $x; done; sleep 0.4; done; [ $n -ge {QUIET} ]"))
 }
+
+/// What runs there, for the log, when a copy does not end.
+const LIST: &str = "ps -eo pid,ppid,stat,args | grep -E '[z]fs (send|recv|receive)|[z]ettarepl|[z]fs: ' | cut -c1-300 | head -n 20; true";
 
 /// Stops a copy that runs now. What is there already stays, and the next time goes on with the
 /// rest. Gives back when it ended, as the TrueNAS says it, or None when it was through before.
@@ -260,6 +269,11 @@ pub async fn halt(to: &Nas, c: &Copy, limit: std::time::Duration) -> Said<Option
     let t = now(&mut b, c).await?.ok_or("This copy is not renewed any more.")?;
     if t.went != Went::Running {
         return Ok(None);
+    }
+    // (one that waits in line has no program yet)
+    if let Some(job) = waiting(&mut b, t.id).await? {
+        b.call("core.job_abort", json!([job])).await?;
+        return Ok(Some(chrono::Utc::now().timestamp_millis()));
     }
     let command = ends(&c.id).ok_or_else(|| format!("The name {} has signs in it that Crawlspace does not put into a command, so it can't stop this copy.", c.id))?;
     // (one that is left from a PC that went off)
@@ -271,6 +285,12 @@ pub async fn halt(to: &Nas, c: &Copy, limit: std::time::Duration) -> Said<Option
     let made = b.call("cronjob.create", form).await?;
     let id = made["id"].clone();
     let r = until_it_ends(&mut b, c, &id, limit).await;
+    if r.is_err() {
+        match what_runs(&mut b, &id).await {
+            Ok(list) => log::warn!("copy: {} does not end. What runs there:\n{list}", c.id),
+            Err(why) => log::warn!("copy: {} does not end, and what runs there is not known: {why}", c.id),
+        }
+    }
     // (the connection may be what failed)
     if b.call("cronjob.delete", json!([id])).await.is_err() {
         if let Err(why) = async { open(to).await?.call("cronjob.delete", json!([id])).await }.await {
@@ -280,19 +300,38 @@ pub async fn halt(to: &Nas, c: &Copy, limit: std::time::Duration) -> Said<Option
     r
 }
 
+/// The job of a replication that has not begun.
+async fn waiting(b: &mut Session, task: i64) -> Said<Option<Value>> {
+    let all = b.rows::<Value>("replication.query", json!([[["id", "=", task]]])).await?;
+    Ok(all.into_iter().find(|v| v["id"] == task && v["job"]["state"] == "WAITING").map(|v| v["job"]["id"].clone()).filter(|id| id.is_i64()))
+}
+
+async fn what_runs(b: &mut Session, job: &Value) -> Said<String> {
+    b.call("cronjob.update", json!([job, { "command": LIST, "stdout": false }])).await?;
+    let run = b.call("cronjob.run", json!([job, false])).await?;
+    b.wait(run.clone(), std::time::Duration::from_secs(30)).await?;
+    let all = b.rows::<Value>("core.get_jobs", json!([[["id", "=", run]]])).await?;
+    Ok(all.first().and_then(|j| j["logs_excerpt"].as_str()).unwrap_or("nothing").to_string())
+}
+
 async fn until_it_ends(b: &mut Session, c: &Copy, job: &Value, limit: std::time::Duration) -> Said<Option<i64>> {
     use crate::core::copies::Went;
     let start = std::time::Instant::now();
     while start.elapsed() < limit {
+        // (it stays as long as TrueNAS starts the copy again, so what is true after it is the end)
         let run = b.call("cronjob.run", json!([job, false])).await?;
-        b.wait(run, std::time::Duration::from_secs(60)).await?;
+        // (the command fails when the program is still there, whatever TrueNAS shows for the copy)
+        if let Err(why) = b.wait(run, std::time::Duration::from_secs(150)).await {
+            log::warn!("copy: the command that stops {} did not get through: {why}", c.id);
+            break;
+        }
         match now(b, c).await? {
-            Some(t) if t.went == Went::Running => {}
+            Some(t) if t.went == Went::Running => log::info!("copy: {} runs after a round of stopping", c.id),
             Some(t) if t.went == Went::Bad => return Ok(Some(t.at.unwrap_or_default())),
             _ => return Ok(None),
         }
     }
-    Err("The TrueNAS still copies. Try again, or look at Jobs on its web page.".into())
+    Err("It could not be stopped: the TrueNAS goes on copying. Logs on the About page have what runs there.".into())
 }
 
 /// Another hour, or older versions for longer or shorter.
@@ -300,12 +339,52 @@ pub async fn change(from: &Nas, to: &Nas, c: &Copy, days: u32, hour: u32) -> Sai
     let (mut a, mut b) = (open(from).await?, open(to).await?);
     let t = now(&mut b, c).await?.ok_or("This copy is not renewed any more.")?;
     let o = Order { source: t.source, pool: String::new(), days, hour };
+    let form = with(snapshots(&o), !t.off);
     match tasks_of(&mut a, &o.source).await?.first() {
-        Some(id) => a.call("pool.snapshottask.update", json!([id, snapshots(&o)])).await?,
+        Some(id) => a.call("pool.snapshottask.update", json!([id, form])).await?,
         // (somebody deleted it, so nothing new would be copied)
-        None => a.call("pool.snapshottask.create", json!([snapshots(&o)])).await?,
+        None => a.call("pool.snapshottask.create", json!([form])).await?,
     };
     b.call("replication.update", json!([t.id, { "schedule": schedule("15", hour), "lifetime_value": days, "lifetime_unit": "DAY" }])).await.map(|_| ())
+}
+
+fn with(mut form: Value, on: bool) -> Value {
+    form["enabled"] = json!(on);
+    form
+}
+
+/// Leaves everything as it is set up, but lets it rest, or go on. `shared`: another TrueNAS copies
+/// the same dataset, so its snapshots go on. Gives back what is good to know.
+pub async fn turn(from: Option<&Nas>, to: &Nas, c: &Copy, shared: bool, on: bool) -> Said<String> {
+    let mut b = open(to).await?;
+    let t = now(&mut b, c).await?.ok_or("This copy is not renewed any more.")?;
+    // (TrueNAS shows it as off at once then, but goes on copying)
+    if !on && t.went == crate::core::copies::Went::Running {
+        return Err("It is being copied now. Stop that first, then turn it off.".into());
+    }
+    let source = async {
+        let mut a = open(from.ok_or("It is not connected.")?).await?;
+        let all = tasks_of(&mut a, &t.source).await?;
+        for id in &all {
+            a.call("pool.snapshottask.update", json!([id, { "enabled": on }])).await?;
+        }
+        if on && all.is_empty() {
+            let o = Order { source: t.source.clone(), pool: String::new(), days: t.days, hour: t.hour };
+            a.call("pool.snapshottask.create", json!([snapshots(&o)])).await?;
+        }
+        Said::Ok(())
+    };
+    // (on: without new snapshots there would be nothing to copy)
+    let note = if on {
+        source.await.map_err(|why| format!("{} has to take snapshots for it again. {why}", t.host))?;
+        String::new()
+    } else if shared {
+        String::new()
+    } else {
+        source.await.err().map(|_| format!("It is turned off. {} could not be reached and still takes a snapshot of {} each night.", t.host, t.source)).unwrap_or_default()
+    };
+    b.call("replication.update", json!([t.id, { "enabled": on }])).await?;
+    Ok(note)
 }
 
 async fn tasks_of(a: &mut Session, source: &str) -> Said<Vec<i64>> {
@@ -512,25 +591,103 @@ mod tests {
         assert!(ends("tank/backups/nas-my photos").is_some());
     }
 
-    /// With the real pkill: two programs that look like the ones of TrueNAS, and only one goes.
+    /// Each in a session of its own, with a shell around it and an ssh before it. It never listens
+    /// to TERM and ends with its input, or not even then.
+    #[cfg(target_os = "linux")]
+    fn try_of_truenas(deaf: bool, n: &str) -> std::process::Command {
+        let mut c = std::process::Command::new("setsid");
+        // (the title, as perl shows its own script in the command: $0 sets all of it)
+        let zfs = format!("perl -e '$0=\"zfs recv -s -F -x mountpoint {n}\"; $SIG{{TERM}}=\"IGNORE\"; sysread STDIN, $b, 1; sleep 60 if {}'", deaf as u8);
+        c.args(["-w", "sh", "-c", &format!("perl -e '$0=\"ssh\"; sleep 61' | {zfs}; exit 7")]);
+        c
+    }
+
+    /// With the real pkill: the ssh of a copy goes, and its shell sees the end. One that does not
+    /// end even then goes by force. Those of other copies stay.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_command_finds_it() {
-        use std::os::unix::process::CommandExt;
         use std::process::Command;
-        let like = |args: &str| Command::new("bash").arg0(format!("zfs recv -s -F -x sharenfs {args}")).args(["-c", "read -t 20 < <(sleep 20)"]).spawn().unwrap();
-        // (only the name of the program is made up, so the pattern must not want the end of it)
-        let name = format!("pool{}/backups/a", std::process::id());
-        let mut all = [like(&name), like(&format!("{name}-2")), like(&format!("other/{name}"))];
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        let pattern = ends(&name).unwrap().replace("$'", "( -c .*)?$'").replace("1 2 3 4 5 6", "1");
-        assert!(Command::new("sh").args(["-c", &pattern]).status().unwrap().success());
-        let gone: Vec<bool> = all.iter_mut().map(|c| c.try_wait().unwrap().is_some()).collect();
+        let name = format!("pool{}/backups/nas-my.photos", std::process::id());
+        let names = [name.clone(), name.clone(), format!("{name}-2"), format!("other/{name}"), format!("{name} b"), name.replace("my.", "my-")];
+        let mut all: Vec<_> = names.iter().enumerate().map(|(i, n)| try_of_truenas(i == 0, n).spawn().unwrap()).collect();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let quick = ends(&name).unwrap().replace(&QUIET.to_string(), "3");
+        let done = Command::new("sh").args(["-c", &quick]).status().unwrap().success();
+        let gone: Vec<_> = all.iter_mut().map(|c| c.try_wait().unwrap().map(|s| s.code() == Some(7))).collect();
+        let _ = Command::new("pkill").args(["-KILL", "-f", &format!("^zfs recv .*{}", std::process::id())]).status();
         for c in &mut all {
             let _ = c.kill();
             let _ = c.wait();
         }
-        assert_eq!(gone, [true, false, false]);
+        assert!(done);
+        assert_eq!(gone, [Some(false), Some(true), None, None, None, None]);
+    }
+
+    /// The same waits as in the log of a real TrueNAS: 1, 2, 4 and 8 seconds, then it gives up.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn it_outlasts_the_tries_of_truenas() {
+        let name = format!("again{}/backups/x", std::process::id());
+        let n = name.clone();
+        let nas = std::thread::spawn(move || {
+            for wait in [1, 2, 4, 8, 0] {
+                assert!(!try_of_truenas(false, &n).status().unwrap().success());
+                std::thread::sleep(std::time::Duration::from_secs(wait));
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let start = std::time::Instant::now();
+        assert!(std::process::Command::new("sh").args(["-c", &ends(&name).unwrap()]).status().unwrap().success());
+        assert!(nas.is_finished() && start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+    }
+
+    #[tokio::test]
+    async fn rests_and_goes_on() {
+        let c = Copy { id: "pool/backups/nas-photos".into(), ..Default::default() };
+        let ((a, la), (b, lb)) = (nas(true, "", json!([])).await, nas(false, "", one("FINISHED")).await);
+        let calls = |l: &Log| { let all: Vec<_> = l.lock().unwrap().drain(..).filter(|c| c.0.ends_with(".update")).collect(); all };
+        assert_eq!(turn(Some(&a), &b, &c, false, false).await, Ok(String::new()));
+        assert_eq!(calls(&la), [("pool.snapshottask.update".to_string(), json!([21, { "enabled": false }]))]);
+        assert_eq!(calls(&lb), [("replication.update".to_string(), json!([3, { "enabled": false }]))]);
+        // another TrueNAS still needs the snapshots
+        turn(Some(&a), &b, &c, true, false).await.unwrap();
+        assert!(calls(&la).is_empty() && calls(&lb).len() == 1);
+        turn(Some(&a), &b, &c, true, true).await.unwrap();
+        assert!(calls(&la).len() == 1 && calls(&lb).len() == 1);
+        // the first one is away: off works, on does not
+        assert!(turn(None, &b, &c, false, false).await.unwrap().contains("still takes a snapshot"));
+        calls(&lb);
+        assert!(turn(None, &b, &c, false, true).await.is_err() && calls(&lb).is_empty());
+        // while it runs it would only look turned off
+        let (b, lb) = nas(false, "", one("RUNNING")).await;
+        assert!(turn(Some(&a), &b, &c, false, false).await.unwrap_err().contains("Stop that first"));
+        assert!(calls(&la).is_empty() && calls(&lb).is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_that_waits_is_called_off() {
+        let l: Log = Arc::default();
+        let seen = l.clone();
+        let b = server(move |m, p| {
+            Ok(match m {
+                "auth.login_ex" => json!({ "response_type": "SUCCESS" }),
+                "core.ping" => json!("pong"),
+                "replication.query" => {
+                    let mut all = one("PENDING");
+                    all[0]["job"] = json!({ "id": 31, "state": "WAITING" });
+                    all
+                }
+                _ => {
+                    seen.lock().unwrap().push((m.into(), p.clone()));
+                    json!(true)
+                }
+            })
+        })
+        .await;
+        let c = Copy { id: "pool/backups/nas-photos".into(), ..Default::default() };
+        assert!(halt(&b, &c, std::time::Duration::from_secs(5)).await.unwrap().is_some());
+        assert_eq!(*l.lock().unwrap(), [("core.job_abort".to_string(), json!([31]))]);
     }
 
     #[tokio::test]
@@ -573,7 +730,32 @@ mod tests {
         assert!(halt(&b, &c, long).await == Ok(None) && names(&l).is_empty());
         // one that does not end: nothing is left behind
         let (b, l) = serve(usize::MAX, "").await;
-        assert!(halt(&b, &c, std::time::Duration::from_millis(1)).await.unwrap_err().contains("still copies"));
+        assert!(halt(&b, &c, std::time::Duration::from_millis(1)).await.unwrap_err().contains("could not be stopped"));
+        assert_eq!(names(&l).last().unwrap(), "cronjob.delete");
+    }
+
+    /// Seen on a real TrueNAS: the copy shows as ended while its program goes on.
+    #[tokio::test]
+    async fn believes_the_program_and_not_what_truenas_shows() {
+        let l: Log = Arc::default();
+        let seen = l.clone();
+        let b = server(move |m, p| {
+            let ran = seen.lock().unwrap().iter().any(|c| c.0 == "cronjob.run");
+            Ok(match m {
+                "auth.login_ex" => json!({ "response_type": "SUCCESS" }),
+                "core.ping" => json!("pong"),
+                "cronjob.query" => json!([]),
+                "core.get_jobs" => json!([{ "id": 9, "state": "FAILED", "error": "exited with 1 (non-zero) exit status" }]),
+                "replication.query" => one(if ran { "ERROR" } else { "RUNNING" }),
+                _ => {
+                    seen.lock().unwrap().push((m.into(), p.clone()));
+                    json!({ "id": 9 })
+                }
+            })
+        })
+        .await;
+        let c = Copy { id: "pool/backups/nas-photos".into(), ..Default::default() };
+        assert!(halt(&b, &c, std::time::Duration::from_secs(5)).await.unwrap_err().contains("could not be stopped"));
         assert_eq!(names(&l).last().unwrap(), "cronjob.delete");
     }
 

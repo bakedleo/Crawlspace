@@ -44,6 +44,8 @@ pub struct Task {
     pub days: u32,
     pub hour: u32,
     pub went: Went,
+    /// It is turned off, so it does not run at night.
+    pub off: bool,
     /// When that was, in milliseconds since 1970.
     pub at: Option<i64>,
     pub why: String,
@@ -117,6 +119,7 @@ pub fn task(v: &Value) -> Option<(String, Task)> {
         days: v["lifetime_value"].as_u64().unwrap_or(30) as u32,
         hour,
         went,
+        off: v["enabled"] == false,
         at: s["datetime"]["$date"].as_i64(),
         why: s["error"].as_str().or(s["reason"].as_str()).unwrap_or_default().trim().into(),
         whole: s["last_snapshot"].is_string(),
@@ -213,7 +216,7 @@ impl Copy {
             Went::Bad => (Went::Bad, "Failed", format!("{of}. It failed {when}. {}", sentence(&t.why))),
             Went::Stopped => (Went::Stopped, "Stopped", format!("{of}. You stopped it {when}. The next time is at {:02}:15", t.hour)),
             Went::Waiting => (Went::Waiting, "Waiting", format!("{of}. The next time is at {:02}:15", t.hour)),
-            Went::Off => (Went::Off, "Turned off", format!("{of}. Somebody turned it off on the web page of the TrueNAS")),
+            Went::Off => (Went::Off, "Turned off", format!("{of}. Nothing new is copied until it is turned on again")),
         }
     }
 
