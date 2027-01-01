@@ -58,6 +58,10 @@ impl State {
         }
     }
 
+    pub fn is_any_reading(&self) -> bool {
+        !self.reading.is_empty()
+    }
+
     pub fn is_reading(&self, address: &str) -> bool {
         self.reading.iter().any(|a| a == address)
     }
@@ -81,8 +85,6 @@ pub enum Done {
 }
 
 pub enum Click {
-    /// The form, and the name of whom it is about.
-    Start(i32, String),
     /// The dataset as "address|path", and what may be done there.
     Level(String, i32),
     /// Takes one out of the group.
@@ -97,8 +99,6 @@ pub enum Click {
     DropGroup(String),
     /// Lets a number be given again.
     Free(i32),
-    CloseNotice,
-    Check,
 }
 
 pub fn wire(w: &MainWindow) {
@@ -109,14 +109,11 @@ pub fn wire(w: &MainWindow) {
     g.on_start_add(move |what| send(Click::StartAdd(what)));
     g.on_pick_add(move |i, on| send(Click::PickAdd(i, on)));
     g.on_add(move || send(Click::Add));
-    g.on_start(move |f, name| send(Click::Start(f, name.into())));
     g.on_save(move || send(Click::Save));
     g.on_renumber(move || send(Click::Renumber));
     g.on_free(move |n| send(Click::Free(n)));
     g.on_drop_member(move |name| send(Click::DropMember(name.into())));
     g.on_drop_group(move |name| send(Click::DropGroup(name.into())));
-    g.on_close_notice(move || send(Click::CloseNotice));
-    g.on_check(move || send(Click::Check));
 }
 
 impl App {
@@ -167,15 +164,11 @@ impl App {
     }
 
     pub fn show_people(&self) {
-        let Some(w) = self.main.as_ref().filter(|w| w.get_page() == 8) else { return };
+        let Some(w) = self.main.as_ref().filter(|w| w.get_page() == 8 || w.global::<People>().get_form() != 0) else { return };
         let g = w.global::<People>();
         let p = &self.people;
         g.set_servers(self.nas.list.len() as i32);
         g.set_busy(p.work.is_some());
-        let problems: Vec<String> = p.problems.iter().map(|(a, why)| format!("{a}: {why} What you change here is not changed there until it answers.")).collect();
-        g.set_problem(problems.join("\n").into());
-        g.set_ready(!p.all.is_empty());
-        view::people(&g, &p.all, &mut self.orders.borrow_mut().people);
         let gone = accounts::gone(&p.all, self.given());
         g.set_gone(gone.len() as i32);
         if g.get_form() == NUMBERS {
@@ -184,6 +177,7 @@ impl App {
         if matches!(g.get_form(), 1..=4) {
             self.show_account(&g);
         }
+        self.show_sheets();
     }
 
     /// The open person or group, as it is on the servers.
@@ -254,6 +248,11 @@ impl App {
         g.set_inside(0);
         g.set_message(SharedString::new());
         self.show_people();
+    }
+
+    /// How many UIDs and GIDs of deleted users and groups are not given again yet.
+    pub(super) fn gone_numbers(&self) -> usize {
+        accounts::gone(&self.people.all, self.given()).len()
     }
 
     fn given(&self) -> accounts::Given<'_> {
@@ -373,7 +372,7 @@ impl App {
         for (on, path) in &work.resets {
             let name = path.rsplit('/').next().unwrap_or_default();
             let bad: Vec<&str> = work.bad.iter().filter(|b| work.resets.len() == 1 || b.contains(name)).map(String::as_str).collect();
-            self.record(crawlspace::core::history::About::Access, format!("Reset the Permissions of {name} on {}", super::watch::short(on)), bad.join(" "), !bad.is_empty());
+            self.record(crawlspace::core::history::About::Access, "Reset the Permissions", format!("{name} on {}", super::watch::short(on)), bad.join(" "), !bad.is_empty());
         }
         if work.bad.is_empty() {
             self.say_nas(&work.said, false);
@@ -398,13 +397,16 @@ impl App {
         g.set_password(SharedString::new());
         g.set_form(0);
         g.set_inside(0);
+        // (the title is the first sentence, without its full stop)
+        let title = work.said.split(". ").next().unwrap_or_default().trim_end_matches('.').to_string();
+        let title = if work.good == 0 { format!("Failed: {title}") } else { title };
+        self.record(crawlspace::core::history::About::Access, title, "", bad.clone(), !bad.is_empty());
         let text = match (work.good, bad.is_empty()) {
             (0, _) => bad.clone(),
             (_, true) => work.said,
             _ => format!("{} {bad}", work.said),
         };
-        g.set_notice(text.into());
-        g.set_notice_bad(!bad.is_empty());
+        self.notice(&text, !bad.is_empty());
     }
 
     pub fn on_people_click(&mut self, c: Click) {
@@ -439,7 +441,6 @@ impl App {
                 }
             }
             Click::Add => self.add_picked(),
-            Click::Start(form, name) => self.start_form(form, &name),
             Click::Free(n) => {
                 if accounts::gone(&self.people.all, self.given()).contains(&(n as i64)) {
                     self.settings.freed.push(n as i64);
@@ -461,16 +462,10 @@ impl App {
                     self.do_deeds(all, format!("The group {name} is deleted."), vec![]);
                 }
             }
-            Click::Check => self.open_people(),
-            Click::CloseNotice => {
-                if let Some(w) = &self.main {
-                    w.global::<People>().set_notice(SharedString::new());
-                }
-            }
         }
     }
 
-    fn start_form(&mut self, form: i32, name: &str) {
+    pub(super) fn start_form(&mut self, form: i32, name: &str) {
         // (for a new one, to know which of the numbers that were set free nothing uses)
         if form == NUMBERS || !self.settings.freed.is_empty() {
             self.count_files();

@@ -1,13 +1,12 @@
 //! The page Backups: looks at what runs while somebody can see it, and stops it.
 
-use super::sheets::{root, At, Click, Task as Work, Who};
+use super::sheets::{root, At, Task as Work, Who};
 use super::*;
-use crate::{Copies, Sheets};
 use crawlspace::core::backups::{self as page, Board, Run as Running, Page};
 use crawlspace::core::copies::{stop_mark, Copy, Moved, Task, Went};
 use crawlspace::core::hardware::Backup;
 use crawlspace::core::history::About;
-use crawlspace::core::sheet::{Line, Sheet};
+use crawlspace::core::table::Row;
 use crawlspace::net::backups::Stop;
 use crawlspace::net::copies as work;
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,7 +19,7 @@ const QUIET: Duration = Duration::from_secs(15);
 #[derive(Default)]
 pub struct State {
     /// By connection.
-    boards: BTreeMap<String, Result<Board, String>>,
+    pub(super) boards: BTreeMap<String, Result<Board, String>>,
     /// The questions that have no answer yet.
     asking: BTreeSet<String>,
     all_at: Option<Instant>,
@@ -33,6 +32,8 @@ pub struct State {
     unstopped: Vec<String>,
     /// Machines whose backup the user stopped while Crawlspace waits for the end of it.
     halted: BTreeSet<Who>,
+    /// The copies that are turned off once they have stopped, as "TrueNAS/copy".
+    pub pausing: BTreeSet<String>,
 }
 
 pub enum Done {
@@ -83,21 +84,18 @@ async fn stop(client: Arc<Client>, host: Option<String>, r: &Running) -> Result<
 
 impl App {
     pub(super) fn on_backups(&self) -> bool {
-        self.main.as_ref().is_some_and(|w| w.get_page() == 12)
+        self.main.as_ref().is_some_and(|w| matches!(w.get_page(), 12 | 20))
     }
 
     /// Something of it can be seen.
     fn sees_backups(&self) -> bool {
         let Some(w) = self.main.as_ref().filter(|w| w.window().is_visible()) else { return false };
-        match self.sheets.stack.last() {
-            Some(at) => matches!(at, At::Kept(_)),
-            None => matches!(w.get_page(), 10 | 12) || !w.global::<Copies>().get_opened().is_empty(),
-        }
+        matches!(self.top(), Some(At::Kept(_) | At::Older(..))) || self.sheets.stack.is_empty() && matches!(w.get_page(), 10 | 12 | 17 | 20)
     }
 
     pub fn open_backups(&mut self) {
-        self.sheets.message.clear();
         self.look_at_backups();
+        self.look_for_left();
         self.show_sheets();
         self.backups_tick();
     }
@@ -115,9 +113,6 @@ impl App {
 
     fn show_backups(&self) {
         self.show_nas();
-        if !self.on_backups() {
-            self.show_sheets();
-        }
     }
 
     // ------------------------------------------------------------ asking
@@ -243,17 +238,34 @@ impl App {
 
     // ------------------------------------------------------------ the page
 
-    pub(super) fn backups_page(&self) -> Sheet {
-        let find = self.main.as_ref().map(|w| w.global::<Sheets>().get_find()).unwrap_or_default();
-        self.with_backups(|p| page::page(p, &find, &mut self.orders.borrow_mut().backups))
-    }
-
-    /// For the overview: what runs now.
-    pub(super) fn backup_runs(&self) -> Vec<Line> {
+    /// For the pages Overview and Activity: what runs now.
+    pub(super) fn backup_runs(&self) -> Vec<Row> {
         self.with_backups(page::runs)
     }
 
-    fn with_backups<R>(&self, make: impl Fn(&Page) -> R) -> R {
+    /// The same for one machine.
+    pub(super) fn running_row(&self, who: &Who) -> Option<Row> {
+        let r = self.backups.boards.get(&who.0)?.as_ref().ok()?.run_of(who.1)?;
+        let key = run_key(&who.0, r);
+        self.backup_runs().into_iter().find(|r| r.key == key)
+    }
+
+    /// Where a backup of this machine goes.
+    pub(super) fn store_for(&self, conn: &str, vmid: u32) -> Option<String> {
+        let board = self.backups.boards.get(conn).and_then(|b| b.as_ref().ok()).and_then(|b| b.store_for(vmid));
+        board.or_else(|| match self.sheets.looks.get(&(conn.to_string(), vmid)) {
+            Some(Ok(l)) => l.backup_stores.first().cloned(),
+            _ => None,
+        })
+    }
+
+    /// Proxmox has a storage for backups there, and may be told to use it each night.
+    pub(super) fn can_back_up(&self, conn: &str) -> bool {
+        let there = self.backups.boards.get(conn).and_then(|b| b.as_ref().ok()).is_some_and(|b| !b.stores.is_empty());
+        there && (self.demo || self.root.get(conn).is_some_and(|r| *r >= ssh::Root::Nightly))
+    }
+
+    pub(super) fn with_backups<R>(&self, make: impl FnOnce(&Page) -> R) -> R {
         let shown: Vec<&Host> = machines::shown(&self.hosts).collect();
         let hosts: Vec<page::Host> = shown
             .iter()
@@ -273,12 +285,18 @@ impl App {
         let busy = Work::BackUp(String::new()).busy();
         let starting: Vec<String> = self.sheets.working.iter().filter(|(_, t)| *t == busy).map(|((h, v), _)| format!("vm {h}/{v}")).chain(self.backups.starting.clone()).collect();
         let stopping: Vec<String> = self.backups.stopping.iter().cloned().collect();
+        let mut sets: Vec<page::Set> = vec![];
+        for (a, r) in self.nas.readings() {
+            sets.extend(r.datasets.iter().filter(|d| d.is_ours()).map(|d| page::Set { nas: a, id: &d.id, nightly: r.nights.iter().any(|n| n.dataset == d.id), taken: r.taken.get(&d.id).copied(), locked: d.locked }));
+        }
+        sets.sort_by_key(|s| s.id.rsplit('/').next().unwrap_or_default().to_lowercase());
         make(&Page {
+            sets: &sets,
+            left: self.left(),
             hosts: &hosts,
             nas: self.nas.list.len(),
             reading: self.nas.list.values().any(|o| o.reading.is_none() && o.is_reading()),
             copies: &copies,
-            more: self.nas.list.len() > 1,
             starting: &starting,
             stopping: &stopping,
             unstopped: &self.backups.unstopped,
@@ -287,66 +305,10 @@ impl App {
         })
     }
 
-    /// The datasets that can get a backup.
-    pub(super) fn add_page(&self) -> Sheet {
-        let mut all: Vec<(String, String, String)> = vec![];
-        for (a, r) in self.nas.readings() {
-            for d in r.datasets.iter().filter(|d| d.is_ours() && !d.locked && self.copy_of(a, &d.id).is_none()) {
-                all.push((format!("{a}/{}", d.id), d.name().into(), format!("{} on {}, {}", d.id, watch::short(a), machines::size(d.used))));
-            }
-        }
-        all.sort_by_key(|(key, name, _)| (name.to_lowercase(), key.clone()));
-        page::pick(&all)
-    }
-
-    /// On the page of a machine: its backup that runs now.
-    pub(super) fn running_line(&self, who: &Who) -> Option<Line> {
-        let r = self.backups.boards.get(&who.0)?.as_ref().ok()?.run_of(who.1)?;
-        Some(page::run_line(&who.0, r, Some("Backing Up"), self.backups.stopping.contains(&run_key(&who.0, r))))
-    }
-
     // ------------------------------------------------------------ clicks
 
-    /// Gives back what is not about backups.
-    pub(super) fn backups_click(&mut self, at: Option<&At>, c: Click) -> Option<Click> {
-        let (word, rest) = match &c {
-            Click::Act(key, _) | Click::Open(key) => key.split_once(' ').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default(),
-            _ => Default::default(),
-        };
-        match (at, &c, word.as_str()) {
-            (Some(At::Kept(_)), Click::Act(..), "run") => self.stop_run(&rest),
-            (Some(At::AddBackup), Click::Open(_), "add") => {
-                let Some((nas, id)) = rest.split_once('/') else { return None };
-                self.close_sheets();
-                self.on_copy_click(copies::Click::BackUp(nas.into(), vec![id.into()]));
-            }
-            (None, Click::Act(..), "stop" | "run") if self.on_overview() => self.stop_it(&word, &rest),
-            (None, Click::Open(_), "copy") if self.on_overview() => {
-                self.open_main(12);
-                self.on_copy_click(copies::Click::Open(rest));
-            }
-            (None, ..) if !self.on_backups() => return Some(c),
-            (None, Click::Tool, _) => {
-                self.look_at_backups();
-                self.read_nas();
-                self.backups_tick();
-            }
-            (None, Click::Act(..), "head") => self.open_sheet(At::AddBackup),
-            (None, Click::Act(..), "copy") => self.on_copy_click(copies::Click::NowOf(rest)),
-            (None, Click::Act(..), "stop" | "run") => self.stop_it(&word, &rest),
-            (None, Click::Act(..), "vm") => self.back_up_machine(&rest),
-            (None, Click::Open(_), "copy") => self.on_copy_click(copies::Click::Open(rest)),
-            (None, Click::Open(_), "vm") => {
-                if let Some(who) = Self::who(&rest) {
-                    self.open_sheet(At::Kept(who));
-                }
-            }
-            _ => return Some(c),
-        }
-        None
-    }
-
-    fn stop_it(&mut self, word: &str, rest: &str) {
+    /// "stop copy TrueNAS/id" or "run connection/task", without the first word.
+    pub(super) fn stop_it(&mut self, word: &str, rest: &str) {
         match (word, rest.strip_prefix("copy ").and_then(|k| self.copy_at(k))) {
             ("run", _) => self.stop_run(rest),
             (_, Some((on, c))) => self.stop_copy(on, c),
@@ -354,20 +316,21 @@ impl App {
         }
     }
 
-    fn who(key: &str) -> Option<Who> {
+    pub(super) fn who(key: &str) -> Option<Who> {
         let (host, vmid) = key.rsplit_once('/')?;
         Some((host.into(), vmid.parse().ok()?))
     }
 
+    /// By "connection/number", from the page Backups.
     pub(super) fn back_up_machine(&mut self, key: &str) {
         let Some(who) = Self::who(key) else { return };
-        let Some(Ok(b)) = self.backups.boards.get_mut(&who.0) else { return };
-        let Some(to) = b.store_for(who.1) else { return };
         if self.demo {
-            b.runs.push(Running { node: "pve".into(), id: page::demo_id("pve", who.1), only: Some(who.1), started: chrono::Utc::now().timestamp(), ..Default::default() });
+            if let Some(Ok(b)) = self.backups.boards.get_mut(&who.0) {
+                b.runs.push(Running { node: "pve".into(), id: page::demo_id("pve", who.1), only: Some(who.1), started: chrono::Utc::now().timestamp(), ..Default::default() });
+            }
             return self.show_backups();
         }
-        self.start_task(&who, Work::BackUp(to));
+        self.back_up_now(&who);
         // (to see it run soon)
         self.look_at_backups();
     }
@@ -380,7 +343,7 @@ impl App {
         if !self.backups.stopping.insert(run_key(host, &r)) {
             return;
         }
-        self.sheets.message.clear();
+        self.notice("", false);
         if let Some(who) = r.only.map(|v| (host.to_string(), v)).filter(|w| self.sheets.working.contains_key(w)) {
             self.backups.halted.insert(who);
         }
@@ -405,10 +368,7 @@ impl App {
     fn run_stopped(&mut self, host: String, r: Running, how: Result<Stop, String>) {
         self.backups.stopping.remove(&run_key(&host, &r));
         self.look_at_backups();
-        let what = match r.only.or(r.vmid()) {
-            Some(v) => format!("the Backup of {}", self.name_of(&(host.clone(), v))),
-            None => "a Backup Job".into(),
-        };
+        let what = r.only.or(r.vmid()).map_or("Several Machines".into(), |v| self.name_of(&(host.clone(), v)));
         if let Some(Ok(b)) = self.backups.boards.get_mut(&host).filter(|_| how.is_ok()) {
             b.runs.retain(|o| o.id != r.id);
             if let (true, Some(v)) = (self.demo, r.only) {
@@ -427,17 +387,15 @@ impl App {
 
     /// Writes down how a stop went, and says it. Ok(false): it was through before.
     fn told_stop(&mut self, what: &str, how: Result<bool, String>) {
-        let small = what.replacen("the Backup", "the backup", 1).replacen("a Backup Job", "the backup job", 1);
-        let small = crawlspace::core::sheet::upper(&small);
         match how {
             Ok(true) => {
-                self.record(About::Backup, format!("Stopped {what}"), "", false);
-                self.say_sheet(&format!("{small} is stopped."), false);
+                self.record(About::Backup, "Stopped the Backup", what, "", false);
+                self.show_sheets();
             }
-            Ok(false) => self.say_sheet(&format!("{small} was done before it could be stopped."), false),
+            Ok(false) => self.say_sheet(&format!("The backup of {what} was done before it could be stopped."), false),
             Err(why) => {
                 log::warn!("stopping a backup: {why}");
-                self.record(About::Backup, format!("Stopping {what} Failed"), why.clone(), true);
+                self.record(About::Backup, "Stopping the Backup Failed", what, why.clone(), true);
                 self.say_sheet(&why, true);
             }
         }
@@ -452,7 +410,7 @@ impl App {
         if !self.backups.stopping.insert(copy_key(&on, &c.id)) {
             return;
         }
-        self.sheets.message.clear();
+        self.notice("", false);
         if self.demo {
             slint::Timer::single_shot(Duration::from_millis(1500), move || done(Done::Copy(on.clone(), Box::new(c.clone()), Ok(Some(chrono::Utc::now().timestamp_millis())))));
         } else {
@@ -481,35 +439,17 @@ impl App {
         }
         self.backups.quiet_at = None;
         self.watch.soon();
-        let name = c.task.as_ref().map_or(c.name(), |t| t.source.rsplit('/').next().unwrap_or_default()).to_string();
-        let open = self.main.as_ref().map(|w| w.global::<Copies>()).filter(|g| g.get_opened() == format!("{on}/{}", c.id).as_str());
-        // (the page of the copy has its own place for it)
-        if let (Some(g), Err(why)) = (&open, &how) {
-            g.set_message(why.as_str().into());
+        let title = self.copy_title(&on, &c);
+        let pause = self.backups.pausing.remove(&format!("{on}/{}", c.id)) && how.is_ok();
+        self.told_stop(&title, how.map(|at| at.is_some()));
+        if pause {
+            if let Some((on, c)) = self.copy_at(&format!("{on}/{}", c.id)) {
+                self.pause_copy(on, c);
+            }
         }
-        self.told_stop(&format!("the Backup of {name}"), how.map(|at| at.is_some()));
     }
 
     // ------------------------------------------------------------ the demo
-
-    pub(super) fn demo_turn(&mut self, on: &str, id: &str, go: bool) {
-        let c = self.nas.list.get_mut(on).and_then(|o| o.reading.as_mut()).and_then(|r| r.copies.iter_mut().find(|c| c.id == id));
-        if let Some(t) = c.and_then(|c| c.task.as_mut()) {
-            t.off = !go;
-            if t.went != Went::Running {
-                t.went = if go { Went::Good } else { Went::Off };
-            }
-        }
-        self.show_backups();
-    }
-
-    pub(super) fn demo_copy(&mut self, on: &str, id: &str) {
-        let c = self.nas.list.get_mut(on).and_then(|o| o.reading.as_mut()).and_then(|r| r.copies.iter_mut().find(|c| c.id == id));
-        if let Some(t) = c.and_then(|c| c.task.as_mut()) {
-            (t.went, t.moved) = (Went::Running, Moved { percent: Some(0), sent: 0, total: 48 << 30 });
-        }
-        self.show_backups();
-    }
 
     fn demo_tick(&mut self) {
         let now = chrono::Utc::now();

@@ -11,7 +11,7 @@ use crawlspace::core::health::{places, Version};
 use crawlspace::core::history::{About, Event, History};
 use crawlspace::core::machines::Machine;
 use crawlspace::core::pages;
-use crawlspace::core::sheet::{ic, Line, Sheet, BAD};
+use crawlspace::core::sheet::{ic, Line, Sheet};
 use crawlspace::core::ubuntu::MountState;
 use crawlspace::core::storage;
 use crawlspace::core::watch::{Item, Place as Spot, Space, State as Is};
@@ -44,6 +44,8 @@ pub enum At {
     Event(String),
     /// A copy that is not renewed any more: its TrueNAS and its dataset.
     Ended(String, String),
+    /// Snapshots that no backup needs any more.
+    Left,
 }
 
 /// What is done with a machine.
@@ -165,7 +167,7 @@ pub struct State {
     to: (usize, usize),
     pub(super) typed: String,
     free: Option<bool>,
-    naming: Option<String>,
+    pub(super) naming: Option<String>,
     // one app
     details: Option<Details>,
     follow: bool,
@@ -180,6 +182,8 @@ pub struct State {
     dropping: Option<Dropping>,
     pub(super) nodes: HashMap<(String, String), Node>,
     pub history: History,
+    /// Containers that wait for their new image: user@host, and the id.
+    pub(super) images: Vec<(String, String)>,
     /// The servers that are updated by the weekly plan now.
     pub weekly: Vec<String>,
 }
@@ -195,6 +199,8 @@ pub enum Done {
     Temperatures(String, BTreeMap<String, i64>),
     Versions(String, String, Result<Vec<Version>, String>),
     Dropped(String, String, usize, Option<String>),
+    /// The day for the scrubs was set on a TrueNAS, or why not.
+    Scrubs(String, Result<(), String>),
     /// After a button on the page of a TrueNAS.
     Nas(String, String, Result<Box<crawlspace::core::nas::Reading>, String>),
     /// How many went, and if they were for a backup.
@@ -409,6 +415,10 @@ impl App {
         self.by_place(&w.get_opened())
     }
 
+    pub(super) fn server_name(&self, target: &str) -> String {
+        self.servers().into_iter().find(|s| s.target == target).map_or(target.to_string(), |s| s.name)
+    }
+
     /// From "whole/number".
     pub(super) fn by_place(&self, key: &str) -> Option<Who> {
         let (whole, vmid) = key.rsplit_once('/')?;
@@ -519,6 +529,7 @@ impl App {
             At::App(..) => "App",
             At::Event(_) => "Activity",
             At::Ended(..) => "Ended Backup",
+            At::Left => "Leftover Snapshots",
         }
     }
 
@@ -687,6 +698,7 @@ impl App {
             }
             At::Older(nas, id) => Sheet { lines: self.kept_lines(nas, id), ..Default::default() },
             At::Ended(nas, id) => self.ended_page(nas, id),
+            At::Left => self.left_page(),
             At::Event(key) => match s.history.events.iter().find(|e| board::event_key(e) == *key) {
                 Some(e) => board::event(e),
                 None => gone("Activity", "It Was Removed"),
@@ -1052,7 +1064,7 @@ impl App {
         });
     }
 
-    fn renew_next(&mut self) {
+    pub(super) fn renew_next(&mut self) {
         if let Some(who) = self.sheets.renewing.first().cloned() {
             self.start_task(&who, Task::Certificates);
             if !self.sheets.working.contains_key(&who) {
@@ -1062,6 +1074,11 @@ impl App {
             }
         }
         self.show_sheets();
+    }
+
+    /// Something was picked under Hardware.
+    pub(super) fn is_changed(&self) -> bool {
+        self.sheets.wish.is_some()
     }
 
     /// Something is done with the machine now, so it can't be turned on or off.
@@ -1615,6 +1632,9 @@ impl App {
         if let Some(at @ At::App(..)) = self.sheets.stack.last().filter(|_| self.sheets.follow).cloned() {
             self.read_app(at, false);
         }
+        if !self.sheets.images.is_empty() {
+            self.next_images();
+        }
         if self.demo {
             return;
         }
@@ -1624,6 +1644,7 @@ impl App {
             self.tidy_copies();
         }
         self.look_certificates(false);
+        self.look_at_images(false);
         self.weekly_tick();
     }
 
@@ -1826,6 +1847,12 @@ impl App {
                     Err(why) => return self.say_sheet(&why, true),
                 }
                 self.warn("");
+            }
+            Done::Scrubs(address, r) => {
+                self.record(About::Disk, "Changed the Day of the Scrubs", short(&address), r.as_ref().err().cloned().unwrap_or_default(), r.is_err());
+                if let Err(why) = r {
+                    return self.say_sheet(&format!("{}: {why}", short(&address)), true);
+                }
             }
             Done::Tidied(address, n, backup) => {
                 if n > 0 {

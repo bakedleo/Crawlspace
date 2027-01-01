@@ -6,7 +6,7 @@ use crate::{Look, Machines, MainWindow, Nav, New, PanelWindow};
 use crawlspace::core::appearance::{ThemeMode, DEFAULT_SCHEME};
 use crawlspace::core::create::{self, Place};
 use crawlspace::core::icon::ICONS;
-use crawlspace::core::machines::{self, overview, Action, Host, Link, Progress, Reading};
+use crawlspace::core::machines::{self, Action, Host, Link, Progress, Reading};
 use crawlspace::core::pattern::Pattern;
 use crawlspace::core::settings::{clean_address, proxmox_command, split_token, Connection, Settings};
 use crawlspace::core::ssh::{self, KeyState};
@@ -706,7 +706,6 @@ impl App {
             wire_main(&w);
             wire_machines(&w.global::<Machines>());
             wire_new(&w);
-            watch::wire(&w.global::<crate::Watch>());
             listen(&w);
             self.main = Some(w);
             self.edit("");
@@ -1769,13 +1768,13 @@ impl App {
                 self.notice("", false);
                 self.entered();
                 match page {
-                    0 | 16 => {
+                    0 | 10 | 16 => {
                         self.look_certificates(false);
                         self.open_servers();
-                    }
-                    10 => {
-                        self.look_certificates(false);
-                        self.open_servers();
+                        if page == 16 {
+                            self.look_at_images(false);
+                            self.ask_nodes(false);
+                        }
                     }
                     11 => {
                         self.look_at_all_apps();

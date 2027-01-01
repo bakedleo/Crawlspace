@@ -140,7 +140,7 @@ impl App {
     }
 
     /// The connected TrueNAS that a copy comes from.
-    fn origin(&self, t: &Task) -> Option<(&String, &nas::One)> {
+    pub(super) fn origin(&self, t: &Task) -> Option<(&String, &nas::One)> {
         self.nas.list.iter().find(|(a, _)| host_of(a).eq_ignore_ascii_case(&t.host))
     }
 
@@ -577,7 +577,7 @@ impl App {
         let from = self.left_from(on, &c);
         let problem = self.becomes(on, &c).err().unwrap_or_default();
         let lines = storage::ended(&storage::Ended { on, copy: &c, from: from.as_ref().map(|(a, i)| (a.as_str(), i.as_str())), name: &self.sheets.typed, problem: &problem, can_open: !c.path.is_empty() && !c.empty, busy });
-        Sheet { title, state, state_text, lines, ..Default::default() }
+        Sheet { title, state: state.unwrap_or(IDLE), state_text, lines, ..Default::default() }
     }
 
     pub(super) fn ended_act(&mut self, on: String, id: String, key: &str, word: &str) {
