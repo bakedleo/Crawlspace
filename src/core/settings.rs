@@ -13,7 +13,7 @@ pub struct Connection {
     /// Never changes; also when the name or the address does.
     pub id: String,
     pub name: String,
-    /// Host or host:port.
+    /// Host or host:port. Of a cluster, the host that is used first.
     pub address: String,
     /// Such as crawlspace@pve!app-1a2b
     pub token_id: String,
@@ -21,8 +21,62 @@ pub struct Connection {
     pub token_secret_enc: String,
     /// SHA-256 of the certificate seen at first contact, hex.
     pub fingerprint: String,
-    /// The hosts of its cluster, to use when this one is off.
+    /// The hosts that Crawlspace found in its cluster, to use when this one is off.
     pub peers: Vec<Peer>,
+    /// The hosts that the user put in order, the first one too. Empty: only `address` is known, as
+    /// in the settings of 0.9.1 and before.
+    pub hosts: Vec<Peer>,
+    /// The name of its cluster, as read last. Empty for a server of its own.
+    pub cluster: String,
+}
+
+impl Connection {
+    /// The hosts that the user typed, the one to use first at the start.
+    pub fn order(&self) -> Vec<Peer> {
+        // (an older version writes only the address)
+        match self.hosts.first() {
+            Some(h) if h.address == self.address => self.hosts.clone(),
+            _ => vec![Peer { name: String::new(), address: self.address.clone(), fingerprint: self.fingerprint.clone() }],
+        }
+    }
+
+    pub fn set_order(&mut self, hosts: Vec<Peer>) {
+        if let Some(first) = hosts.first() {
+            self.address = first.address.clone();
+            self.fingerprint = first.fingerprint.clone();
+            self.hosts = hosts;
+        }
+    }
+
+    /// All hosts in the order in which they are used: the user's, then the others of the cluster.
+    pub fn all_hosts(&self) -> Vec<Peer> {
+        let mut all = self.order();
+        for p in &self.peers {
+            if !all.iter().any(|h| h.is(p)) {
+                all.push(p.clone());
+            }
+        }
+        all
+    }
+
+    /// Puts other hosts in, from top to bottom. What is known of the old ones stays, and when none
+    /// of them is left, this is another server.
+    pub fn put_hosts(&mut self, addresses: &[String]) {
+        let old = self.all_hosts();
+        let known = |a: &String| old.iter().find(|h| &h.address == a).cloned();
+        if !addresses.iter().any(|a| known(a).is_some()) {
+            self.peers.clear();
+            self.cluster.clear();
+        }
+        self.set_order(addresses.iter().map(|a| known(a).unwrap_or_else(|| Peer { address: a.clone(), ..Default::default() })).collect());
+    }
+
+    /// The next certificate of this host is the right one.
+    pub fn forget_certificate(&mut self, address: &str) {
+        let mut hosts = self.order();
+        hosts.iter_mut().chain(&mut self.peers).filter(|h| h.address == address).for_each(|h| h.fingerprint.clear());
+        self.set_order(hosts);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -31,6 +85,18 @@ pub struct Peer {
     pub name: String,
     pub address: String,
     pub fingerprint: String,
+}
+
+impl Peer {
+    /// The address without the port.
+    pub fn host(&self) -> &str {
+        self.address.split(':').next().unwrap_or_default()
+    }
+
+    /// Whether both are the same host. The name is empty until it is known.
+    pub fn is(&self, other: &Peer) -> bool {
+        self.host() == other.host() || !self.name.is_empty() && self.name == other.name
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -238,6 +304,14 @@ impl Settings {
             c.token_secret_enc = same.map(|o| o.token_secret_enc.clone()).unwrap_or_default();
             c.fingerprint = same.map(|o| o.fingerprint.clone()).unwrap_or_default();
             c.peers = same.map(|o| o.peers.clone()).unwrap_or_default();
+            c.cluster = same.map(|o| o.cluster.clone()).unwrap_or_default();
+            // (the token that is here goes only to hosts that are known here)
+            let here = same.map(Connection::all_hosts);
+            let keep = |h: &Peer| match &here {
+                Some(all) => all.iter().find(|o| o.address == h.address).cloned(),
+                None => Some(Peer { fingerprint: String::new(), ..h.clone() }),
+            };
+            c.hosts = c.hosts.iter().filter_map(keep).collect();
         }
         for t in &mut s.truenas {
             let same = self.truenas.iter().find(|o| o.address == t.address && o.user == t.user);
@@ -488,6 +562,43 @@ mod tests {
         let moved = here.from_file(&text.replace("nas.lan", "evil.lan")).unwrap();
         assert!(moved.truenas[0].key_enc.is_empty() && !moved.truenas[0].key_ours);
         assert!(here.from_file("{}").is_err() && here.from_file("x").is_err());
+    }
+
+    #[test]
+    fn hosts_in_order() {
+        let peer = |n: &str, a: &str, f: &str| Peer { name: n.into(), address: a.into(), fingerprint: f.into() };
+        let of = |c: &Connection| c.all_hosts().iter().map(|h| h.address.clone()).collect::<Vec<_>>();
+        // as an older version wrote it
+        let old = r#"{"id":"a","address":"pve1.lan","tokenSecretEnc":"x","fingerprint":"f1","peers":[{"name":"pve1","address":"pve1.lan","fingerprint":"f1"},{"name":"pve2","address":"pve2.lan","fingerprint":"f2"}]}"#;
+        let mut c: Connection = serde_json::from_str(old).unwrap();
+        assert_eq!(of(&c), ["pve1.lan", "pve2.lan"]);
+        // the other one first: each keeps its certificate
+        c.put_hosts(&["pve2.lan".into(), "pve1.lan".into()]);
+        assert_eq!((c.address.as_str(), c.fingerprint.as_str(), c.hosts[1].fingerprint.as_str()), ("pve2.lan", "f2", "f1"));
+        assert_eq!(of(&c), ["pve2.lan", "pve1.lan"]);
+        // a name that DNS has for the same host is not there twice
+        c.set_order(vec![peer("pve2", "attic.lan", "f2")]);
+        assert_eq!(of(&c), ["attic.lan", "pve1.lan"]);
+        c.forget_certificate("pve1.lan");
+        assert_eq!((c.peers[0].fingerprint.as_str(), c.fingerprint.as_str()), ("", "f2"));
+        // an older version changed the address in between
+        c.address = "pve9.lan".into();
+        assert_eq!(c.order(), [peer("", "pve9.lan", "f2")]);
+        // another server has nothing of this one
+        c.put_hosts(&["other.lan".into()]);
+        assert_eq!((of(&c), c.fingerprint.as_str()), (vec!["other.lan".to_string()], ""));
+    }
+
+    #[test]
+    fn a_file_adds_no_host_that_gets_the_token() {
+        let mut c = Connection { address: "pve1.lan".into(), token_id: "t@pve!x".into(), token_secret_enc: "S".into(), ..Default::default() };
+        c.put_hosts(&["pve1.lan".into(), "pve2.lan".into()]);
+        let here = Settings { connections: vec![c], ..Default::default() };
+        let read = here.from_file(&here.to_file().replace("pve2.lan", "evil.lan")).unwrap();
+        assert_eq!(read.connections[0].all_hosts().len(), 1);
+        assert_eq!(here.from_file(&here.to_file()).unwrap().connections, here.connections);
+        // on another PC the order stays, and the token is missing anyway
+        assert_eq!(Settings::default().from_file(&here.to_file()).unwrap().connections[0].all_hosts().len(), 2);
     }
 
     #[test]

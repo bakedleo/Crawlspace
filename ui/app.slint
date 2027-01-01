@@ -19,13 +19,13 @@ import { GeneralPage, DefaultsPage, AddressesPage, FirstIp } from "general.slint
 import { Watch, WarningsPage, PoolRow, WarnRow } from "watch.slint";
 export { Watch, PoolRow, WarnRow }
 export { FirstIp } from "general.slint";
-import { ConnectionsPage, ConnectionRow, LeftoverRow } from "connections.slint";
+import { ConnectionsPage, ConnectionRow, LeftoverRow, HostLine } from "connections.slint";
 export { ConnectionRow } from "connections.slint";
 import { New, StepRow, ShareChoice } from "create.slint";
 import { Sheets, SheetView, SheetPage, SheetLine, Meter } from "sheet.slint";
 export { Sheets, SheetPage, SheetLine, Meter }
 export { UnfinishedRow, MachineGroup } from "machines.slint";
-export { LeftoverRow } from "connections.slint";
+export { HostLine, LeftoverRow } from "connections.slint";
 export { Look, Machines, PanelWindow, New, Nav, StepRow, ShareChoice }
 
 export struct IconTile { name: string, image: image }
@@ -310,7 +310,13 @@ export component MainWindow inherits Window {
     in-out property <int> c-form;
     in property <ConnectionRow> c-row;
     in-out property <bool> c-replacing;
-    callback add-connection();
+    in property <bool> c-cluster;
+    in-out property <[HostLine]> c-hosts;
+    in-out property <bool> c-hosts-changed;
+    in property <string> c-nameless;
+    callback add-host();
+    callback drop-host(int);
+    callback add-connection(bool);
     in property <ConnectionRow> unifi;
     in-out property <string> u-address;
     in-out property <string> u-user;
@@ -520,7 +526,13 @@ export component MainWindow inherits Window {
                 remove-left(mac) => { root.remove-left(mac); }
                 current: root.c-row;
                 replacing <=> root.c-replacing;
-                add => { root.add-connection(); }
+                cluster: root.c-cluster;
+                hosts <=> root.c-hosts;
+                hosts-changed <=> root.c-hosts-changed;
+                nameless: root.c-nameless;
+                add-host => { root.add-host(); }
+                drop-host(i) => { root.drop-host(i); }
+                add(cluster) => { root.add-connection(cluster); }
                 back => { root.edit-connection(""); }
                 name <=> root.c-name;
                 address <=> root.c-address;
