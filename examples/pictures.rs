@@ -979,6 +979,29 @@ mod tests {
         assert_eq!((w.get_page(), w.global::<New>().get_open()), (5, false));
     }
 
+    /// What is not saved is listed at the top of a dataset's page, and what the user works on stays
+    /// where it is meanwhile.
+    #[test]
+    fn what_is_not_saved_moves_nothing() {
+        let _ = slint::platform::set_platform(Box::new(Paper(Instant::now())));
+        let w = MainWindow::new().unwrap();
+        let g = w.global::<Shares>();
+        truenas(&g, "shares-open");
+        let all = g.get_changes();
+        g.set_changes(Default::default());
+        w.set_page(7);
+        w.show().unwrap();
+        // (a page that has just opened stays at its top)
+        (draw(), draw());
+        // (without the scroll bar, the bar with the buttons, and the Backup row, which waits for Save)
+        let middle = || draw().chunks(1040).take(800).skip(210).flat_map(|l| l[260..1000].to_vec()).collect::<Vec<_>>();
+        let was = middle();
+        g.set_changes(all.clone());
+        assert!(middle() == was, "it moved when the list came");
+        g.set_changes(Default::default());
+        assert!(middle() == was, "it moved when the list went");
+    }
+
     fn view_key(w: &MainWindow, name: &str) -> String {
         let hosts = w.global::<Machines>().get_hosts();
         let found = hosts.iter().find_map(|h| h.machines.iter().find(|m| m.name == name).map(|m| format!("{}/{}", h.whole, m.vmid)));
