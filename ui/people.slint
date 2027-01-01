@@ -1,29 +1,14 @@
-// The page of the people and groups of all TrueNAS servers, and what each of them can open.
-import { Button, LineEdit, Switch } from "std-widgets.slint";
-import { Look, Ic, Page, Gap, Mid, Hint, SettingCard, RowCard, AskRow, EndCard, EmptyCard, Heading, WhoRow, PickRow, WhoList, AddPage, ListWays, NothingFits } from "shared.slint";
+// The pages of a user and a group, and what each of them can open. The list is core/storage.rs.
+import { LineEdit, Switch } from "std-widgets.slint";
+import { Look, Button, Ic, Page, Gap, Mid, Hint, SettingCard, RowCard, AskRow, EndCard, EmptyCard, Heading, WhoRow, PickRow, WhoList, AddPage } from "shared.slint";
 
-// a person or a group. state: what is not the same on all TrueNAS servers, or ""
-export struct AccountRow { name: string, details: string, state: string }
 // the number of somebody who was deleted. used: files or permissions still have it
 export struct NumberRow { number: int, details: string, used: bool, ready: bool }
 
 export global People {
     // how many TrueNAS servers are connected
     in property <int> servers;
-    in property <bool> ready;
     in property <bool> busy;
-    in property <string> problem;
-    in property <string> notice;
-    in property <bool> notice-bad;
-    in property <[AccountRow]> members;
-    in property <[AccountRow]> groups;
-    // there are some, also if the search and Show leave none
-    in property <bool> any-member;
-    in property <bool> any-group;
-    in-out property <string> find;
-    callback searched();
-    in property <ListWays> ways;
-    callback way(int, int);
     // 0 the lists, 1 a new person, 2 a new group, 3 the person `name`, 4 the group `name`,
     // 6 the numbers of deleted ones
     in-out property <int> form;
@@ -56,7 +41,6 @@ export global People {
     // Save changes permissions, too
     in property <bool> opening;
     in property <string> message;
-    callback start(int, string);
     callback leave(string);
     callback level(string, int);
     callback start-add(int);
@@ -70,22 +54,17 @@ export global People {
     callback free(int);
     callback drop-member(string);
     callback drop-group(string);
-    callback close-notice();
-    // asks all TrueNAS servers again
-    callback check();
 }
 
 // Its groups, or its people, each with a button to take it out.
 component With inherits VerticalLayout {
     in property <string> none;
-    spacing: 6px;
     if People.with.length == 0: Hint { text: root.none; }
-    for w in People.with: RowCard { icon: Ic.kind(w.kind); title: w.name; sub: w.details; Mid { Button { text: "Remove"; accessible-label: "Remove " + w.name; enabled: !People.busy; clicked => { People.leave(w.key); } } } }
+    for w[i] in People.with: RowCard { top: i == 0; bottom: i == People.with.length - 1; icon: Ic.kind(w.kind); title: w.name; sub: w.details; Mid { Button { text: "Remove"; accessible-label: "Remove " + w.name; enabled: !People.busy; clicked => { People.leave(w.key); } } } }
 }
 
 component Opens inherits VerticalLayout {
     in property <string> none;
-    spacing: 6px;
     if People.opens.length == 0: Hint { text: root.none; }
     WhoList { rows: People.opens; of: " for " + People.name; enabled: !People.busy; level(key, how) => { People.level(key, how); } }
 }
@@ -93,37 +72,37 @@ component Opens inherits VerticalLayout {
 // A person, a new one or one that is there.
 component PersonPage inherits Page {
     property <bool> new: People.form == 1;
-    of: "Users and Groups";
-    title: root.new ? "Add a Person" : People.name;
+    of: "Storage";
+    title: root.new ? "Add a User" : People.name;
     back => { People.password = ""; People.form = 0; }
     save: root.new ? "Add" : "Save";
-    save-label: root.new ? "Add the Person" : "Save the Person";
+    save-label: root.new ? "Add the User" : "Save the User";
     save-ready: !People.busy;
     saved => { People.save(); }
     message: People.message;
     dirty: (root.new && People.name != "") || People.password != "" || People.touched;
     note: People.busy ? "Working. A lot of files take a while." : People.opening ? "Files that are there now get it too. A snapshot of each dataset is taken first." : "";
-    if People.note != "" && !root.new: Text { text: People.note; font-size: 12px; color: Look.text; wrap: word-wrap; }
-    if root.new: SettingCard { icon: Ic.tag; title: "User Name"; description: "Small letters, such as alex"; control-width: 260px; fill: true; LineEdit { accessible-label: "User Name"; placeholder-text: "alex"; text <=> People.name; } }
-    if root.new: SettingCard { icon: Ic.person; title: "Full Name"; description: "Optional"; control-width: 260px; fill: true; LineEdit { accessible-label: "Full Name"; text <=> People.full-name; } }
-    if root.new: SettingCard { icon: Ic.desktop; title: "Signs In to SMB Shares"; description: "Off: it has no password, and only owns files"; control-width: 80px; Switch { accessible-label: "Signs In to SMB Shares"; checked <=> People.signs-in; } }
-    if People.signs-in && !(People.admin && !root.new): SettingCard { icon: Ic.key; title: root.new || People.lacking ? "Password" : "New Password"; description: root.new ? "For signing in from Windows" : People.clash ? "Needed for a new number. It can be the same as before" : People.lacking ? "Needed only to make this person where it is missing" : "Leave it empty to keep the one it has"; control-width: 260px; fill: true; LineEdit { accessible-label: "Password of the Person"; input-type: password; text <=> People.password; } }
-    if People.admin && !root.new: Hint { text: "An admin of the TrueNAS. Its password and everything else are changed on the web page of the TrueNAS."; }
+    if People.note != "" && !root.new: Hint { text: People.note; color: Look.text; }
+    if root.new: SettingCard { top: true; title: "User Name"; description: "Small letters, such as alex"; control-width: 260px; fill: true; LineEdit { accessible-label: "User Name"; placeholder-text: "alex"; text <=> People.name; } }
+    if root.new: SettingCard { title: "Full Name"; description: "Optional"; control-width: 260px; fill: true; LineEdit { accessible-label: "Full Name"; text <=> People.full-name; } }
+    if root.new: SettingCard { title: "Can Sign In to SMB"; description: "Off: no password, it only owns files"; control-width: 80px; Switch { accessible-label: "Can Sign In to SMB"; checked <=> People.signs-in; } }
+    if People.signs-in && !(People.admin && !root.new): SettingCard { top: !root.new; bottom: true; title: root.new || People.lacking ? "Password" : "New Password"; description: root.new ? "" : People.clash ? "Needed for a new number. It can be the same as before" : People.lacking ? "Needed only to add this user where it is missing" : "Empty: it stays as it is"; control-width: 260px; fill: true; LineEdit { accessible-label: "Password of the User"; input-type: password; text <=> People.password; } }
+    if People.admin && !root.new: Hint { text: "An admin. Its password is changed on the web page of the TrueNAS."; }
     Gap { }
-    Heading { text: "Groups"; hint: "What a group can open, its people can too"; add: "Add"; label: "Add to a Group"; ready: !People.busy; act => { People.start-add(1); } }
+    Heading { text: "Groups"; add: "Add"; label: "Add to a Group"; ready: !People.busy; act => { People.start-add(1); } }
     With { none: "In no group."; }
     if !root.new && !People.admin: Gap { }
-    if !root.new && !People.admin: Heading { text: "What This Person Can Open"; hint: "The same access as on the page of each dataset"; add: "Add"; label: "Add Datasets"; ready: !People.busy; act => { People.start-add(2); } }
-    if !root.new && !People.admin: Opens { none: "Nothing yet. Press Add to pick a dataset."; }
+    if !root.new && !People.admin: Heading { text: "Can Open"; add: "Add"; label: "Add Datasets"; ready: !People.busy; act => { People.start-add(2); } }
+    if !root.new && !People.admin: Opens { none: "Nothing yet."; }
     if People.clash && !root.new: Gap { }
-    if People.clash && !root.new: AskRow { icon: Ic.tag; name: "Give a New Number"; about: "One that is free on all TrueNAS servers. What datasets let this person do goes along, after a snapshot of each. Files keep the old number, so this person is no longer their owner"; action: "Give"; label: "Give a New Number"; question: "Give " + People.name + " a new number on all TrueNAS servers now?"; yes: "Give It"; ready: !People.busy; act => { People.renumber(); } }
+    if People.clash && !root.new: AskRow { top: true; bottom: true; icon: Ic.tag; name: "Give a New UID"; about: "Free on all TrueNAS servers. Access goes along, after a snapshot of each dataset. Files keep the old UID as their owner"; action: "Give"; label: "Give a New Number"; question: "Give " + People.name + " a new number on all TrueNAS servers now?"; yes: "Give"; ready: !People.busy; act => { People.renumber(); } }
     if !root.new && !People.admin: Gap { }
-    if !root.new && !People.admin: EndCard { name: "Delete This Person"; about: People.servers > 1 ? "On " + People.places + ". Files that belong to this person stay, without an owner" : "Files that belong to this person stay, without an owner"; action: "Delete"; label: "Delete " + People.name; question: "Delete " + People.name + (People.servers > 1 ? " on " + People.places : "") + "? Files that belong to this person stay, without an owner."; ready: !People.busy; act => { People.drop-member(People.name); } }
+    if !root.new && !People.admin: EndCard { top: true; bottom: true; name: "Delete User"; about: "Files stay, without an owner"; action: "Delete"; label: "Delete " + People.name; question: "Delete " + People.name + (People.servers > 1 ? " on " + People.places : "") + "? Files stay, without an owner."; ready: !People.busy; act => { People.drop-member(People.name); } }
 }
 
 component GroupPage inherits Page {
     property <bool> new: People.form == 2;
-    of: "Users and Groups";
+    of: "Storage";
     title: root.new ? "Add a Group" : People.name;
     back => { People.form = 0; }
     save: root.new ? "Add" : "Save";
@@ -133,65 +112,37 @@ component GroupPage inherits Page {
     message: People.message;
     dirty: (root.new && People.name != "") || People.touched;
     note: People.busy ? "Working. A lot of files take a while." : People.opening ? "Files that are there now get it too. A snapshot of each dataset is taken first." : "";
-    if People.note != "" && !root.new: Text { text: People.note; font-size: 12px; color: Look.text; wrap: word-wrap; }
-    if root.new: SettingCard { icon: Ic.tag; title: "Name"; description: "Small letters, such as family"; control-width: 260px; fill: true; LineEdit { accessible-label: "Name of the Group"; placeholder-text: "family"; text <=> People.name; } }
+    if People.note != "" && !root.new: Hint { text: People.note; color: Look.text; }
+    if root.new: SettingCard { top: true; bottom: true; title: "Name"; description: "Small letters, such as family"; control-width: 260px; fill: true; LineEdit { accessible-label: "Name of the Group"; placeholder-text: "family"; text <=> People.name; } }
     if root.new: Gap { }
-    Heading { text: "People in It"; add: "Add"; label: "Add People"; ready: !People.busy; act => { People.start-add(1); } }
+    Heading { text: "Users"; add: "Add"; label: "Add Users"; ready: !People.busy; act => { People.start-add(1); } }
     With { none: "Nobody yet."; }
     if !root.new && !People.admin: Gap { }
-    if !root.new && !People.admin: Heading { text: "What It Can Open"; hint: "The same access as on the page of each dataset"; add: "Add"; label: "Add Datasets"; ready: !People.busy; act => { People.start-add(2); } }
-    if !root.new && !People.admin: Opens { none: "Nothing yet. Press Add to pick a dataset."; }
+    if !root.new && !People.admin: Heading { text: "Can Open"; add: "Add"; label: "Add Datasets"; ready: !People.busy; act => { People.start-add(2); } }
+    if !root.new && !People.admin: Opens { none: "Nothing yet."; }
     if People.clash && !root.new: Gap { }
-    if People.clash && !root.new: AskRow { icon: Ic.tag; name: "Give a New Number"; about: "One that is free on all TrueNAS servers. The datasets let it do the same as before. Crawlspace takes a snapshot of each first"; action: "Give"; label: "Give a New Number"; question: "Give " + People.name + " a new number on all TrueNAS servers now?"; yes: "Give It"; ready: !People.busy; act => { People.renumber(); } }
+    if People.clash && !root.new: AskRow { top: true; bottom: true; icon: Ic.tag; name: "Give a New GID"; about: "Free on all TrueNAS servers. Access goes along, after a snapshot of each dataset"; action: "Give"; label: "Give a New Number"; question: "Give " + People.name + " a new number on all TrueNAS servers now?"; yes: "Give"; ready: !People.busy; act => { People.renumber(); } }
     if !root.new && !People.admin: Gap { }
-    if !root.new && !People.admin: EndCard { name: "Delete This Group"; about: People.servers > 1 ? "On " + People.places + ". Its people stay, but lose what it lets them do" : "Its people stay, but lose what it lets them do"; action: "Delete"; label: "Delete the group " + People.name; question: "Delete " + People.name + (People.servers > 1 ? " on " + People.places : "") + "? Its people stay, but lose what it lets them do."; ready: !People.busy; act => { People.drop-group(People.name); } }
+    if !root.new && !People.admin: EndCard { top: true; bottom: true; name: "Delete Group"; about: "Its users stay, but lose the access that it gives"; action: "Delete"; label: "Delete the group " + People.name; question: "Delete " + People.name + (People.servers > 1 ? " on " + People.places : "") + "? Its users stay, but lose the access that it gives."; ready: !People.busy; act => { People.drop-group(People.name); } }
 }
 
 component NumbersPage inherits Page {
-    of: "Users and Groups";
-    title: "Numbers of Deleted Accounts";
+    of: "Storage";
+    title: "Free Old UIDs and GIDs";
     back => { People.form = 0; }
-    Hint { text: "Files belong to a number, not to a name. So a new person or group never gets the number of a deleted one by itself. Set one free here, and a new one gets it once no file and no dataset uses it any more. Snapshots and copies are not checked, nor are files that have permissions of their own."; }
-    if People.numbers-problem != "": Text { text: People.numbers-problem; font-size: 12px; color: Look.bad; wrap: word-wrap; }
+    Hint { text: "Files belong to a UID, not to a name, so the UID of a deleted user is not given to a new one. Free one here once no file needs it. Snapshots and backups are not checked."; }
+    if People.numbers-problem != "": Hint { text: People.numbers-problem; color: Look.bad; }
     if People.numbers.length == 0: EmptyCard { icon: Ic.check; title: "None Left"; sub: "Every number is in use or free"; }
-    for n in People.numbers: AskRow { icon: Ic.tag; name: n.number; about: n.details; action: "Free"; question: n.used ? "Files or permissions still have this number. It is given again only when they are gone, such as after Reset Permissions. Free it now?" : ""; label: "Free " + n.number; ready: n.ready; act => { People.free(n.number); } }
+    for n[i] in People.numbers: AskRow { top: i == 0; bottom: i == People.numbers.length - 1; icon: Ic.tag; name: n.number; about: n.details; action: "Free"; question: n.used ? "Files or permissions still have this number. It is given again only when they are gone, such as after Reset Permissions. Free it now?" : ""; label: "Free " + n.number; ready: n.ready; act => { People.free(n.number); } }
 }
 
-export component PeoplePage inherits Rectangle {
-    callback connections();
-    if People.form == 0: Page {
-        title: "Users and Groups";
-        finds: People.ready;
-        find <=> People.find;
-        found => { People.searched(); }
-        ways: People.ways;
-        way(which, i) => { People.way(which, i); }
-        tools: People.servers > 0 ? ["Check Now"] : [];
-        tool(t) => { People.check(); }
-        notice: People.notice;
-        notice-bad: People.notice-bad;
-        close-notice => { People.close-notice(); }
-        if People.servers == 0: EmptyCard { icon: Ic.person; title: "No TrueNAS Yet"; sub: "Connect one, and its users and groups appear here."; action: "Connect TrueNAS"; act => { root.connections(); } }
-        if People.problem != "": Text { text: People.problem; font-size: 12px; color: Look.bad; wrap: word-wrap; }
-        if People.servers > 0 && !People.ready && People.problem == "": Hint { text: People.servers > 1 ? "Asking the TrueNAS servers…" : "Asking the TrueNAS…"; }
-        if People.ready: Heading { text: "People"; hint: People.servers > 1 ? "Who signs in to the shares from Windows. The same on all TrueNAS servers" : "Who signs in to the shares from Windows"; add: "Add"; label: "Add a Person"; ready: !People.busy; act => { People.start(1, ""); } }
-        if People.ready && !People.any-member: EmptyCard { icon: Ic.person; title: "Nobody Yet"; sub: "Servers need no user here. Add them on the page of a dataset, under Shares"; }
-        if People.ready && People.any-member && People.members.length == 0: NothingFits { here: true; }
-        for m in People.ready ? People.members : []: RowCard { icon: Ic.person; title: m.name; sub: m.details; state: 1; state-text: m.state; opens: !People.busy; open => { People.start(3, m.name); } }
-        if People.ready: Gap { }
-        if People.ready: Heading { text: "Groups"; hint: "For several people with the same access"; add: "Add"; label: "Add a Group"; ready: !People.busy; act => { People.start(2, ""); } }
-        if People.ready && !People.any-group: EmptyCard { icon: Ic.people; title: "No Group Yet"; sub: "Such as family, for everybody who may see the photos"; }
-        if People.ready && People.any-group && People.groups.length == 0: NothingFits { here: true; }
-        for g in People.ready ? People.groups : []: RowCard { icon: Ic.people; title: g.name; sub: g.details; state: 1; state-text: g.state; opens: !People.busy; open => { People.start(4, g.name); } }
-        if People.ready && People.gone > 0: Gap { }
-        if People.ready && People.gone > 0: RowCard { icon: Ic.tag; title: "Numbers of Deleted Accounts"; sub: People.gone == 1 ? "1 number is kept back" : People.gone + " numbers are kept back"; opens: !People.busy; open => { People.start(6, ""); } }
-    }
+export component PeoplePages inherits Rectangle {
     if People.inside == 0 && (People.form == 1 || People.form == 3): PersonPage { }
     if People.inside == 0 && (People.form == 2 || People.form == 4): GroupPage { }
     if People.form != 0 && People.inside != 0: AddPage {
-        property <string> name: People.name != "" ? People.name : People.form == 1 ? "the New Person" : "the New Group";
-        of: People.name != "" ? People.name : People.form == 1 ? "Add a Person" : "Add a Group";
-        title: People.inside == 2 ? "Add Datasets" : People.form == 1 || People.form == 3 ? "Add to Groups" : "Add People";
+        property <string> name: People.name != "" ? People.name : People.form == 1 ? "the New User" : "the New Group";
+        of: People.name != "" ? People.name : People.form == 1 ? "Add a User" : "Add a Group";
+        title: People.inside == 2 ? "Add Datasets" : People.form == 1 || People.form == 3 ? "Add to Groups" : "Add Users";
         held: People.touched || People.password != "" || People.form < 3 || People.adds-count > 0;
         back => { People.inside = 0; }
         rows: People.adds;

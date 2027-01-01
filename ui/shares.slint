@@ -1,62 +1,28 @@
-// The page of the shares: the datasets of each TrueNAS with SMB and NFS, and the servers that
-// mount them. A TrueNAS is connected on the Connections page, in connections.slint.
-import { Button, ComboBox, LineEdit } from "std-widgets.slint";
-import { Look, Ic, Page, AskRow, Gap, Mid, Hint, SettingCard, RowCard, EmptyCard, Heading, Follow, WhoRow, PickRow, BulkRow, WhoList, AddPage, TypeCard, ListWays, NothingFits } from "shared.slint";
-import { Sheets } from "sheet.slint";
-import { Copies, CopyRow, BackUpPage, CopyPage } from "copies.slint";
+// The pages of a dataset that are forms: who can open it, and a new one. A TrueNAS is connected
+// under Settings, in connections.slint.
+import { ComboBox, LineEdit } from "std-widgets.slint";
+import { Look, Nav, Button, Ic, Page, AskRow, Gap, Mid, Hint, SettingCard, RowCard, EmptyCard, Heading, Follow, WhoRow, PickRow, WhoList, AddPage } from "shared.slint";
+import { Sheets, Lines } from "sheet.slint";
 
-// state and state-text: how it is shared, or that something is wrong. picked: while some are picked
-export struct DatasetRow { id: string, name: string, details: string, state: int, state-text: string, locked: bool, working: bool, picked: bool,
-    // the TrueNAS that it is on, whether that one is at work, and how much is in it, in MB
-    nas: string, busy: bool, size: float, shared: bool }
-// Datasets of all TrueNAS servers below one heading, when they are not grouped by server
-export struct DatasetGroup { title: string, datasets: [DatasetRow], picked: bool, can-pick: bool }
-export struct NasRow {
-    address: string, details: string, state: int, state-text: string, problem: string, busy: bool,
-    // "Set Up SSH", "Open SSH" or ""
-    ssh: string,
-    // the ones that the search and Show leave, and whether it has any
-    datasets: [DatasetRow],
-    any: bool,
-    // all that can be picked are, and there is something to pick
-    picked: bool, can-pick: bool,
-    // it was read, so its page has something
-    can-open: bool,
-    copies: [CopyRow],
-}
+// A TrueNAS in the list of connections.
+export struct NasRow { address: string, details: string, state: int, state-text: string, problem: string, busy: bool }
 export struct ChangeRow { title: string, details: string }
 // a name in DNS that could be a TrueNAS. address is "" when it has none yet
 export struct FoundRow { address: string, details: string, good: bool }
 
 export global Shares {
     in property <[NasRow]> rows;
-    // the datasets are below their TrueNAS. Else they are in `groups`
-    in property <bool> by-nas: true;
-    in property <[DatasetGroup]> groups;
-    in property <ListWays> ways;
-    callback way(int, int);
     // the page of a dataset is open, as "address/id", or that of several as "many"
     in-out property <string> opened;
     // 0 its own page, 1 people are added, 2 servers are added, 3 the NFS options, 4 permissions are reset
     in-out property <int> inside;
-    // the reset was opened from the list, so Back leads there
-    in-out property <bool> straight;
     // where the page that adds some leads back to
     in-out property <int> adds-to;
     in property <bool> many;
     in property <string> title;
     in property <string> line;
-    // how much its older versions hold
-    in property <string> older;
-    // deleting it: what goes, and the name to type (empty until the button may work)
-    in property <string> delete-text;
-    in property <string> delete-name;
-    callback delete-it(bool);
     in property <bool> locked;
     in property <bool> working;
-    // "Back Up" or "Open", or "" when there is no other TrueNAS
-    in property <string> backup;
-    in property <string> backup-text;
     in-out property <bool> smb;
     in-out property <bool> nfs;
     // for several: 0 as it is, 1 on, 2 off, and a line about how it is now
@@ -90,13 +56,10 @@ export global Shares {
     // something was picked that is not saved
     in property <bool> touched;
     in property <string> message;
-    in property <string> notice;
-    in property <bool> notice-bad;
-    in-out property <string> find;
-    callback searched();
-    callback open(string, string);
-    // from its right-click menu: "Older" or "Backup"
-    callback quick(string, string, string);
+    // the parts of its page, and the one that is shown. The others are lines: Sheets.part
+    in property <int> tab;
+    callback tabbed(int);
+    callback open-folder();
     callback switch-smb(bool);
     callback switch-nfs(bool);
     callback edited();
@@ -124,28 +87,7 @@ export global Shares {
     // opens its page from that of the dataset, and goes back there
     callback start-reset(bool);
     callback reset();
-    // several are picked in the list
-    in property <bool> selecting;
-    in property <string> selected;
-    in property <[BulkRow]> bulk;
-    callback select(bool);
-    callback select-all();
-    callback pick(string, string, bool);
-    // all of one TrueNAS
-    callback pick-all(string, bool);
-    // all below one heading of `groups`
-    callback pick-group(string, bool);
-    callback start-bulk(string);
-    // a change that the app did not finish, or ""
-    in property <string> interrupted;
-    callback put-back();
-    callback leave-it();
     callback cancel();
-    // the backup of the open dataset: the page that starts it, or that of its copy
-    callback back-up();
-    callback refresh();
-    callback ssh(string);
-    callback close-notice();
     // a new dataset: the TrueNAS it is for, or ""
     in-out property <string> new-on;
     in property <[string]> parents;
@@ -153,7 +95,8 @@ export global Shares {
     in-out property <string> new-name;
     in-out property <int> kind;
     in property <string> new-message;
-    callback new-dataset(string);
+    // what it gets besides: nothing, or nightly snapshots
+    in-out property <int> keep;
     callback make-dataset();
     // connecting one
     in property <[FoundRow]> found;
@@ -171,6 +114,8 @@ export global Shares {
 }
 
 component UsualCard inherits AskRow {
+    top: true;
+    bottom: true;
     icon: Ic.people;
     name: "The Same as in Your Last Reset";
     about: Shares.usual;
@@ -180,65 +125,64 @@ component UsualCard inherits AskRow {
     act => { Shares.use-usual(); }
 }
 
-// The page of one dataset, or of several that are changed at once.
+// The page of one dataset, or who can open several that are changed at once.
 component DatasetPage inherits Page {
-    property <bool> deleting;
-    property <string> confirm;
-    of: "Shares";
+    property <bool> access: Shares.many || Shares.tab == 0;
+    of: Nav.page == 12 ? "Backups" : "Storage";
     title: Shares.title;
+    tabs: Shares.many ? [] : [{ title: "Access", dot: -1 }, { title: "Snapshots and Backup", dot: -1 }, { title: "Manage", dot: -1 }];
+    tab: Shares.tab;
+    tabbed(i) => { Shares.tabbed(i); }
+    buttons: Shares.many ? [] : [{ text: "Open Folder", label: "Open Folder", primary: true, off: !Shares.smb || Shares.locked }, { text: "Reset Permissions", label: "Reset Permissions", off: !Shares.people-ready || Shares.locked || Shares.working }];
+    button(b) => { if (b == "Open Folder") { Shares.open-folder(); } else { Shares.start-reset(true); } }
     back => { Shares.cancel(); }
-    save: "Save";
+    save: root.access ? "Save" : "";
     save-ready: Shares.changes.length > 0 && Shares.message == "" && !Shares.working;
     saved => { Shares.apply(); }
-    message: Shares.message;
+    message: root.access ? Shares.message : "";
     dirty: Shares.touched;
-    note: Shares.changes.length == 0 ? "" : (Shares.changes.length == 1 ? "1 change, listed at the top. " : Shares.changes.length + " changes, listed at the top. ") + (Shares.many ? "A snapshot of each is taken before permissions change." : "A snapshot is taken before permissions change.");
+    note: !root.access || Shares.changes.length == 0 ? "" : (Shares.changes.length == 1 ? "1 change, listed at the top. " : Shares.changes.length + " changes, listed at the top. ") + (Shares.many ? "A snapshot of each is taken before permissions change." : "A snapshot is taken before permissions change.");
     shifts: pending.preferred-height;
     Hint { text: Shares.line; }
     pending := VerticalLayout {
-        spacing: 6px;
-        if Shares.changes.length > 0: Heading { text: "Not Saved Yet"; hint: "What Save does, in this order"; }
-        for c in Shares.changes: RowCard { icon: Ic.check; title: c.title; sub: c.details; }
-        if Shares.changes.length > 0: Gap { }
+        if root.access && Shares.changes.length > 0: Heading { text: "Not Saved Yet"; hint: "What Save does, in this order"; }
+        for c[i] in root.access ? Shares.changes : []: RowCard { top: i == 0; bottom: i == Shares.changes.length - 1; icon: Ic.check; title: c.title; sub: c.details; }
+        if root.access && Shares.changes.length > 0: Gap { }
     }
-    if !Shares.many: Heading { text: "Protection"; }
-    if !Shares.many: RowCard { icon: Ic.shield; title: "Backup"; sub: Shares.backup-text; opens: Shares.backup != "" && !Shares.working && !Shares.locked && Shares.changes.length == 0; open => { Shares.back-up(); } }
-    if !Shares.many: RowCard { icon: Ic.clock; title: "Older Versions"; sub: Shares.older; opens: !Shares.locked; open => { Sheets.opened("older"); } }
-    Gap { }
-    Heading { text: "People"; hint: Shares.people-hint; add: Shares.people-ready ? "Add" : ""; label: "Add People"; ready: !Shares.working; act => { Shares.start-add(1); } }
-    if !Shares.many: SettingCard { icon: Ic.desktop; title: "Share with People (SMB)"; description: Shares.smb-text; control-width: 80px; Follow { label: "SMB for " + Shares.title; enabled: !Shares.locked && !Shares.working; on: Shares.smb; switched(on) => { Shares.switch-smb(on); } } }
-    if Shares.many: SettingCard { icon: Ic.desktop; title: "Share with People (SMB)"; description: Shares.smb-text; control-width: 200px; fill: true; ComboBox { accessible-label: "SMB for " + Shares.title; model: ["Don\u{2019}t Change", "On", "Off"]; current-index <=> Shares.smb-pick; selected => { Shares.edited(); } } }
-    if Shares.people-problem != "": Text { text: Shares.people-problem; font-size: 12px; color: Look.bad; wrap: word-wrap; }
-    if Shares.people-ready && Shares.people.length == 0: Hint { text: "Nobody yet. Press Add to let somebody in."; }
-    if !Shares.many && Shares.people-ready && Shares.people.length == 0 && Shares.usual != "": UsualCard { }
-    WhoList { rows: Shares.people; many: Shares.many; of: " in " + Shares.title; enabled: !Shares.working; level(key, how) => { Shares.person-how(key, how); } }
-    Gap { }
-    Heading { text: "Servers"; hint: Shares.nfs ? Shares.servers-hint : ""; add: Shares.nfs ? "Add" : ""; label: "Add Servers"; ready: !Shares.working; act => { Shares.start-add(2); } }
-    if !Shares.many: SettingCard { icon: Ic.server; title: "Share with Servers (NFS)"; description: Shares.nfs-text; control-width: 80px; Follow { label: "NFS for " + Shares.title; enabled: !Shares.locked && !Shares.working; on: Shares.nfs; switched(on) => { Shares.switch-nfs(on); } } }
-    if Shares.many: SettingCard { icon: Ic.server; title: "Share with Servers (NFS)"; description: Shares.nfs-text; control-width: 200px; fill: true; ComboBox { accessible-label: "NFS for " + Shares.title; model: ["Don\u{2019}t Change", "On", "Off"]; current-index <=> Shares.nfs-pick; selected => { Shares.edited(); } } }
-    if Shares.offer != "" && Shares.nfs: AskRow { icon: Ic.plug; name: "NFS Shares Found"; about: Shares.offer; action: Shares.can-take-over ? "Take Over" : ""; label: "Take Over the NFS Shares of " + Shares.title; ready: !Shares.working; act => { Shares.take-over(); } }
-    if Shares.nfs && Shares.closed != "": AskRow { icon: Ic.info; name: "Some Folders Are Closed"; about: Shares.closed; action: Shares.mending ? "" : "Open Them"; label: "Open the Folders to the Servers"; ready: !Shares.working; act => { Shares.mend(); } }
-    if Shares.nfs && Shares.closing != "": Text { text: Shares.closing; font-size: 12px; color: Look.bad; wrap: word-wrap; }
-    if Shares.nfs && Shares.servers.length == 0: Hint { text: "None yet, so no server can open it. Press Add to mount it on one, or pick it on the page of a server."; }
-    if Shares.nfs: WhoList { rows: Shares.servers; many: Shares.many; of: " with " + Shares.title; enabled: !Shares.working; level(key, how) => { Shares.server-how(key, how); } }
-    if !Shares.many && Shares.nfs: RowCard { icon: Ic.gear; title: "NFS Options"; sub: Shares.options-text; opens: true; open => { Shares.inside = 3; } }
-    if !Shares.many: Gap { }
-    if !Shares.many: RowCard { icon: Ic.restart; title: "Reset Permissions"; sub: "If somebody above still can\u{2019}t open files. Starts clean with the access on this page"; opens: Shares.people-ready && !Shares.locked && !Shares.working; open => { Shares.start-reset(true); } }
-    if !Shares.many && !Shares.locked && !root.deleting: RowCard {
-        icon: Ic.bin;
-        title: "Delete This Dataset";
-        sub: "With all files in it and its older versions. Its shares come off the servers first";
-        Mid { Button { text: "Delete"; accessible-label: "Delete " + Shares.title; enabled: !Shares.working && !Shares.touched; clicked => { root.confirm = ""; root.deleting = true; Shares.delete-it(false); } } }
+    if !root.access: Lines { lines: Sheets.part; }
+    if root.access: Heading {
+        text: "People (SMB)";
+        hint: Shares.smb-text;
+        add: Shares.people-ready ? "Add" : "";
+        label: "Add People";
+        ready: !Shares.working;
+        act => { Shares.start-add(1); }
+        if !Shares.many: Follow { label: "SMB for " + Shares.title; enabled: !Shares.locked && !Shares.working; on: Shares.smb; switched(on) => { Shares.switch-smb(on); } }
+        if Shares.many: Mid { ComboBox { width: 140px; accessible-label: "SMB for " + Shares.title; model: ["Don\u{2019}t Change", "On", "Off"]; current-index <=> Shares.smb-pick; selected => { Shares.edited(); } } }
     }
-    if root.deleting: TypeCard {
-        icon: Ic.bin;
-        title: "Delete " + Shares.title + "?";
-        text: Shares.delete-text;
-        name: Shares.delete-name;
-        confirm <=> root.confirm;
-        done => { root.deleting = false; Shares.delete-it(true); }
-        cancel => { root.deleting = false; }
+    if root.access && Shares.people-problem != "": Hint { text: Shares.people-problem; color: Look.bad; }
+    if root.access && Shares.people-hint != "": Hint { text: Shares.people-hint; }
+    if root.access && Shares.people-ready && Shares.people.length == 0: Hint { text: "Nobody yet."; }
+    if root.access && !Shares.many && Shares.people-ready && Shares.people.length == 0 && Shares.usual != "": UsualCard { }
+    if root.access: WhoList { rows: Shares.people; many: Shares.many; of: " in " + Shares.title; enabled: !Shares.working; level(key, how) => { Shares.person-how(key, how); } }
+    if root.access: Gap { }
+    if root.access: Heading {
+        text: "Servers (NFS)";
+        hint: Shares.nfs-text;
+        add: Shares.nfs ? "Add" : "";
+        label: "Add Servers";
+        ready: !Shares.working;
+        act => { Shares.start-add(2); }
+        if !Shares.many && Shares.nfs: Mid { Button { small: true; text: "Options"; accessible-label: "NFS Options"; clicked => { Shares.inside = 3; } } }
+        if !Shares.many: Follow { label: "NFS for " + Shares.title; enabled: !Shares.locked && !Shares.working; on: Shares.nfs; switched(on) => { Shares.switch-nfs(on); } }
+        if Shares.many: Mid { ComboBox { width: 140px; accessible-label: "NFS for " + Shares.title; model: ["Don\u{2019}t Change", "On", "Off"]; current-index <=> Shares.nfs-pick; selected => { Shares.edited(); } } }
     }
+    if root.access && Shares.offer != "" && Shares.nfs: AskRow { top: true; bottom: true; icon: Ic.plug; name: "NFS Shares Found"; about: Shares.offer; action: Shares.can-take-over ? "Take Over" : ""; label: "Take Over the NFS Shares of " + Shares.title; ready: !Shares.working; act => { Shares.take-over(); } }
+    if root.access && Shares.nfs && Shares.closed != "": AskRow { top: true; bottom: true; icon: Ic.info; name: "Some Folders Are Closed"; about: Shares.closed; action: Shares.mending ? "" : "Open Them"; label: "Open the Folders to the Servers"; ready: !Shares.working; act => { Shares.mend(); } }
+    if root.access && Shares.nfs && Shares.closing != "": Hint { text: Shares.closing; color: Look.bad; }
+    if root.access && Shares.nfs && Shares.servers-hint != "": Hint { text: Shares.servers-hint; }
+    if root.access && Shares.nfs && Shares.servers.length == 0: Hint { text: "None yet."; }
+    if root.access && Shares.nfs: WhoList { rows: Shares.servers; many: Shares.many; of: " with " + Shares.title; enabled: !Shares.working; level(key, how) => { Shares.server-how(key, how); } }
 }
 
 component OptionsPage inherits Page {
@@ -247,19 +191,18 @@ component OptionsPage inherits Page {
     held: Shares.touched;
     back => { Shares.inside = 0; }
     note: "Nothing changes before you press Save on the page of " + Shares.title + ".";
-    SettingCard { icon: Ic.plug; title: "Who Can Connect"; description: Shares.all == 0 ? "Nobody but the servers on the page of " + Shares.title : Shares.new-network || Shares.network == "" ? "Also servers that are not on the page of " + Shares.title + ", if they are in the network" : "Also servers that are not on the page of " + Shares.title + ", in " + Shares.network; control-width: 260px; fill: true; ComboBox { accessible-label: "Who Can Connect"; model: ["Only Added Servers", "Every Server May Read", "Every Server May Read and Change"]; current-index <=> Shares.all; selected => { Shares.edited(); } } }
-    if Shares.new-network && Shares.all > 0: SettingCard { icon: Ic.globe; title: "Only for the Network"; description: "No server outside of it gets in"; control-width: 260px; fill: true; LineEdit { accessible-label: "Network"; placeholder-text: "192.168.1.0/24"; text <=> Shares.network; edited => { Shares.edited(); } } }
-    SettingCard { icon: Ic.person; title: "Files Belong To"; description: "What servers write. You don\u{2019}t have to make a user for them"; control-width: 260px; fill: true; ComboBox { accessible-label: "Files Belong To"; model: Shares.owners; current-index <=> Shares.owner; selected => { Shares.edited(); } } }
-    if Shares.closing != "": Text { text: Shares.closing; font-size: 12px; color: Look.bad; wrap: word-wrap; }
+    SettingCard { top: true; title: "Who Can Connect"; description: Shares.all == 0 || Shares.new-network || Shares.network == "" ? "" : "Every server in " + Shares.network; control-width: 260px; fill: true; ComboBox { accessible-label: "Who Can Connect"; model: ["Only Added Servers", "Every Server May Read", "Every Server May Read and Change"]; current-index <=> Shares.all; selected => { Shares.edited(); } } }
+    if Shares.new-network && Shares.all > 0: SettingCard { title: "Only for the Network"; control-width: 260px; fill: true; LineEdit { accessible-label: "Network"; placeholder-text: "192.168.1.0/24"; text <=> Shares.network; edited => { Shares.edited(); } } }
+    SettingCard { bottom: true; title: "Files Belong To"; description: "What servers write gets this owner"; control-width: 260px; fill: true; ComboBox { accessible-label: "Files Belong To"; model: Shares.owners; current-index <=> Shares.owner; selected => { Shares.edited(); } } }
+    if Shares.closing != "": Hint { text: Shares.closing; color: Look.bad; }
 }
 
 // Everything anew: whoever is on this page has access after that, and nobody else.
 component ResetPage inherits Page {
-    of: Shares.straight ? "Shares" : Shares.title;
+    of: Shares.title;
     title: "Reset Permissions";
-    dirty: Shares.straight && Shares.touched;
-    held: !Shares.straight && Shares.touched;
-    back => { if (Shares.straight) { Shares.cancel(); } else { Shares.start-reset(false); } }
+    held: Shares.touched;
+    back => { Shares.start-reset(false); }
     save: "Reset";
     save-label: "Reset the Permissions of " + Shares.title;
     save-ready: Shares.reset-message == "" && Shares.people-ready && !Shares.working;
@@ -269,7 +212,7 @@ component ResetPage inherits Page {
     Hint { text: "For all files and folders in " + Shares.reset-title + ", also the old ones. After it, only the people and servers on this page can open them. No file is changed or deleted, and datasets inside are left alone."; }
     Gap { }
     Heading { text: "People"; hint: Shares.many ? "Who can open them after the reset, from Windows" : "Who can open it after the reset, from Windows"; add: Shares.people-ready ? "Add" : ""; label: "Add People"; ready: !Shares.working; act => { Shares.start-add(1); } }
-    if Shares.reset-nobody != "": Text { text: Shares.reset-nobody; font-size: 12px; color: Look.bad; wrap: word-wrap; }
+    if Shares.reset-nobody != "": Hint { text: Shares.reset-nobody; color: Look.bad; }
     if Shares.usual != "": UsualCard { }
     WhoList { rows: Shares.people; many: Shares.many; keep: "Same as Now"; of: " in " + Shares.title; enabled: !Shares.working; level(key, how) => { Shares.person-how(key, how); } }
     if Shares.reset-servers != "": Gap { }
@@ -277,7 +220,7 @@ component ResetPage inherits Page {
 }
 
 component AddDataset inherits Page {
-    of: "Shares";
+    of: "Storage";
     title: "Add a Dataset";
     back => { Shares.new-on = ""; }
     save: "Add";
@@ -285,103 +228,17 @@ component AddDataset inherits Page {
     saved => { Shares.make-dataset(); }
     message: Shares.new-message;
     dirty: Shares.new-name != "";
-    note: "Share it on its own page afterwards.";
-    SettingCard { icon: Ic.tag; title: "Name"; description: "On " + Shares.new-on; control-width: 260px; fill: true; LineEdit { accessible-label: "Name of the Dataset"; placeholder-text: "photos"; text <=> Shares.new-name; } }
-    SettingCard { icon: Ic.storage; title: "Inside"; description: "The pool or dataset that it is in"; control-width: 260px; fill: true; ComboBox { accessible-label: "Inside"; model: Shares.parents; current-index <=> Shares.parent; } }
-    SettingCard { icon: Ic.gear; title: "Made For"; description: "Sets its kind of permissions, and with SMB that upper and lower case count as the same"; control-width: 260px; fill: true; ComboBox { accessible-label: "Made For"; model: ["SMB and NFS", "SMB", "NFS"]; current-index <=> Shares.kind; } }
+        SettingCard { top: true; title: "Name"; control-width: 260px; fill: true; LineEdit { accessible-label: "Name of the Dataset"; placeholder-text: "photos"; text <=> Shares.new-name; } }
+    SettingCard { title: "Inside";  control-width: 260px; fill: true; ComboBox { accessible-label: "Inside"; model: Shares.parents; current-index <=> Shares.parent; } }
+    SettingCard { title: "Made For"; description: "Sets its kind of permissions"; control-width: 260px; fill: true; ComboBox { accessible-label: "Made For"; model: ["SMB and NFS", "SMB", "NFS"]; current-index <=> Shares.kind; } }
+    SettingCard { bottom: true; title: "Protection"; control-width: 260px; fill: true; ComboBox { accessible-label: "Protection"; model: ["Off", "Nightly Snapshots"]; current-index <=> Shares.keep; } }
 }
 
-component DatasetCard inherits RowCard {
-    in property <DatasetRow> d;
-    icon: Ic.storage;
-    title: root.d.name;
-    sub: root.d.details;
-    state: root.d.state;
-    state-text: root.d.state-text;
-    opens: !root.d.busy && !root.d.working;
-    open => { Shares.open(root.d.nas, root.d.id); }
-    selecting: Shares.selecting;
-    can-pick: !root.d.busy && !root.d.working && !root.d.locked;
-    picked: root.d.picked;
-    pick(on) => { Shares.pick(root.d.nas, root.d.id, on); }
-    // (it stands in the line of the row and has no width, so it can't take the click itself)
-    menu(x, y) => { ctx.show({ x: x - ctx.absolute-position.x, y: y - ctx.absolute-position.y }); }
-    // (all of it is on the page of the dataset, too)
-    ctx := ContextMenuArea {
-        enabled: root.opens && !root.selecting;
-        Menu {
-            MenuItem { title: "Open"; activated => { Shares.open(root.d.nas, root.d.id); } }
-            MenuSeparator { }
-            if !root.d.locked: MenuItem { title: "Older Versions"; activated => { Shares.quick(root.d.nas, root.d.id, "Older"); } }
-            if !root.d.locked && Shares.rows.length > 1: MenuItem { title: "Backup"; activated => { Shares.quick(root.d.nas, root.d.id, "Backup"); } }
-        }
-    }
-}
 
-export component SharesPage inherits Rectangle {
-    callback connections();
-    if Copies.of != "": BackUpPage { }
-    if Copies.opened != "": CopyPage { }
-    if Shares.opened == "" && Shares.new-on == "" && Copies.of == "" && Copies.opened == "": Page {
-        title: "Shares";
-        finds: Shares.rows.length > 0;
-        find <=> Shares.find;
-        found => { Shares.searched(); }
-        ways: Shares.ways;
-        way(which, i) => { Shares.way(which, i); }
-        tools: Shares.rows.length == 0 ? [] : Shares.selecting ? ["Select All"] : ["Check Now", "Select"];
-        tool(t) => { if (t == "Check Now") { Shares.refresh(); } else if (t == "Select") { Shares.select(true); } else { Shares.select-all(); } }
-        selecting: Shares.selecting;
-        selected: Shares.selected;
-        bulk: Shares.bulk;
-        bulk-clicked(b) => { Shares.start-bulk(b); }
-        unselect => { Shares.select(false); }
-        notice: Shares.notice;
-        notice-bad: Shares.notice-bad;
-        close-notice => { Shares.close-notice(); }
-        if Shares.rows.length == 0: EmptyCard { icon: Ic.storage; title: "No TrueNAS Yet"; sub: "Connect one, and its datasets appear here to share by SMB and NFS."; action: "Connect TrueNAS"; act => { root.connections(); } }
-        if Shares.interrupted != "": AskRow { icon: Ic.info; name: "A Change Was Interrupted"; about: Shares.interrupted; action: "Put Back"; label: "Put the Shares Back"; other: "Leave It"; act => { Shares.put-back(); } other-act => { Shares.leave-it(); } }
-        for g[i] in Shares.by-nas ? [] : Shares.groups: VerticalLayout {
-            spacing: 6px;
-            if i > 0: Gap { }
-            if g.title != "": Heading { text: g.title; selecting: Shares.selecting; picked: g.picked; can-pick: g.can-pick; pick(on) => { Shares.pick-group(g.title, on); } }
-            for d in g.datasets: DatasetCard { d: d; }
-        }
-        if !Shares.by-nas && Shares.groups.length == 0 && Shares.rows.length > 0: NothingFits { }
-        for n[i] in Shares.rows: VerticalLayout {
-            spacing: 6px;
-            if i > 0 || !Shares.by-nas: Gap { }
-            Heading {
-                text: n.address;
-                hint: n.problem != "" ? n.problem : n.details;
-                bad: n.problem != "";
-                add: !Shares.selecting && (n.any || n.state == 0) ? "Add" : "";
-                label: "Add a Dataset on " + n.address;
-                ready: !n.busy;
-                act => { Shares.new-dataset(n.address); }
-                selecting: Shares.selecting && Shares.by-nas && n.any;
-                picked: n.picked;
-                can-pick: n.can-pick;
-                pick(on) => { Shares.pick-all(n.address, on); }
-                if !Shares.selecting && n.can-open: Mid { Button { text: "Details"; accessible-label: "Details of " + n.address; clicked => { Sheets.opened("nas " + n.address); } } }
-                if n.ssh != "" && !Shares.selecting: Mid { Button { text: n.ssh; accessible-label: n.ssh + " to " + n.address; enabled: !n.busy; clicked => { Shares.ssh(n.address); } } }
-            }
-            if Shares.by-nas && n.any && n.datasets.length == 0: NothingFits { here: true; }
-            VerticalLayout { spacing: 6px; for d in Shares.by-nas ? n.datasets : []: DatasetCard { d: d; } }
-            if n.copies.length > 0: Hint { text: "Copies from another TrueNAS"; }
-            for c in n.copies: RowCard {
-                icon: Ic.shield;
-                title: c.name;
-                sub: c.details;
-                state: c.state;
-                state-text: c.state-text;
-                opens: !n.busy && !Shares.selecting;
-                open => { Copies.open(c.key); }
-            }
-        }
-    }
+// The pages that the datasets have besides the list.
+export component DatasetPages inherits Rectangle {
     if Shares.opened == "" && Shares.new-on != "": AddDataset { }
-    if Shares.opened != "" && Shares.inside == 0 && Copies.of == "" && Copies.opened == "": DatasetPage { }
+    if Shares.opened != "" && Shares.inside == 0: DatasetPage { }
     if Shares.opened != "" && (Shares.inside == 1 || Shares.inside == 2): AddPage {
         of: Shares.adds-to == 4 ? "Reset Permissions" : Shares.title;
         title: Shares.inside == 1 ? "Add People" : "Add Servers";
@@ -390,7 +247,7 @@ export component SharesPage inherits Rectangle {
         rows: Shares.adds;
         count: Shares.adds-count;
         level <=> Shares.add-level;
-        none: Shares.inside == 1 ? "Everybody is on the page already. New people and groups are made on the page Users and Groups" : "All your servers are on the page already";
+        none: Shares.inside == 1 ? "Everybody is in the list already. Add users under Storage, Users and Groups" : "All your servers are in the list already";
         note: Shares.adds-to == 4 ? "Nothing changes before you press Reset." : "Nothing changes before you press Save on the page of " + Shares.title + ".";
         pick(i, on) => { Shares.pick-add(i, on); }
         saved => { Shares.add(); }

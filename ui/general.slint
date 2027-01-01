@@ -1,27 +1,169 @@
-// The pages of the settings that are only Crawlspace's own: General, and Machine Defaults with what
-// new machines and all Ubuntu servers get.
-import { Button, LineEdit, Switch } from "std-widgets.slint";
-import { Look, Ic, Page, Gap, Mid, Hint, SettingCard, RowCard, Heading } from "shared.slint";
+// The pages of the settings that are forms: Crawlspace with what is only its own, and New Machines
+// with what those get.
+import { ComboBox, LineEdit, Switch } from "std-widgets.slint";
+import { Look, Nav, Button, Ic, Page, Gap, Mid, Hint, Card, CreditCard, SettingCard, RowCard, Heading } from "shared.slint";
 import { Servers } from "ubuntu.slint";
-import { Sheets } from "sheet.slint";
 
+// The app's own updates, the same in all of our apps.
+export global Updates {
+    in-out property <int> mode;
+    in-out property <bool> betas;
+    in property <string> status: "Not checked yet.";
+    in property <string> notes;
+    in property <bool> ready;
+    in property <bool> busy;
+    callback save();
+    callback check();
+    callback install();
+}
+
+export struct IconTile { name: string, image: image }
 // Where the addresses for new machines on one host start.
 export struct FirstIp { key: string, title: string, start: string }
 
-export component GeneralPage inherits Page {
+export component CrawlspacePage inherits Page {
+    in property <string> version;
+    callback open-link(string);
+    callback open-logs();
+    callback open-licenses();
     in-out property <bool> autostart;
     callback set-autostart(bool);
     in property <string> file-message;
     in property <bool> file-bad;
     callback save-file();
     callback load-file();
-    title: "General";
-    SettingCard { icon: Ic.power; title: "Start with Windows"; description: "Crawlspace waits in the notification area"; control-width: 120px; Switch { accessible-label: "Start with Windows"; checked <=> root.autostart; toggled => { root.set-autostart(root.autostart); } } }
+    in-out property <int> theme-index;
+    in-out property <bool> match-icon;
+    in-out property <int> scheme-index;
+    in property <[string]> scheme-names;
+    in property <[IconTile]> icons;
+    in property <int> icon-index;
+    in property <image> tray-preview;
+    callback save-appearance();
+    callback pick-icon(int);
+    title: "Settings";
+    tabs: Nav.tabs;
+    tab: Nav.tab;
+    tabbed(i) => { Nav.tabbed(i); }
+    SettingCard { top: true; title: "Start with Windows"; control-width: 120px; Switch { accessible-label: "Start with Windows"; checked <=> root.autostart; toggled => { root.set-autostart(root.autostart); } } }
+    SettingCard {
+        bottom: true;
+        title: "Settings File";
+        description: "For another PC. Tokens, passwords and keys are left out";
+        HorizontalLayout {
+            spacing: 8px;
+            Button { text: "Save"; accessible-label: "Save the Settings to a File"; clicked => { root.save-file(); } }
+            Button { text: "Load"; accessible-label: "Load the Settings from a File"; clicked => { root.load-file(); } }
+        }
+    }
+    if root.file-message != "": Hint { text: root.file-message; color: root.file-bad ? Look.bad : Look.text; }
     Gap { }
-    Heading { text: "Settings File"; }
-    SettingCard { icon: Ic.file; title: "Save to a File"; description: "Everything that is set here, for another PC or to keep. Tokens, passwords and keys are left out"; control-width: 120px; Button { text: "Save"; accessible-label: "Save the Settings to a File"; clicked => { root.save-file(); } } }
-    SettingCard { icon: Ic.file; title: "Load a File"; description: "Replaces the settings of this PC. Connections that are on this PC already keep their tokens"; control-width: 120px; Button { text: "Load"; accessible-label: "Load the Settings from a File"; clicked => { root.load-file(); } } }
-    if root.file-message != "": Text { text: root.file-message; color: root.file-bad ? Look.bad : Look.text; font-size: 12px; wrap: word-wrap; }
+    Heading { text: "Appearance"; }
+    SettingCard {
+        top: true;
+        title: "Theme";
+                control-width: 200px; fill: true;
+        ComboBox { accessible-label: "Theme"; model: ["Follow Windows", "Light", "Dark"]; current-index <=> root.theme-index; selected => { root.save-appearance(); } }
+    }
+    SettingCard {
+        bottom: root.match-icon;
+        title: "Colors of the Icon";
+        control-width: 120px;
+        Switch { accessible-label: "Colors of the Icon"; checked <=> root.match-icon; toggled => { root.save-appearance(); } }
+    }
+    if !root.match-icon: SettingCard {
+        bottom: true;
+        title: "Color Scheme";
+        control-width: 200px; fill: true;
+        ComboBox { accessible-label: "Color Scheme"; model: root.scheme-names; current-index <=> root.scheme-index; selected => { root.save-appearance(); } }
+    }
+    Gap { }
+    Heading { text: "Icon"; }
+    Card {
+        top: true;
+        // preview: large, and at notification area size on a light and a dark taskbar
+        min-height: 92px;
+        HorizontalLayout {
+            padding: 18px;
+            spacing: 18px;
+            VerticalLayout { alignment: center; Image { source: Look.app-icon; width: 56px; height: 56px; } }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 2px;
+                Text { text: root.icons[root.icon-index].name; color: Look.text; font-size: 16px; font-weight: 600; }
+                Text { text: "Dot: green when connected, orange while busy, red for a problem, grey before setup"; wrap: word-wrap; color: Look.text-dim; font-size: 12px; }
+            }
+            for bar in [#eef1f5, #1c1f24]: VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 96px;
+                    height: 40px;
+                    border-radius: 5px;
+                    background: bar;
+                    border-width: 1px;
+                    border-color: Look.line;
+                    Image { source: root.tray-preview; width: 16px; height: 16px; }
+                }
+            }
+        }
+    }
+    icon-grid := Card {
+        bottom: true;
+        property <length> cell: (self.width - 24px) / 5;
+        height: 3 * 104px + 24px;
+        for ic[i] in root.icons: Rectangle {
+            x: 12px + mod(i, 5) * icon-grid.cell;
+            y: 12px + floor(i / 5) * 104px;
+            width: icon-grid.cell;
+            height: 104px;
+            accessible-role: radio-button;
+            accessible-label: ic.name;
+            accessible-checkable: true;
+            accessible-checked: i == root.icon-index;
+            accessible-action-default => { root.pick-icon(i); }
+            ita := TouchArea { mouse-cursor: pointer; clicked => { root.pick-icon(i); } }
+            Rectangle {
+                x: 4px; y: 4px;
+                width: parent.width - 8px;
+                height: parent.height - 8px;
+                border-radius: 6px;
+                background: i == root.icon-index || ita.has-hover ? Look.nav-hover : transparent;
+                border-width: i == root.icon-index ? 2px : 0px;
+                border-color: Look.accent;
+                Image { y: 12px; source: ic.image; width: 48px; height: 48px; }
+                Text { y: 68px; width: parent.width; horizontal-alignment: center; text: ic.name; color: Look.text; font-size: 12px; font-weight: i == root.icon-index ? 600 : 400; }
+            }
+        }
+    }
+
+    Gap { }
+    Heading { text: "Updates"; }
+    RowCard {
+        top: true;
+        icon: Ic.sync;
+        title: Updates.ready ? "Update Available" : "Crawlspace " + root.version;
+        sub: Updates.status;
+        if Updates.ready: Mid { Button { small: true; text: "Update Now"; primary: true; enabled: !Updates.busy; clicked => { Updates.install(); } } }
+        Mid { Button { small: true; text: "Check Now"; enabled: !Updates.busy; clicked => { Updates.check(); } } }
+    }
+    if Updates.notes != "": Card {
+        VerticalLayout {
+            padding: 14px;
+            spacing: 6px;
+            Text { text: "What’s New"; color: Look.text; font-size: 13px; font-weight: 600; }
+            Text { text: Updates.notes; color: Look.text-dim; font-size: 12px; wrap: word-wrap; }
+        }
+    }
+    SettingCard { title: "Install Updates"; control-width: 220px; fill: true; ComboBox { accessible-label: "Install Updates"; model: ["Automatically", "Ask Me First", "Never Check"]; current-index <=> Updates.mode; selected => { Updates.save(); } } }
+    SettingCard { bottom: true; title: "Beta Versions"; control-width: 120px; Switch { checked <=> Updates.betas; accessible-label: "Beta Versions"; toggled => { Updates.save(); } } }
+    Gap { }
+    Heading { text: "About"; }
+    RowCard { top: true; icon: Ic.info; title: "Crawlspace " + root.version; sub: "Talks only to your own servers and, for updates, to GitHub. Copyright © 2026 Zehner Software and contributors"; Mid { Button { small: true; text: "Source Code"; clicked => { root.open-link("https://github.com/bakedleo/Crawlspace"); } } } Mid { Button { small: true; text: "Licenses"; clicked => { root.open-licenses(); } } } }
+    RowCard { icon: Ic.warning; title: "Report a Problem"; sub: "On GitHub, where everyone can read it"; Mid { Button { small: true; text: "Report"; clicked => { root.open-link("https://github.com/bakedleo/Crawlspace/issues"); } } } }
+    RowCard { icon: Ic.file; title: "Logs"; sub: "They never contain tokens, keys or passwords"; Mid { Button { small: true; text: "Open Folder"; clicked => { root.open-logs(); } } } }
+    CreditCard { bottom: true; slint-logo: true; title: "Slint"; description: "By its developers. Draws the windows of this app"; link: "https://slint.dev"; open(to) => { root.open-link(to); } }
+    Hint { text: "Not made or endorsed by Proxmox Server Solutions, Canonical or iXsystems. Proxmox, Ubuntu and TrueNAS are their trademarks."; }
 }
 
 // What new machines get, and what is the same on all Ubuntu servers.
@@ -47,44 +189,115 @@ export component DefaultsPage inherits Page {
     callback user-edited();
     callback copy-key();
     callback make-key();
-    title: "Machine Defaults";
-    Heading { text: "New Machines"; }
-    SettingCard { icon: Ic.desktop; title: "Name in Proxmox"; description: "* is the application, # its number"; fill: true; LineEdit { accessible-label: "Name in Proxmox"; placeholder-text: "pve-*-#"; text <=> root.proxmox-pattern; edited => { root.patterns-edited(); } } }
-    SettingCard { icon: Ic.globe; title: "Name in DNS"; description: root.pattern-hint; fill: true; LineEdit { accessible-label: "Name in DNS"; placeholder-text: "*-#.pve"; text <=> root.dns-pattern; edited => { root.patterns-edited(); } } }
-    if root.pattern-message != "": Text { text: root.pattern-message; color: Look.bad; font-size: 12px; wrap: word-wrap; }
-    if root.any-host: RowCard { icon: Ic.link; title: "First Addresses"; sub: "Where the free addresses of each host start"; opens: true; open => { root.open-addresses(); } }
+    title: "Settings";
+    tabs: Nav.tabs;
+    tab: Nav.tab;
+    tabbed(i) => { Nav.tabbed(i); }
+    Heading { text: "Names"; }
+    SettingCard { top: true; title: "Name in Proxmox"; description: "* is the application, # its number"; fill: true; LineEdit { accessible-label: "Name in Proxmox"; placeholder-text: "pve-*-#"; text <=> root.proxmox-pattern; edited => { root.patterns-edited(); } } }
+    SettingCard { bottom: !root.any-host; title: "Name in DNS"; description: root.pattern-hint; fill: true; LineEdit { accessible-label: "Name in DNS"; placeholder-text: "*-#.pve"; text <=> root.dns-pattern; edited => { root.patterns-edited(); } } }
+    if root.any-host: SettingCard { bottom: true; title: "First IP Addresses"; description: "Where the free addresses of each host start"; Button { text: "Change"; accessible-label: "Change the First IP Addresses"; clicked => { root.open-addresses(); } } }
+    if root.pattern-message != "": Hint { text: root.pattern-message; color: Look.bad; }
     Gap { }
-    Heading { text: "All Ubuntu Servers"; hint: "New ones get this. The page of each other server shows what differs there"; }
+    Heading { text: "Ubuntu"; }
     SettingCard {
-        icon: Ic.person;
+        top: true;
         title: "User";
-        description: root.user-bad ? "Use small letters, digits, - and _ only" : "Signs in with your key, not a password";
+        description: root.user-bad ? "Use small letters, digits, - and _ only" : "Signs in with the SSH key";
         fill: true;
         LineEdit { accessible-label: "User"; placeholder-text: "alex"; text <=> root.user; edited => { root.user-edited(); } }
     }
-    RowCard {
-        icon: Ic.key;
+    SettingCard {
         title: root.key-title;
-        sub: root.has-key ? root.key-details : "None yet. With a key, servers let this PC in without a password. You can also import one of your own";
-        opens: true;
-        open => { Servers.opened = "key"; }
-        if root.has-key: Mid { Button { text: root.copied ? "Copied" : "Copy Public Key"; clicked => { root.copy-key(); } } }
-        if !root.has-key: Mid { Button { text: "Create Key"; primary: true; clicked => { root.make-key(); } } }
+        description: root.has-key ? root.key-details : "None yet. You can also import one of your own";
+        control-width: 300px;
+        HorizontalLayout {
+            spacing: 8px;
+            if root.has-key: Button { text: root.copied ? "Copied" : "Copy Public Key"; clicked => { root.copy-key(); } }
+            if !root.has-key: Button { text: "Create Key"; primary: true; clicked => { root.make-key(); } }
+            Button { text: "More"; accessible-label: "More About the SSH Key"; clicked => { Servers.opened = "key"; } }
+        }
     }
-    SettingCard { icon: Ic.clock; title: "Time Zone"; description: "Empty means UTC"; fill: true; LineEdit { accessible-label: "Time Zone"; placeholder-text: "Europe/Amsterdam"; text <=> root.time-zone; edited => { root.edited(); } } }
-    SettingCard { icon: Ic.download; title: "Extra Packages"; description: "The guest agent and NFS support are always there"; fill: true; LineEdit { accessible-label: "Extra Packages"; placeholder-text: "curl htop"; text <=> root.packages; edited => { root.edited(); } } }
-    Gap { }
-    Heading { text: "Updates of Ubuntu Servers"; }
-    SettingCard { icon: Ic.shield; title: "Install Security Updates Every Day"; description: "Without a restart"; control-width: 80px; Switch { accessible-label: "Install Security Updates Every Day"; checked <=> root.security-updates; toggled => { root.edited(); } } }
-    RowCard { icon: Ic.sync; title: "Weekly Updates"; sub: Servers.weekly; opens: true; open => { Sheets.opened("weekly"); } }
-    SettingCard { icon: Ic.camera; title: "Take a Snapshot Before Updates"; description: "For servers on Proxmox. Kept for 7 days"; control-width: 80px; Switch { accessible-label: "Take a Snapshot Before Updates"; checked <=> Servers.snapshot; toggled => { Servers.snapshot-edited(); } } }
+    SettingCard { title: "Time Zone"; description: "Empty: UTC"; fill: true; LineEdit { accessible-label: "Time Zone"; placeholder-text: "Europe/Amsterdam"; text <=> root.time-zone; edited => { root.edited(); } } }
+    SettingCard { title: "Extra Packages"; description: "The guest agent and NFS support are always there"; fill: true; LineEdit { accessible-label: "Extra Packages"; placeholder-text: "curl htop"; text <=> root.packages; edited => { root.edited(); } } }
+    SettingCard { bottom: true; title: "Security Updates Every Day"; description: "Without a restart. Counts for all Ubuntu servers"; control-width: 80px; Switch { accessible-label: "Security Updates Every Day"; checked <=> root.security-updates; toggled => { root.edited(); } } }
 }
 
 export component AddressesPage inherits Page {
     in property <[FirstIp]> hosts;
     callback first-ip(string, string);
-    of: "Machine Defaults";
-    title: "First Addresses";
-    Hint { text: "Crawlspace suggests the first free address from here up for a new machine, until the start of the next host. Empty means no suggestion."; }
-    for h in root.hosts: SettingCard { icon: Ic.server; title: h.title; description: "First IP address for its machines"; fill: true; LineEdit { accessible-label: "First IP Address of " + h.title; placeholder-text: "Not set"; text: h.start; edited(t) => { root.first-ip(h.key, t); } } }
+    of: "Settings";
+    title: "First IP Addresses";
+    Hint { text: "A new machine gets the first free address from here up. Empty: none is filled in."; }
+    for h[i] in root.hosts: SettingCard { top: i == 0; bottom: i == root.hosts.length - 1; title: h.title; fill: true; LineEdit { accessible-label: "First IP Address of " + h.title; placeholder-text: "Not set"; text: h.start; edited(t) => { root.first-ip(h.key, t); } } }
 }
+
+// The key with which this PC signs in to the servers.
+export component KeyPage inherits Page {
+    in property <bool> has-key;
+    in property <string> key-title;
+    in property <bool> copied;
+    in property <string> about;
+    in property <bool> private-copied;
+    callback make-key();
+    // an imported key is in use; and one that was just picked wants its passphrase
+    in property <bool> imported;
+    in property <bool> locked;
+    in property <string> import-message;
+    in property <bool> import-bad;
+    property <string> passphrase;
+    callback import-file();
+    callback import-paste();
+    callback unlock(string);
+    callback cancel-import();
+    callback use-own-key();
+    callback copy-key();
+    callback copy-private-key();
+    of: "Settings";
+    title: root.key-title;
+    back => { root.passphrase = ""; root.cancel-import(); Servers.opened = ""; }
+    dirty: root.locked && root.passphrase != "";
+    message: root.import-bad ? root.import-message : root.about;
+    if root.has-key: RowCard {
+        top: true;
+        icon: Ic.key;
+        title: "Public Key";
+        sub: "For servers";
+        Mid { Button { text: root.copied ? "Copied" : "Copy"; accessible-label: "Copy This Public Key"; clicked => { root.copy-key(); } } }
+    }
+    if !root.has-key: RowCard { top: true; bottom: true; icon: Ic.key; title: "No Key Yet"; sub: "Make one, or import your own below"; Mid { Button { text: "Create Key"; primary: true; clicked => { root.make-key(); } } } }
+    if root.has-key: RowCard {
+        bottom: true;
+        icon: Ic.lock;
+        title: "Private Key";
+        sub: root.private-copied ? "Paste it in your password manager now. It leaves the clipboard after a minute" : "Whoever has it can sign in to all your servers";
+        Mid { Button { text: root.private-copied ? "Copied" : "Copy"; accessible-label: "Copy Private Key"; clicked => { root.copy-private-key(); } } }
+    }
+    Gap { }
+    Heading { text: "Another Key"; }
+    RowCard {
+        top: true;
+        bottom: !root.locked && !root.imported;
+        icon: Ic.key;
+        title: "Import a Key";
+        sub: "The key of this PC stays";
+        Mid { Button { text: "Choose File"; clicked => { root.import-file(); } } }
+        Mid { Button { text: "Paste"; accessible-label: "Paste Key"; clicked => { root.import-paste(); } } }
+    }
+    if root.locked: SettingCard {
+        bottom: true;
+        title: "Passphrase of the Key";
+        description: "Crawlspace keeps its copy without it. Only your Windows account can read that";
+        control-width: 340px;
+        fill: true;
+        HorizontalLayout {
+            spacing: 8px;
+            LineEdit { horizontal-stretch: 1; min-width: 60px; accessible-label: "Passphrase"; input-type: password; text <=> root.passphrase; }
+            Button { text: "Import"; primary: true; clicked => { root.unlock(root.passphrase); root.passphrase = ""; } }
+            Button { text: "Cancel"; clicked => { root.passphrase = ""; root.cancel-import(); } }
+        }
+    }
+    if root.import-message != "" && !root.import-bad: Hint { text: root.import-message; }
+    if root.imported: RowCard { bottom: true; icon: Ic.restart; title: "Go Back to the PC’s Own Key"; sub: "The imported one is no longer used"; Mid { Button { text: "Use the PC’s Own Key"; clicked => { root.use-own-key(); } } } }
+}
+

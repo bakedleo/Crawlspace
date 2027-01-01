@@ -5,13 +5,15 @@ import { Look, Icon, Ic, Button, Btn, TabRow, AskBar, IconButton, Page, Gap, Mid
 
 export struct Meter { name: string, text: string, part: float, bad: bool }
 // dot, part, sw: below 0 there is none. sw: 0 a switch that is off, 1 on
-export struct TableCell { text: string, icon: string, dot: int, dim: bool, bold: bool, bad: bool, part: float, buttons: [Btn], choices: [string], choice: int, sw: int }
+export struct TableCell { text: string, icon: string, dot: int, dim: bool, bold: bool, bad: bool, part: float, buttons: [Btn], choices: [string], choice: int, sw: int, off: bool }
 // width 0: what the others leave. wide: a small window leaves it out. wraps: a long text gets more lines
 export struct TableCol { title: string, width: length, right: bool, sorts: bool, wide: bool }
 export struct TableRow { key: string, name: string, head: bool, opens: bool, picks: bool, picked: bool, cells: [TableCell] }
 // taken: what the columns with a width of their own need, in a large window and in a small one.
 // open: how many share the rest
 export struct TableData { cols: [TableCol], rows: [TableRow], titles: bool, checks: bool, wraps: bool, sort: int, down: bool, all: bool, taken: length, taken-small: length, open: int }
+// what the bar for several lets one choose
+export struct PickChoice { name: string, choices: [string], choice: int }
 export struct ChipRow { title: string, count: int, dot: int, on: bool }
 export struct TileRow { key: string, icon: string, title: string, sub: string, state: int, state-text: string, meters: [Meter] }
 // show: 0 a row, 1 a heading, 2 a choice, 3 a switch, 4 a text, 5 meters, 6 a hint, 7 a log, 8 a gap,
@@ -25,11 +27,11 @@ export struct SheetLine {
     room: length,
     // the first and the last of a block
     top: bool, bottom: bool,
-    table: TableData, chips: [ChipRow], buttons: [Btn], tiles: [TileRow],
+    table: TableData, chips: [ChipRow], buttons: [Btn], tiles: [TileRow], picks: [PickChoice],
 }
 export struct SheetPage {
     of: string, title: string, state: int, state-text: string, buttons: [Btn], tabs: [TabRow], tab: int,
-    save: string, also: string, save-ready: bool, dirty: bool, note: string, message: string, notice: string, notice-bad: bool,
+    save: string, also: string, save-ready: bool, dirty: bool, note: string, message: string,
     lines: [SheetLine],
 }
 
@@ -38,8 +40,11 @@ export global Sheets {
     in property <bool> open;
     in property <int> number;
     in property <SheetPage> now;
-    // the page of the menu, if it is one of these
+    // the page of the menu, if it is one of these. turn: another one for each of them
     in property <SheetPage> menu;
+    in property <int> turn;
+    // what the search found
+    in property <SheetPage> found;
     // a part of a page that is not one of these: what it shows below its tabs
     in property <[SheetLine]> part;
     // the key of a line, and the word on its button
@@ -54,7 +59,6 @@ export global Sheets {
     callback check();
     callback save(bool);
     callback back();
-    callback close-notice();
     // every page closes, as the user goes somewhere else
     callback close();
     // in the list with this key: a click on the title of a column, a chip, Group By, a check box
@@ -66,6 +70,8 @@ export global Sheets {
     callback check-all(string, string, bool);
     callback bulk(string, string);
     callback unpick(string);
+    // what is chosen in the bar: the list, which one, and what
+    callback bulk-pick(string, int, int);
     // the search of the menu
     in-out property <string> find;
     callback searched();
@@ -142,8 +148,8 @@ component CellView inherits HorizontalLayout {
     alignment: root.right || root.c.buttons.length > 0 ? LayoutAlignment.end : LayoutAlignment.stretch;
     if root.c.icon != "": Icon { text: root.c.icon; width: 20px; font-size: 15px; color: Look.text-dim; }
     if root.c.dot >= 0: Mid { StatusDot { state: root.c.dot; } }
-    if root.c.choices.length > 0: Pick { horizontal-stretch: 1; label: root.name; model: root.c.choices; index: root.c.choice; picked(i) => { root.picked(i); } }
-    if root.c.sw >= 0: HorizontalLayout { alignment: start; Follow { label: root.name; on: root.c.sw == 1; switched(on) => { root.switched(on); } } }
+    if root.c.choices.length > 0: Pick { horizontal-stretch: 1; label: root.name; enabled: !root.c.off; model: root.c.choices; index: root.c.choice; picked(i) => { root.picked(i); } }
+    if root.c.sw >= 0: HorizontalLayout { alignment: start; Follow { label: root.name; enabled: !root.c.off; on: root.c.sw == 1; switched(on) => { root.switched(on); } } }
     if root.c.text != "": VerticalLayout {
         alignment: center;
         spacing: 4px;
@@ -345,6 +351,7 @@ component BulkBar inherits Rectangle {
                 spacing: 6px;
                 Text { text: root.l.title; font-size: 13px; font-weight: 600; color: Look.text; vertical-alignment: center; }
                 Text { text: Look.small ? "" : root.l.sub; font-size: 12px; color: Look.text-dim; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; overflow: elide; }
+                for p[k] in root.l.picks: Pick { width: Look.small ? 150px : 190px; label: p.name; model: p.choices; index: p.choice; picked(i) => { Sheets.bulk-pick(root.list, k, i); } }
                 for b in root.l.buttons: Mid { Button { small: true; text: b.text; accessible-label: b.text + " Selected"; primary: b.primary; enabled: !b.off; clicked => { if (b.question != "") { root.asked = b; } else { Sheets.bulk(root.list, b.text); } } } }
                 Mid { Button { small: true; text: "Cancel"; accessible-label: "Cancel Selection"; clicked => { Sheets.unpick(root.list); } } }
             }
@@ -494,9 +501,6 @@ export component SheetView inherits Page {
     dirty: root.s.dirty;
     note: root.s.note;
     message: root.s.message;
-    notice: root.s.notice;
-    notice-bad: root.s.notice-bad;
-    close-notice => { Sheets.close-notice(); }
     button(t) => { Sheets.button(t); }
     tabbed(i) => { Sheets.tabbed(i); }
     check => { Sheets.check(); }

@@ -1,75 +1,31 @@
-// What an Ubuntu server has on the page of its machine: its updates and its shares. And the setup
-// that all of them get.
-import { Button, ComboBox, LineEdit, Switch } from "std-widgets.slint";
-import { Look, Nav, Ic, Page, Gap, Mid, Hint, SettingCard, RowCard, AskRow, EndCard, EmptyCard, Heading } from "shared.slint";
-import { Apps, AppRow, AppList } from "apps.slint";
-import { Sheets } from "sheet.slint";
+// What an Ubuntu server has on the page of its machine and is a form: its mounted shares. And the
+// page that adds a server that is not on Proxmox, and the one that replaces shares on all of them.
+import { ComboBox, LineEdit, Switch } from "std-widgets.slint";
+import { Look, Nav, Ic, Button, Card, Page, Gap, Mid, Hint, SettingCard, RowCard, AskRow, EndCard, EmptyCard, Heading } from "shared.slint";
 
-// question: asked before it is removed
-export struct ShareRow { source: string, target: string, state: int, state-text: string, question: string, can-mount: bool }
 // One that some servers had: on: which, and where. choice: what becomes of it
 export struct OldRow { source: string, on: string, note: string, choice: int }
 export struct MovedRow { key: string, name: string, about: string, state: int, state-text: string }
-export struct DifferenceRow { title: string, change: string }
-// Where packages come from besides Ubuntu.
-export struct SourceRow { id: string, site: string, about: string, state: int, state-text: string, on: bool }
-export struct ServerRow {
-    // whole: what stays the same whichever host of a cluster answers
-    whole: string, host: string, vmid: int, name: string, state: int, state-text: string, problem: string,
-    // such as "Ubuntu 24.04.3 LTS", and when it was checked
-    system: string, checked-at: string,
-    // "12 Updates", and what else there is to say about them
-    updates: string, about-updates: string,
-    // it does not answer, and Proxmox can turn it off and on
-    stuck: bool,
-    // shares that it had, or has as far as known while it does not answer
-    had: [ShareRow],
-    // a job is running or waiting; checked: there is something to show below
-    busy: bool, checked: bool,
-    // "Update Now", "Restart" or ""
-    action: string,
-    // the newer release that Ubuntu offers, or ""
-    next: string, about-next: string,
-    shares: [ShareRow], about-shares: string, shares-state: int, shares-text: string, differences: [DifferenceRow], about-setup: string, fstab: string,
-    sources: [SourceRow], about-sources: string,
-    // apps-known: the server said which there are
-    apps-known: bool, apps: [AppRow], about-apps: string, apps-state: int, apps-text: string,
-    // how its weekly updates are set
-    weekly: string,
-    // how far updates or an upgrade are, with the last lines of the log, or ""
-    doing: string, log: string,
-    // "Last Update", "Last Upgrade" or "", and what it did
-    last: string, last-about: string, last-kept: string, last-log: string, last-packages: string,
-}
+// The server whose page is open. whole: what stays the same whichever host of a cluster answers.
+// work: what is done with it now, in words
+export struct ServerRow { whole: string, host: string, vmid: int, name: string, busy: bool, work: string, fstab: string }
 
 export global Servers {
-    // the Ubuntu server whose page is open. known: that machine is one
+    // known: that machine is an Ubuntu server that was checked
     in property <ServerRow> now;
     in property <bool> known;
-    // the updates of all of them: the card above the machines, or ""
-    // and how the weekly updates are set
-    in property <string> weekly;
-    in property <string> summary;
-    in property <string> about-summary;
     in-out property <string> nas;
     in-out property <string> path;
     in-out property <string> name;
     in-out property <bool> read-only;
     in property <string> share-message;
-    in property <bool> can-update-all;
-    in-out property <bool> snapshot;
     in property <string> add-message;
     // a page that is no machine's: "add" for a new server, "old" for the old shares, "key"
     in-out property <string> opened;
-    // what is open in the machine: 0 its page, 1 the form for a share, 2 fstab, 3 one of its
-    // shares, 4 what the updates do or did, 5 its network, 6 its package sources, 7 its Ubuntu,
-    // 8 its mounted shares, 9 its apps, 20 what differs from the standard setup
+    // the form that is open in the machine: 0 none, 1 a share is mounted, 2 fstab, 3 one of its
+    // shares, 5 its DNS name and address
     in-out property <int> inside;
-    // the page that one was opened from, which Back leads to
-    public pure function above(inside: int) -> int { return inside == 1 || inside == 3 ? 8 : inside == 2 || inside == 6 || inside == 20 ? 7 : inside == 4 && !root.from-page ? 7 : 0; }
-    // what the updates do now was opened from the page of the machine itself
-    in-out property <bool> from-page;
-    public function back() { root.inside = root.above(root.inside); }
+    public function back() { root.inside = 0; }
     // the folder that gets another share, what is there now, and the shares to pick from
     in property <string> changing;
     in property <string> change-now;
@@ -80,9 +36,6 @@ export global Servers {
     in-out property <bool> change-force;
     // how it is now
     in property <bool> change-was-read-only;
-    // the page of the old shares on all servers: its card, or ""
-    in property <string> old-title;
-    in property <string> old-about;
     in property <[OldRow]> old;
     in property <[string]> old-choices;
     in-out property <bool> old-force;
@@ -91,171 +44,26 @@ export global Servers {
     in property <bool> moving;
     in property <string> move-note;
     in property <[MovedRow]> moved;
-    callback open-old();
     callback choose-old(int, int);
     callback move-old();
-    callback add-again(string, int, string);
-    callback forget-share(string, int, string);
     // the shares for a new folder; the last one is typed
     in property <[string]> new-shares;
     in-out property <int> new-share;
     in-out property <bool> typed;
-    callback open-mount(string, int);
     callback picked-share(string, int);
     in property <string> compared;
     in property <bool> compared-bad;
-    callback open-change(string, int, string);
     callback compare(string, int);
     callback change(string, int);
-    callback check(string, int);
-    callback update-all();
-    callback act(string, int);
-    callback upgrade(string, int);
     callback share(string, int, string, string);
-    callback apply(string, int, int);
-    callback turn-on(string, int, string);
     callback mount(string, int);
     callback add(string, string) -> bool;
-    callback forget(int);
-    callback snapshot-edited();
-}
-
-// After the shares: the ones that are not there any more.
-component Had inherits VerticalLayout {
-    in property <ServerRow> r;
-    spacing: 6px;
-    Gap { }
-    Heading { text: root.r.checked ? "Shares It Had" : "Shares at the Last Check"; hint: root.r.checked ? "Crawlspace keeps this list, so you can add them again" : "It does not answer now"; }
-    for s in root.r.had: AskRow {
-        icon: Ic.share;
-        name: s.target;
-        about: s.source;
-        action: root.r.checked ? "Add Again" : "";
-        other: root.r.checked ? "Forget" : "";
-        ready: !root.r.busy;
-        act => { Servers.add-again(root.r.host, root.r.vmid, s.target); }
-        other-act => { Servers.forget-share(root.r.host, root.r.vmid, s.target); }
-    }
-}
-
-// It does not answer any more, and Proxmox can turn it off and on.
-component StuckCard inherits AskRow {
-    in property <ServerRow> r;
-    icon: Ic.server;
-    name: "Restart by Proxmox";
-    about: "For a server that does not answer any more, because it waits for a NAS that is gone for example";
-    action: "Force Restart";
-    label: "Force Restart " + root.r.name;
-    question: "Turn " + root.r.name + " off and on now? It gets a minute to end by itself. What its apps have not saved by then is lost.";
-    ready: !root.r.busy;
-    act => { Servers.share(root.r.host, root.r.vmid, "", "Restart"); }
-}
-
-// On the page of a machine: one row for each part of what Ubuntu says of it.
-export component UbuntuPart inherits VerticalLayout {
-    property <ServerRow> r: Servers.now;
-    spacing: 6px;
-    Gap { }
-    Heading {
-        text: "On This Machine";
-        hint: root.r.checked-at;
-        Mid { Button { text: "Check Now"; accessible-label: "Check " + root.r.name; enabled: !root.r.busy; clicked => { Servers.check(root.r.host, root.r.vmid); } } }
-    }
-    if root.r.stuck: StuckCard { r: root.r; }
-    if root.r.doing != "": RowCard { icon: Ic.info; title: "What It Does Now"; sub: root.r.doing; opens: true; open => { Servers.from-page = true; Servers.inside = 4; } }
-    if root.r.checked && root.r.apps-known: RowCard { icon: Ic.apps; title: "Apps"; sub: root.r.about-apps; state: root.r.apps-state; state-text: root.r.apps-text; buttons: 106px; opens: true; open => { Servers.inside = 9; } }
-    RowCard {
-        icon: Ic.download;
-        title: root.r.system;
-        sub: root.r.problem != "" ? root.r.problem : root.r.updates + (root.r.about-updates != "" ? ". " + root.r.about-updates : "") + (root.r.next != "" && !root.r.busy ? ". Ubuntu " + root.r.next + " is there too" : "");
-        bad: root.r.problem != "";
-        state: root.r.state;
-        state-text: root.r.state-text;
-        buttons: 106px;
-        opens: root.r.checked;
-        open => { Servers.inside = 7; }
-        if root.r.action != "": Mid { Button { text: root.r.action; accessible-label: root.r.action + " " + root.r.name; enabled: !root.r.busy; clicked => { Servers.act(root.r.host, root.r.vmid); } } }
-    }
-    if root.r.checked || root.r.had.length > 0: RowCard { icon: Ic.share; title: "Mounted Shares"; sub: root.r.about-shares; state: root.r.shares-state; state-text: root.r.shares-text; buttons: 106px; opens: true; open => { Servers.inside = 8; } }
-}
-
-// Its updates, the release, and the setup.
-component UbuntuPage inherits Page {
-    in property <ServerRow> r;
-    of: root.r.name;
-    title: root.r.system;
-    tools: root.r.busy ? [] : ["Check Now"];
-    tool(t) => { Servers.check(root.r.host, root.r.vmid); }
-    back => { Servers.back(); }
-    RowCard {
-        icon: Ic.download;
-        title: root.r.updates;
-        sub: root.r.problem != "" ? root.r.problem : root.r.about-updates + (root.r.busy || root.r.checked-at == "" ? "" : (root.r.about-updates != "" ? ". " : "") + root.r.checked-at);
-        bad: root.r.problem != "";
-        if root.r.action != "": Mid { Button { text: root.r.action; accessible-label: root.r.action + " " + root.r.name; primary: true; enabled: !root.r.busy; clicked => { Servers.act(root.r.host, root.r.vmid); } } }
-    }
-    if root.r.stuck: StuckCard { r: root.r; }
-    if root.r.doing != "": RowCard { icon: Ic.info; title: "What It Does Now"; sub: "The last lines that the server wrote"; opens: true; open => { Servers.from-page = false; Servers.inside = 4; } }
-    RowCard { icon: Ic.sync; title: "Weekly Updates"; sub: root.r.weekly; opens: true; open => { Sheets.opened("weekly"); } }
-    if root.r.doing == "" && root.r.last != "": RowCard { icon: Ic.check; title: root.r.last; sub: root.r.last-about; opens: true; open => { Servers.from-page = false; Servers.inside = 4; } }
-    if root.r.next != "": AskRow {
-        icon: Ic.server;
-        name: "Ubuntu " + root.r.next;
-        about: "The next release. It takes up to an hour";
-        action: "Upgrade";
-        label: "Upgrade " + root.r.name;
-        question: "Upgrade " + root.r.name + " now? What it runs stops meanwhile. " + root.r.about-next + ".";
-        ready: !root.r.busy;
-        act => { Servers.upgrade(root.r.host, root.r.vmid); }
-    }
-    Gap { }
-    Heading { text: "Setup"; }
-    RowCard { icon: Ic.gear; title: "Standard Setup"; sub: root.r.about-setup; state: 1; state-text: root.r.differences.length > 0 ? "Differs" : ""; opens: root.r.differences.length > 0; open => { Servers.inside = 20; } }
-    if root.r.sources.length > 0: RowCard { icon: Ic.globe; title: "Package Sources"; sub: root.r.about-sources; opens: true; open => { Servers.inside = 6; } }
-    RowCard { icon: Ic.file; title: "Mounts File (fstab)"; sub: "All that it mounts, as it is on the server"; opens: true; open => { Servers.inside = 2; } }
-}
-
-component AppsInside inherits Page {
-    in property <ServerRow> r;
-    of: root.r.name;
-    title: "Apps";
-    state: root.r.apps-state;
-    state-text: root.r.apps-text;
-    tools: root.r.busy ? [] : ["Check Now"];
-    tool(t) => { Apps.look(root.r.host, root.r.vmid); }
-    back => { Servers.back(); }
-    AppList { host: root.r.host; vmid: root.r.vmid; apps: root.r.apps; }
-}
-
-component SharesInside inherits Page {
-    in property <ServerRow> r;
-    of: root.r.name;
-    title: "Mounted Shares";
-    tools: root.r.busy ? [] : ["Check Now"];
-    tool(t) => { Servers.check(root.r.host, root.r.vmid); }
-    back => { Servers.back(); }
-    if root.r.checked: Heading { text: "Mounted Now and at Each Start"; add: "Add"; label: "Mount a Share"; ready: !root.r.busy; act => { Servers.open-mount(root.r.host, root.r.vmid); } }
-    if root.r.checked && root.r.shares.length == 0: EmptyCard { icon: Ic.share; title: "No Shares"; sub: "Add one, and its apps find the files in a folder of /mnt"; }
-    if root.r.checked: VerticalLayout {
-        spacing: 6px;
-        for s in root.r.shares: RowCard {
-            icon: Ic.share;
-            title: s.target;
-            sub: s.source;
-            state: s.state;
-            state-text: s.state-text;
-            opens: true;
-            open => { Servers.open-change(root.r.host, root.r.vmid, s.target); }
-            if s.can-mount: Mid { Button { text: "Mount"; accessible-label: "Mount " + s.target; enabled: !root.r.busy; clicked => { Servers.share(root.r.host, root.r.vmid, s.target, "Mount"); } } }
-        }
-    }
-    if root.r.had.length > 0: Had { r: root.r; }
 }
 
 // The old shares of all servers, and what becomes of each.
 export component OldShares inherits Page {
-    of: Nav.page == 10 ? "Overview" : "Machines";
-    title: "Old Shares";
+    of: "Machines";
+    title: "Replace Old Shares";
     back => { Servers.opened = ""; }
     save: Servers.moving ? "Working…" : Servers.old-force ? "Apply by Force" : "Apply";
     save-label: "Apply to All Servers";
@@ -264,11 +72,12 @@ export component OldShares inherits Page {
     cancel: Servers.moving ? "Close" : "Cancel";
     note: Servers.moving ? Servers.move-note : "Nothing changes until you press this.";
     if Servers.moved.length > 0: Heading { text: "What Was Done"; hint: Servers.moving ? "One server after another" : ""; }
-    for m in Servers.moved: RowCard { icon: Ic.server; title: m.name; sub: m.about; state: m.state; state-text: m.state-text; bad: m.state == 2; }
+    for m[i] in Servers.moved: RowCard { top: i == 0; bottom: i == Servers.moved.length - 1; icon: Ic.server; title: m.name; sub: m.about; state: m.state; state-text: m.state-text; bad: m.state == 2; }
     if Servers.moved.length > 0: Gap { }
-    Hint { text: "Shares in fstab that do not answer, that no connected TrueNAS has, or that were taken off. Pick for each what its servers get instead. Read Only stays as it was on each server. Restart the apps that use a folder afterwards."; }
+    Hint { text: "Shares in fstab that do not answer, that no connected TrueNAS has, or that were taken off. Restart the apps that use a folder afterwards."; }
     for o[i] in Servers.old: SettingCard {
-        icon: Ic.share;
+        top: i == 0;
+        bottom: i == Servers.old.length - 1;
         title: o.source;
         description: o.on + o.note;
         control-width: 340px;
@@ -277,93 +86,32 @@ export component OldShares inherits Page {
     }
     if Servers.old.length == 0: EmptyCard { icon: Ic.check; title: "No Old Shares"; sub: "Every share works, and is on a connected TrueNAS"; }
     Gap { }
-    SettingCard { icon: Ic.info; title: "Use Force"; description: "For a NAS or share that is gone. The old share comes off without waiting for it. An app that is still writing to it loses what it has not saved"; control-width: 80px; Switch { accessible-label: "Use Force"; enabled: !Servers.moving; checked <=> Servers.old-force; } }
-    SettingCard { icon: Ic.storage; title: "New Folder Names"; description: "On: the folder in /mnt gets the name of the dataset, and you set the new path in the apps. Off: it keeps its name, so the apps find it"; control-width: 80px; Switch { accessible-label: "New Folder Names"; enabled: !Servers.moving; checked <=> Servers.old-rename; } }
+    SettingCard { top: true; title: "Use Force"; description: "For a NAS that is gone. An app that still writes to it loses what it has not saved"; control-width: 80px; Switch { accessible-label: "Use Force"; enabled: !Servers.moving; checked <=> Servers.old-force; } }
+    SettingCard { bottom: true; title: "New Folder Names"; description: "The folder in /mnt gets the name of the dataset. You set the new path in the apps"; control-width: 80px; Switch { accessible-label: "New Folder Names"; enabled: !Servers.moving; checked <=> Servers.old-rename; } }
 }
 
-component SetupPart inherits Page {
-    in property <ServerRow> r;
-    of: root.r.system;
-    title: "Standard Setup";
-    back => { Servers.back(); }
-    Hint { text: "What differs on this server. Nothing changes until you press Apply."; }
-    if root.r.differences.length == 0: EmptyCard { icon: Ic.check; title: "Nothing Differs"; sub: "It has the whole standard setup"; }
-    for d[i] in root.r.differences: AskRow {
-        icon: Ic.gear;
-        name: d.title;
-        about: d.change;
-        action: "Apply";
-        question: d.title == "Unused Disk Space" ? "The volume can't be made smaller again. Go on?" : "";
-        ready: !root.r.busy;
-        act => { Servers.apply(root.r.host, root.r.vmid, i); }
-    }
-}
-
-component SourcesPage inherits Page {
-    in property <ServerRow> r;
-    of: root.r.system;
-    title: "Package Sources";
-    back => { Servers.back(); }
-    Hint { text: "Where packages come from besides Ubuntu. An upgrade turns them off, and Crawlspace turns them on again."; }
-    for s in root.r.sources: AskRow {
-        icon: Ic.globe;
-        name: s.site;
-        about: s.about;
-        state: s.state;
-        state-text: s.state-text;
-        buttons: 80px;
-        action: s.on ? "" : "Turn On";
-        ready: !root.r.busy;
-        act => { Servers.turn-on(root.r.host, root.r.vmid, s.id); }
-    }
-}
-
-component Lines inherits Text {
-    font-family: "Consolas";
-    font-size: 12px;
-    color: Look.text-dim;
-    wrap: word-wrap;
-}
-
-component WorkPage inherits Page {
-    in property <ServerRow> r;
-    of: Servers.from-page ? root.r.name : root.r.system;
-    property <bool> live: root.r.busy || root.r.last == "";
-    title: root.live ? "What It Does Now" : root.r.last;
-    back => { Servers.back(); }
-    if root.live: Hint { text: root.r.doing != "" ? root.r.doing + ". It goes on when you close Crawlspace." : root.r.busy ? root.r.state-text : "It has ended."; }
-    if root.live: Lines { text: root.r.log; }
-    if !root.live: Hint { text: root.r.last-about + "."; }
-    if !root.live && root.r.last-kept != "": Heading { text: "Settings Files That Stayed"; hint: "Somebody changed them, so the new ones are next to them, with .dpkg-dist or .ucf-dist at the end"; }
-    if !root.live && root.r.last-kept != "": Lines { text: root.r.last-kept; }
-    if !root.live && root.r.last-log != "": Heading { text: "The End of the Log"; hint: "It stopped here"; }
-    if !root.live && root.r.last-log != "": Lines { text: root.r.last-log; }
-    if !root.live && root.r.last-packages != "": Heading { text: "Packages"; }
-    if !root.live && root.r.last-packages != "": Lines { text: root.r.last-packages; }
-}
-
-component MountPage inherits Page {
-    in property <ServerRow> r;
-    of: "Mounted Shares";
-    title: "Add a Share";
-    save: "Add";
-    save-label: "Mount";
+export component MountPage inherits Page {
+    property <ServerRow> r: Servers.now;
+    of: root.r.name;
+    title: "Mount a Share";
+    save: "Mount";
+    save-label: "Mount the Share";
     save-ready: !root.r.busy && (Servers.typed || Servers.new-share > 0);
     saved => { Servers.mount(root.r.host, root.r.vmid); }
     back => { Servers.back(); }
     message: Servers.share-message;
     dirty: Servers.path != "" || Servers.name != "";
-    note: "It is mounted now and at each start.";
-    SettingCard { icon: Ic.storage; title: "Share"; description: Servers.new-shares.length > 2 ? "The datasets that this server does not have yet. If NFS is off for one, it is turned on for this server" : "No connected TrueNAS has a dataset that this server does not have yet"; control-width: 340px; fill: true; ComboBox { accessible-label: "Share"; model: Servers.new-shares; current-index <=> Servers.new-share; selected => { Servers.picked-share(root.r.host, root.r.vmid); } } }
-    if Servers.typed: SettingCard { icon: Ic.server; title: "NAS"; description: "Its DNS name"; control-width: 300px; fill: true; LineEdit { accessible-label: "NAS"; placeholder-text: "truenas.home.arpa"; text <=> Servers.nas; } }
-    if Servers.typed: SettingCard { icon: Ic.share; title: "Path on the NAS"; description: "Of its NFS share"; control-width: 300px; fill: true; LineEdit { accessible-label: "Path on the NAS"; placeholder-text: "/mnt/tank/videos"; text <=> Servers.path; } }
-    SettingCard { icon: Ic.tag; title: "Name on the Server"; description: "Its folder in /mnt"; control-width: 300px; fill: true; LineEdit { accessible-label: "Name on the Server"; placeholder-text: "videos"; text <=> Servers.name; } }
-    SettingCard { icon: Ic.lock; title: "Read Only"; description: Servers.typed ? "Off: this server may change files, if the NAS allows it" : "Off: Crawlspace also lets this server change files on the TrueNAS"; control-width: 80px; Switch { accessible-label: "Read Only"; checked <=> Servers.read-only; } }
+    note: "Mounted now and at each start.";
+    SettingCard { top: true; title: "Share"; description: Servers.new-shares.length > 2 ? "NFS is turned on for this server where it is off" : "No TrueNAS has a dataset that this server does not have yet"; control-width: 340px; fill: true; ComboBox { accessible-label: "Share"; model: Servers.new-shares; current-index <=> Servers.new-share; selected => { Servers.picked-share(root.r.host, root.r.vmid); } } }
+    if Servers.typed: SettingCard { title: "NAS"; description: "Its DNS name"; control-width: 300px; fill: true; LineEdit { accessible-label: "NAS"; placeholder-text: "truenas.home.arpa"; text <=> Servers.nas; } }
+    if Servers.typed: SettingCard { title: "Path on the NAS"; description: "Of its NFS share"; control-width: 300px; fill: true; LineEdit { accessible-label: "Path on the NAS"; placeholder-text: "/mnt/tank/videos"; text <=> Servers.path; } }
+    SettingCard { title: "Name on the Server"; description: "The folder in /mnt"; control-width: 300px; fill: true; LineEdit { accessible-label: "Name on the Server"; placeholder-text: "videos"; text <=> Servers.name; } }
+    SettingCard { bottom: true; title: "Read Only"; description: ""; control-width: 80px; Switch { accessible-label: "Read Only"; checked <=> Servers.read-only; } }
 }
 
-component ChangePage inherits Page {
-    in property <ServerRow> r;
-    of: "Mounted Shares";
+export component ChangePage inherits Page {
+    property <ServerRow> r: Servers.now;
+    of: root.r.name;
     title: Servers.changing;
     save: Servers.change-force ? "Force Replace" : "Save";
     save-label: "Save the Change";
@@ -372,19 +120,19 @@ component ChangePage inherits Page {
     back => { Servers.back(); }
     message: Servers.share-message;
     dirty: Servers.choice > 0 || Servers.change-read-only != Servers.change-was-read-only;
-    note: root.r.busy ? root.r.about-updates : Servers.change-force ? "The new share is tried first. The old one stays if this server can't open it." : "If the new share can't be mounted, the old one comes back.";
-    RowCard { icon: Ic.share; title: "Share"; sub: Servers.change-now; }
+    note: root.r.busy ? root.r.work : "If the new share can’t be mounted, the old one stays.";
+    RowCard { top: true; bottom: true; icon: Ic.share; title: "Share Now"; sub: Servers.change-now; }
     Gap { }
-    Heading { text: "Another Share for This Folder"; }
-    Hint { text: "The folder on the server stays the same and shows the new share. No files are copied, and the old share stays as it is on its NAS. Restart the programs that use the folder afterwards. To change only Read Only, leave New Share as it is."; }
-    SettingCard { icon: Ic.storage; title: "New Share"; description: Servers.choices.length > 1 ? "The datasets of your TrueNAS servers. If NFS is off for one, it is turned on for this server" : "No connected TrueNAS has another dataset"; control-width: 340px; fill: true; ComboBox { accessible-label: "New Share"; model: Servers.choices; current-index <=> Servers.choice; selected => { Servers.compare(root.r.host, root.r.vmid); } } }
-    SettingCard { icon: Ic.lock; title: "Read Only"; description: "Off: Crawlspace also lets this server change files on the TrueNAS"; control-width: 80px; Switch { accessible-label: "Read Only"; checked <=> Servers.change-read-only; } }
-    SettingCard { icon: Ic.info; title: "Use Force"; description: "For a NAS or share that is gone. The old share comes off without waiting for it. An app that is still writing to it loses what it has not saved"; control-width: 80px; Switch { accessible-label: "Use Force"; checked <=> Servers.change-force; } }
-    if Servers.compared != "": RowCard { icon: Servers.compared-bad ? Ic.info : Ic.check; title: "Old and New"; sub: Servers.compared; bad: Servers.compared-bad; }
+    SettingCard { top: true; title: "New Share"; description: Servers.choices.length > 1 ? "For the same folder. No files are copied" : "No connected TrueNAS has another dataset"; control-width: 340px; fill: true; ComboBox { accessible-label: "New Share"; model: Servers.choices; current-index <=> Servers.choice; selected => { Servers.compare(root.r.host, root.r.vmid); } } }
+    SettingCard { title: "Read Only"; control-width: 80px; Switch { accessible-label: "Read Only"; checked <=> Servers.change-read-only; } }
+    SettingCard { bottom: true; title: "Use Force"; description: "For a NAS that is gone. An app that still writes to it loses what it has not saved"; control-width: 80px; Switch { accessible-label: "Use Force"; checked <=> Servers.change-force; } }
+    if Servers.compared != "": Gap { }
+    if Servers.compared != "": RowCard { top: true; bottom: true; icon: Servers.compared-bad ? Ic.info : Ic.check; title: "Old and New"; sub: Servers.compared; bad: Servers.compared-bad; }
     Gap { }
     EndCard {
-        name: "Remove This Share";
-        about: "The server no longer mounts it. The files stay on the NAS";
+        top: true;
+        name: "Remove";
+        about: "The files stay on the NAS";
         action: "Remove";
         label: "Remove " + Servers.changing;
         question: Servers.change-question;
@@ -392,8 +140,9 @@ component ChangePage inherits Page {
         act => { Servers.back(); Servers.share(root.r.host, root.r.vmid, Servers.changing, "Remove"); }
     }
     EndCard {
-        name: "Remove It by Force";
-        about: "When Remove does not work, because the NAS or the share is gone or an app keeps using it";
+        bottom: true;
+        name: "Remove by Force";
+        about: "For a NAS that is gone, or an app that keeps using it";
         action: "Force Remove";
         label: "Force Remove " + Servers.changing;
         question: "Take " + Servers.changing + " off without waiting for its NAS? An app that is still writing to it loses what it has not saved. The files stay on the NAS.";
@@ -413,25 +162,15 @@ export component AddServer inherits Page {
     back => { Servers.opened = ""; }
     message: Servers.add-message;
     dirty: root.new-name != "" || root.new-address != "";
-    Hint { text: "For a server that is not on Proxmox. The machines on Proxmox appear by themselves."; }
-    SettingCard { icon: Ic.tag; title: "Name"; description: "As you want to see it here"; control-width: 300px; fill: true; LineEdit { accessible-label: "Name of the Server"; placeholder-text: "garage-pi"; text <=> root.new-name; } }
-    SettingCard { icon: Ic.link; title: "DNS Name"; description: "Crawlspace connects to it by this name"; control-width: 300px; fill: true; LineEdit { accessible-label: "DNS Name of the Server"; placeholder-text: "garage-pi.home.arpa"; text <=> root.new-address; } }
+    Hint { text: "For an Ubuntu server that is not on Proxmox."; }
+    SettingCard { top: true; title: "Name"; description: ""; control-width: 300px; fill: true; LineEdit { accessible-label: "Name of the Server"; placeholder-text: "garage-pi"; text <=> root.new-name; } }
+    SettingCard { bottom: true; title: "DNS Name"; description: "Crawlspace connects to it by this name"; control-width: 300px; fill: true; LineEdit { accessible-label: "DNS Name of the Server"; placeholder-text: "garage-pi.home.arpa"; text <=> root.new-address; } }
 }
 
-// What is opened from the page of an Ubuntu server.
-export component UbuntuInside inherits Rectangle {
-    if Servers.inside == 1: MountPage { r: Servers.now; }
-    if Servers.inside == 2: Page {
-        of: Servers.now.system;
-        title: "Mounts File (fstab)";
-        back => { Servers.back(); }
-        Lines { text: Servers.now.fstab; }
-    }
-    if Servers.inside == 3: ChangePage { r: Servers.now; }
-    if Servers.inside == 4: WorkPage { r: Servers.now; }
-    if Servers.inside == 6: SourcesPage { r: Servers.now; }
-    if Servers.inside == 7: UbuntuPage { r: Servers.now; }
-    if Servers.inside == 8: SharesInside { r: Servers.now; }
-    if Servers.inside == 9: AppsInside { r: Servers.now; }
-    if Servers.inside == 20: SetupPart { r: Servers.now; }
+// All that it mounts, as the file is on the server.
+export component FstabPage inherits Page {
+    of: Servers.now.name;
+    title: "fstab";
+    back => { Servers.back(); }
+    Card { top: true; bottom: true; VerticalLayout { padding: 14px; padding-top: 10px; padding-bottom: 10px; Text { text: Servers.now.fstab; font-family: "Consolas"; font-size: 12px; color: Look.text-dim; wrap: word-wrap; } } }
 }

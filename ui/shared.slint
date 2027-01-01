@@ -510,6 +510,10 @@ export global Nav {
     in property <[TabRow]> tabs;
     in property <int> tab;
     callback tabbed(int);
+    // what came of something, on whatever page the user is by then
+    in property <string> notice;
+    in property <bool> notice-bad;
+    callback close-notice();
 }
 
 // A line of the bar at the bottom of a page.
@@ -588,8 +592,6 @@ export component Page inherits VerticalLayout {
     in property <string> of;
     in property <int> state;
     in property <string> state-text;
-    in property <string> notice;
-    in property <bool> notice-bad;
     // what the main button is called, or "". And a second one
     in property <string> save;
     in property <string> save-label: root.save;
@@ -613,7 +615,6 @@ export component Page inherits VerticalLayout {
     in property <int> tab;
     callback tabbed(int);
     property <Btn> asked;
-    callback close-notice();
     callback back();
     callback saved();
     callback also-clicked();
@@ -632,6 +633,8 @@ export component Page inherits VerticalLayout {
         else if (root.asked.question != "") { root.asked = { text: "" }; }
         else if (!root.escaped() && root.of != "") { root.leave(); }
     }
+    // (another part of it begins at its top)
+    changed tab => { sv.content-y = 0px; }
     property <int> key-check: Nav.key-check;
     changed key-check => { root.check(); }
     HorizontalLayout {
@@ -701,12 +704,12 @@ export component Page inherits VerticalLayout {
             @children
         }
     }
-    if root.notice != "" && !Nav.asking: Foot {
+    if Nav.notice != "" && !Nav.asking: Foot {
         HorizontalLayout {
             spacing: 12px;
             Mid { Icon { text: Ic.info; width: 20px; font-size: 16px; } }
-            Text { horizontal-stretch: 1; text: root.notice; font-size: 13px; color: root.notice-bad ? Look.bad : Look.text; vertical-alignment: center; wrap: word-wrap; }
-            Mid { Button { text: "OK"; clicked => { root.close-notice(); } } }
+            Text { horizontal-stretch: 1; text: Nav.notice; font-size: 13px; color: Nav.notice-bad ? Look.bad : Look.text; vertical-alignment: center; wrap: word-wrap; }
+            Mid { Button { text: "OK"; clicked => { Nav.close-notice(); } } }
         }
     }
     if Nav.asking: Foot {

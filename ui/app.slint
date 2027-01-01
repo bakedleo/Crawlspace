@@ -1,223 +1,19 @@
 // The main window. The tray panel is in machines.slint.
-import { Button, ComboBox, LineEdit, Switch, Palette } from "std-widgets.slint";
-import { Look, Icon, Ic, NavItem, Hint, PageTitle, SectionTitle, SettingCard, CreditCard, Card, StatusDot, Page, Gap, Mid, State, RowCard, EmptyCard, Heading, Nav } from "shared.slint";
-import { Machines, MachinesPage, PanelWindow } from "machines.slint";
-import { AppsPage } from "allapps.slint";
-export { Apps, AppRow, AppGroup, AwayRow } from "apps.slint";
-import { AddServer, OldShares, Servers } from "ubuntu.slint";
-export { Servers, ServerRow, ShareRow, SourceRow, DifferenceRow, OldRow, MovedRow } from "ubuntu.slint";
-import { Shares, SharesPage, NasRow, DatasetRow, DatasetGroup, ChangeRow, FoundRow } from "shares.slint";
-export { Shares, NasRow, DatasetRow, DatasetGroup, ChangeRow, FoundRow }
-export { WhoRow, PickRow, BulkRow, ListWays } from "shared.slint";
-import { Copies, CopyRow, BackUpPage, CopyPage } from "copies.slint";
-export { Copies, CopyRow }
-import { People, PeoplePage, AccountRow } from "people.slint";
-export { People, AccountRow }
-import { Updates, UpdatesPage } from "updates.slint";
-export { Updates }
-import { GeneralPage, DefaultsPage, AddressesPage, FirstIp } from "general.slint";
-import { Watch, WarningsPage, PoolRow, WarnRow } from "watch.slint";
-export { Watch, PoolRow, WarnRow }
-export { FirstIp } from "general.slint";
+import { LineEdit, Palette } from "std-widgets.slint";
+import { Look, Icon, Ic, NavItem, Hint, StatusDot, Mid, Nav } from "shared.slint";
+import { Machines, NetworkPage, PanelWindow, MachineRow, HostRow } from "machines.slint";
+import { AddServer, OldShares, MountPage, ChangePage, FstabPage, Servers, ServerRow, OldRow, MovedRow } from "ubuntu.slint";
+import { Shares, DatasetPages, NasRow, ChangeRow, FoundRow } from "shares.slint";
+import { People, PeoplePages, NumberRow } from "people.slint";
+import { Updates, CrawlspacePage, DefaultsPage, AddressesPage, KeyPage, FirstIp, IconTile } from "general.slint";
+import { Watch, PoolRow, WarnRow } from "watch.slint";
 import { ConnectionsPage, ConnectionRow, LeftoverRow, HostLine } from "connections.slint";
-export { ConnectionRow } from "connections.slint";
-import { New, StepRow, ShareChoice } from "create.slint";
-import { Sheets, SheetView, SheetPage, SheetLine, Meter } from "sheet.slint";
-export { Sheets, SheetPage, SheetLine, Meter }
-export { UnfinishedRow, MachineGroup } from "machines.slint";
-export { HostLine, LeftoverRow } from "connections.slint";
-export { Look, Machines, PanelWindow, New, Nav, StepRow, ShareChoice }
-
-export struct IconTile { name: string, image: image }
-
-// The key with which this PC signs in to the servers.
-component KeyPage inherits Page {
-    in property <bool> has-key;
-    in property <string> key-title;
-    in property <bool> copied;
-    in property <string> about;
-    in property <bool> private-copied;
-    callback make-key();
-    // an imported key is in use; and one that was just picked wants its passphrase
-    in property <bool> imported;
-    in property <bool> locked;
-    in property <string> import-message;
-    in property <bool> import-bad;
-    property <string> passphrase;
-    callback import-file();
-    callback import-paste();
-    callback unlock(string);
-    callback cancel-import();
-    callback use-own-key();
-    callback copy-key();
-    callback copy-private-key();
-    of: "Machine Defaults";
-    title: root.key-title;
-    back => { root.passphrase = ""; root.cancel-import(); Servers.opened = ""; }
-    dirty: root.locked && root.passphrase != "";
-    message: root.import-bad ? root.import-message : root.about;
-    if root.has-key: RowCard {
-        icon: Ic.key;
-        title: "Public Key";
-        sub: "For servers. It is no secret";
-        Mid { Button { text: root.copied ? "Copied" : "Copy"; accessible-label: "Copy This Public Key"; clicked => { root.copy-key(); } } }
-    }
-    if !root.has-key: RowCard { icon: Ic.key; title: "No Key Yet"; sub: "Make one, or import your own below"; Mid { Button { text: "Create Key"; primary: true; clicked => { root.make-key(); } } } }
-    if root.has-key: RowCard {
-        icon: Ic.lock;
-        title: "Private Key";
-        sub: root.private-copied ? "Paste it in your password manager now. It leaves the clipboard after a minute" : "Whoever has it can sign in to all your servers. Copy it only to keep it in a password manager";
-        Mid { Button { text: root.private-copied ? "Copied" : "Copy"; accessible-label: "Copy Private Key"; clicked => { root.copy-private-key(); } } }
-    }
-    Gap { }
-    Heading { text: "Another Key"; }
-    RowCard {
-        icon: Ic.key;
-        title: "Import a Key";
-        sub: "A private key of your own, such as one from your password manager. The PC’s present key stays";
-        Mid { Button { text: "Choose File"; clicked => { root.import-file(); } } }
-        Mid { Button { text: "Paste"; accessible-label: "Paste Key"; clicked => { root.import-paste(); } } }
-    }
-    if root.locked: SettingCard {
-        icon: Ic.lock;
-        title: "Passphrase of the Key";
-        description: "Crawlspace signs in by itself, so it keeps its copy without the passphrase. Only your Windows account can read it";
-        control-width: 340px;
-        fill: true;
-        HorizontalLayout {
-            spacing: 8px;
-            LineEdit { horizontal-stretch: 1; min-width: 60px; accessible-label: "Passphrase"; input-type: password; text <=> root.passphrase; }
-            Button { text: "Import"; primary: true; clicked => { root.unlock(root.passphrase); root.passphrase = ""; } }
-            Button { text: "Cancel"; clicked => { root.passphrase = ""; root.cancel-import(); } }
-        }
-    }
-    if root.import-message != "" && !root.import-bad: Hint { text: root.import-message; }
-    if root.imported: RowCard { icon: Ic.restart; title: "Go Back to the PC’s Own Key"; sub: "The imported one is no longer used"; Mid { Button { text: "Use the PC’s Own Key"; clicked => { root.use-own-key(); } } } }
-}
-
-component AppearancePage inherits Page {
-    in-out property <int> theme-index;
-    in-out property <bool> match-icon;
-    in-out property <int> scheme-index;
-    in property <[string]> scheme-names;
-    in property <[IconTile]> icons;
-    in property <int> icon-index;
-    in property <image> tray-preview;
-    callback save-appearance();
-    callback pick-icon(int);
-    title: "Appearance";
-    SettingCard {
-        icon: "\u{E793}";
-        title: "Theme";
-        description: root.theme-index == 0 ? "Light or dark, as set in Windows" : "For all windows of Crawlspace";
-        control-width: 200px; fill: true;
-        ComboBox { model: ["Follow Windows", "Light", "Dark"]; current-index <=> root.theme-index; selected => { root.save-appearance(); } }
-    }
-    SettingCard {
-        icon: "\u{E790}";
-        title: "Match Color Scheme to Icon";
-        description: "Picking an icon picks its colors too";
-        control-width: 120px;
-        Switch { checked <=> root.match-icon; toggled => { root.save-appearance(); } }
-    }
-    if !root.match-icon: SettingCard {
-        icon: "\u{E771}";
-        title: "Color Scheme";
-        description: root.scheme-index == 0 ? "Neutral greys with your Windows accent color" : "The colors of the " + root.scheme-names[root.scheme-index] + " icon";
-        control-width: 200px; fill: true;
-        ComboBox { model: root.scheme-names; current-index <=> root.scheme-index; selected => { root.save-appearance(); } }
-    }
-    Rectangle { height: 10px; }
-    SectionTitle { text: "Icon"; }
-    Hint { text: "Used in the notification area, on Crawlspace’s windows and shortcuts, and on the taskbar."; }
-    Card {
-        // preview: large, and at notification area size on a light and a dark taskbar
-        min-height: 92px;
-        HorizontalLayout {
-            padding: 18px;
-            spacing: 18px;
-            VerticalLayout { alignment: center; Image { source: Look.app-icon; width: 56px; height: 56px; } }
-            VerticalLayout {
-                horizontal-stretch: 1;
-                alignment: center;
-                spacing: 2px;
-                Text { text: root.icons[root.icon-index].name; color: Look.text; font-size: 16px; font-weight: 600; }
-                Text { text: "Dot: green when connected, orange while busy, red for a problem, grey before setup"; wrap: word-wrap; color: Look.text-dim; font-size: 12px; }
-            }
-            for bar in [#eef1f5, #1c1f24]: VerticalLayout {
-                alignment: center;
-                Rectangle {
-                    width: 96px;
-                    height: 40px;
-                    border-radius: 5px;
-                    background: bar;
-                    border-width: 1px;
-                    border-color: Look.line;
-                    Image { source: root.tray-preview; width: 16px; height: 16px; }
-                }
-            }
-        }
-    }
-    icon-grid := Card {
-        property <length> cell: (self.width - 24px) / 5;
-        height: 3 * 104px + 24px;
-        for ic[i] in root.icons: Rectangle {
-            x: 12px + mod(i, 5) * icon-grid.cell;
-            y: 12px + floor(i / 5) * 104px;
-            width: icon-grid.cell;
-            height: 104px;
-            accessible-role: radio-button;
-            accessible-label: ic.name;
-            accessible-checkable: true;
-            accessible-checked: i == root.icon-index;
-            accessible-action-default => { root.pick-icon(i); }
-            ita := TouchArea { mouse-cursor: pointer; clicked => { root.pick-icon(i); } }
-            Rectangle {
-                x: 4px; y: 4px;
-                width: parent.width - 8px;
-                height: parent.height - 8px;
-                border-radius: 6px;
-                background: i == root.icon-index || ita.has-hover ? Look.nav-hover : transparent;
-                border-width: i == root.icon-index ? 2px : 0px;
-                border-color: Look.accent;
-                Image { y: 12px; source: ic.image; width: 48px; height: 48px; }
-                Text { y: 68px; width: parent.width; horizontal-alignment: center; text: ic.name; color: Look.text; font-size: 12px; font-weight: i == root.icon-index ? 600 : 400; }
-            }
-        }
-    }
-}
-
-component AboutPage inherits Page {
-    in property <string> version;
-    callback open-link(string);
-    callback open-logs();
-    callback open-licenses();
-    title: "About";
-    Card {
-        HorizontalLayout {
-            padding: 18px;
-            spacing: 16px;
-            Mid { Image { source: Look.app-icon; width: 48px; height: 48px; } }
-            VerticalLayout {
-                horizontal-stretch: 1;
-                alignment: center;
-                spacing: 2px;
-                Text { text: "Crawlspace " + root.version; color: Look.text; font-size: 16px; font-weight: 600; }
-                Text { text: "Looks after your Proxmox machines, Ubuntu servers and TrueNAS shares. Talks only to your own servers and, for updates, to GitHub. No cloud, no telemetry."; wrap: word-wrap; color: Look.text-dim; font-size: 12px; }
-                Text { text: "Copyright © 2026 Zehner Software and contributors"; wrap: word-wrap; color: Look.text-dim; font-size: 12px; }
-            }
-            Mid { Button { text: "Source Code"; clicked => { root.open-link("https://github.com/bakedleo/Crawlspace"); } } }
-        }
-    }
-    SettingCard { icon: "\u{ED15}"; title: "Report a Problem"; description: "Opens Crawlspace’s issues page on GitHub. Everyone can read it, so take addresses and device names out of logs you post."; control-width: 120px; Button { text: "Report"; clicked => { root.open-link("https://github.com/bakedleo/Crawlspace/issues"); } } }
-    SettingCard { icon: "\u{E9F9}"; title: "Logs"; description: "Useful when something doesn’t work. They never contain tokens, keys or passwords."; control-width: 120px; Button { text: "Open Folder"; clicked => { root.open-logs(); } } }
-    SettingCard { icon: "\u{E8A5}"; title: "Licenses"; description: "Crawlspace’s own license, and those of everything in it"; control-width: 120px; Button { text: "Open"; clicked => { root.open-licenses(); } } }
-    Gap { }
-    SectionTitle { text: "Credits"; }
-    CreditCard { slint-logo: true; title: "Slint"; description: "By its developers. Draws the windows of this app"; link: "https://slint.dev"; open(to) => { root.open-link(to); } }
-    Rectangle { height: 2px; }
-    Hint { text: "Crawlspace is not made or endorsed by Proxmox Server Solutions, Canonical or iXsystems. Proxmox, Ubuntu and TrueNAS are their trademarks."; }
-}
+import { New, NewPage, StepRow, ShareChoice } from "create.slint";
+import { Sheets, SheetView, SheetPage, SheetLine, Meter, TableCell, TableCol, TableRow, TableData, ChipRow, TileRow, PickChoice } from "sheet.slint";
+export { WhoRow, PickRow, Btn, TabRow } from "shared.slint";
+export { Look, Nav, Machines, PanelWindow, MachineRow, HostRow, Servers, ServerRow, OldRow, MovedRow, Shares, NasRow, ChangeRow, FoundRow, People, NumberRow }
+export { Updates, FirstIp, IconTile, Watch, PoolRow, WarnRow, ConnectionRow, LeftoverRow, HostLine, New, StepRow, ShareChoice }
+export { Sheets, SheetPage, SheetLine, Meter, TableCell, TableCol, TableRow, TableData, ChipRow, TileRow, PickChoice }
 
 export component MainWindow inherits Window {
     changed width => { Look.window-width = self.width; }
@@ -228,8 +24,9 @@ export component MainWindow inherits Window {
     min-width: 780px;
     min-height: 520px;
     background: Look.page;
-    // in the menu: 10 overview, 0 machines, 11 apps, 7 shares, 12 backups, 8 users and groups, 13 settings
-    // opened from Settings: 2 connections, 14 machine defaults, 15 warnings, 3 general, 4 appearance, 9 updates, 5 about
+    // 10 overview, 0 machines, 11 apps, 16 updates, 17 activity
+    // storage: 7 datasets, 19 pools and disks, 8 users and groups. backups: 12 datasets, 20 machines
+    // settings: 2 connections, 18 schedule, 14 new machines, 15 notifications, 3 Crawlspace
     in-out property <int> page <=> Nav.page;
     in property <bool> demo;
     property <int> going <=> Nav.going;
@@ -240,11 +37,8 @@ export component MainWindow inherits Window {
     }
     // the page of a machine, from the list or from the tray panel
     public function visit-machine(key: string) {
-        if (key == root.opened && !New.open && Servers.opened == "" && !Sheets.open) { return; }
         if (Nav.dirty) { Nav.to = 0; Nav.asking = true; return; }
         Sheets.close();
-        if (Machines.selecting) { Machines.select(false); }
-        root.ask = 0;
         Servers.opened = "";
         Servers.inside = 0;
         New.open = false;
@@ -252,23 +46,16 @@ export component MainWindow inherits Window {
         root.opened = key;
     }
     public function go(to: int) {
-        // (Back leads there, and not always to Settings)
-        if (root.is-setting(to) && to != root.page) { root.from = root.is-setting(root.page) || (root.page == 13) ? 13 : root.page; }
         root.came-from = "";
         Nav.asking = false;
         Nav.dirty = false;
         Nav.at = 0px;
         root.close-all();
         root.page = to;
+        root.page-shown(to);
     }
-    pure function is-setting(p: int) -> bool { return p == 2 || p == 3 || p == 4 || p == 5 || p == 9 || p == 14 || p == 15; }
-    // the page that a page of the settings was opened from, and its title
-    property <int> from: 13;
-    pure function title-of(p: int) -> string { return p == 10 ? "Overview" : p == 0 ? "Machines" : p == 11 ? "Apps" : p == 7 ? "Shares" : p == 12 ? "Backups" : p == 8 ? "Users and Groups" : "Settings"; }
-    property <string> of: root.title-of(root.from);
     // the page that the page of a machine was opened from, if that is not the list
     in-out property <string> came-from;
-    callback went-back();
     public function press-back() { Nav.key-back += 1; }
     public function take-keys() { keys.focus(); }
     // back to the list on every page
@@ -276,15 +63,11 @@ export component MainWindow inherits Window {
         Sheets.close();
         root.opened = "";
         root.addresses = false;
-        root.ask = 0;
         New.open = false;
-        if (Machines.selecting) { Machines.select(false); }
         if (root.c-form != 0) { root.edit-connection(""); root.c-form = 0; }
         if (Shares.opened != "") { Shares.cancel(); Shares.opened = ""; }
-        if (Shares.selecting) { Shares.select(false); }
         Shares.inside = 0;
         Shares.new-on = "";
-        if (Copies.of != "" || Copies.opened != "") { Copies.close(); }
         People.password = "";
         People.form = 0;
         People.inside = 0;
@@ -294,7 +77,6 @@ export component MainWindow inherits Window {
     in property <string> c-address-was;
     // the machine that is open on the first page
     in-out property <string> opened;
-    in-out property <int> ask;
     public function set-scheme(dark: bool) { Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
 
     in property <bool> key-imported;
@@ -356,7 +138,6 @@ export component MainWindow inherits Window {
     callback copy-key();
     callback ssh-user-edited();
     callback page-shown(int);
-    changed page => { root.page-shown(root.page); }
 
     in-out property <string> time-zone;
     in-out property <string> packages;
@@ -394,188 +175,205 @@ export component MainWindow inherits Window {
     callback open-licenses();
     callback open-logs();
 
+    // which page that is no list of lines is shown, or 0
+    property <int> form: New.open ? 1
+        : Servers.opened == "add" ? 2
+        : Servers.opened == "old" ? 3
+        : Servers.opened == "key" ? 8
+        : root.opened != "" && Servers.inside == 1 ? 4
+        : root.opened != "" && Servers.inside == 3 ? 5
+        : root.opened != "" && Servers.inside == 2 ? 6
+        : root.opened != "" && Servers.inside == 5 ? 7
+        : Shares.opened != "" || Shares.new-on != "" ? 13
+        : People.form != 0 ? 14
+        : root.page == 14 ? (root.addresses ? 9 : 10)
+        : root.page == 2 ? 11
+        : root.page == 3 ? 12 : 0;
+    // what is typed in the search takes the place of every page
+    property <bool> searches: Sheets.find != "";
+
     forward-focus: keys;
     keys := FocusScope {
         focus-on-click: false;
         focus-on-tab-navigation: false;
         key-pressed(e) => {
-            if (e.text == Key.Escape) { Nav.key-back += 1; return accept; }
+            if (e.text == Key.Escape) { if (root.searches) { Sheets.find = ""; Sheets.searched(); } else { Nav.key-back += 1; } return accept; }
             if (e.text == Key.F5) { Nav.key-check += 1; return accept; }
-            if (e.modifiers.control && !e.modifiers.alt && (e.text == "f" || e.text == "F")) { Nav.key-find += 1; return accept; }
+            if (e.modifiers.control && !e.modifiers.alt && (e.text == "f" || e.text == "F")) { search.focus(); return accept; }
             return reject;
         }
         HorizontalLayout {
         Rectangle {
-            width: Look.window-width < 900px ? 210px : 250px;
+            width: Look.menu;
             VerticalLayout {
-                padding: 12px;
-                padding-top: 20px;
-                spacing: 3px;
+                padding: 10px;
+                padding-top: 14px;
+                spacing: 2px;
                 HorizontalLayout {
-                    padding-left: 8px;
-                    padding-bottom: 14px;
-                    spacing: 12px;
-                    Image { source: Look.app-icon; width: 36px; height: 36px; }
+                    padding-left: 6px;
+                    padding-bottom: 10px;
+                    spacing: 10px;
+                    Image { source: Look.app-icon; width: 28px; height: 28px; }
                     VerticalLayout {
                         alignment: center;
                         horizontal-stretch: 1;
-                        Text { text: "Crawlspace"; font-size: 15px; font-weight: 600; color: Look.text; }
+                        Text { text: "Crawlspace"; font-size: 14px; font-weight: 600; color: Look.text; }
                         HorizontalLayout {
                             spacing: 6px;
-                            Mid { StatusDot { state: Machines.state; width: 8px; height: 8px; border-radius: 4px; } }
+                            Mid { StatusDot { state: Machines.state; } }
                             Text { text: Machines.state-text; font-size: 12px; color: Look.text-dim; overflow: elide; horizontal-stretch: 1; }
                         }
                     }
                 }
+                HorizontalLayout {
+                    padding-bottom: 8px;
+                    search := LineEdit { accessible-label: "Search"; placeholder-text: "Search"; text <=> Sheets.find; edited => { Sheets.searched(); } accepted => { Sheets.first-found(); } key-pressed(e) => { if (e.text == Key.Escape) { Sheets.find = ""; Sheets.searched(); keys.focus(); return accept; } return reject; } }
+                }
                 NavItem { icon: Ic.home; text: "Overview"; count: Nav.problems; problem: true; selected: root.page == 10; clicked => { root.visit(10); } }
-                NavItem { icon: Ic.desktop; text: "Machines"; count: Nav.updates; brief: Nav.updates-brief; selected: root.page == 0; clicked => { root.visit(0); } }
+                NavItem { icon: Ic.desktop; text: "Machines"; selected: root.page == 0; clicked => { root.visit(0); } }
                 NavItem { icon: Ic.apps; text: "Apps"; count: Nav.apps; problem: true; selected: root.page == 11; clicked => { root.visit(11); } }
-                NavItem { icon: Ic.share; text: "Shares"; selected: root.page == 7; clicked => { root.visit(7); } }
-                NavItem { icon: Ic.shield; text: "Backups"; count: Nav.backups; brief: ""; selected: root.page == 12; clicked => { root.visit(12); } }
-                NavItem { icon: Ic.person; text: "Users and Groups"; selected: root.page == 8; clicked => { root.visit(8); } }
+                NavItem { icon: Ic.storage; text: "Storage"; count: Nav.storage; problem: true; selected: root.page == 7 || root.page == 19 || root.page == 8; clicked => { root.visit(7); } }
+                NavItem { icon: Ic.shield; text: "Backups"; count: Nav.backups; problem: Nav.backups-bad; selected: root.page == 12 || root.page == 20; clicked => { root.visit(12); } }
+                NavItem { icon: Ic.download; text: "Updates"; count: Nav.updates; selected: root.page == 16; clicked => { root.visit(16); } }
+                NavItem { icon: Ic.pulse; text: "Activity"; selected: root.page == 17; clicked => { root.visit(17); } }
                 Rectangle { vertical-stretch: 1; }
                 if root.demo: HorizontalLayout {
-                    padding-left: 8px;
-                    padding-right: 8px;
-                    padding-bottom: 6px;
-                    Hint { text: "Demo with made-up servers. Nothing is saved."; color: Look.text-faint; }
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    padding-bottom: 4px;
+                    Hint { text: "Demo with made-up servers"; color: Look.text-faint; }
                 }
-                NavItem { icon: Ic.gear; text: "Settings"; selected: root.page == 13 || root.is-setting(root.page); clicked => { root.visit(13); } }
+                NavItem { icon: Ic.gear; text: "Settings"; selected: root.page == 2 || root.page == 18 || root.page == 14 || root.page == 15 || root.page == 3; clicked => { root.visit(2); } }
             }
         }
+        Rectangle { width: 1px; background: Look.line; }
         Rectangle {
             horizontal-stretch: 1;
             clip: true;
-            // (two, so that one page never goes on where another was)
-            if Sheets.open && mod(Sheets.number, 2) == 0: SheetView { s: Sheets.now; }
-            if Sheets.open && mod(Sheets.number, 2) == 1: SheetView { s: Sheets.now; }
-            if root.page == 10 && !Sheets.open && Servers.opened == "": SheetView { s: Sheets.overview; }
-            if root.page == 0 && !Sheets.open && Servers.opened == "": MachinesPage { opened <=> root.opened; ask <=> root.ask; came-from: root.came-from; went-back => { root.went-back(); } connections => { root.go(2); } }
-            if root.page == 0 && !Sheets.open && Servers.opened == "add": AddServer { }
-            if (root.page == 0 || root.page == 10) && !Sheets.open && Servers.opened == "old": OldShares { }
-            if root.page == 13 && !Sheets.open: SheetView { s: Sheets.settings; }
-            if root.page == 14 && !Sheets.open && Servers.opened != "key" && root.addresses: AddressesPage {
-                hosts: root.first-ips;
-                first-ip(k, t) => { root.first-ip(k, t); }
-                message: root.ip-message;
-                back => { root.addresses = false; }
+            // (two of each, so that one page never goes on where another was)
+            if root.searches: SheetView { s: Sheets.found; }
+            if !root.searches && Sheets.open && mod(Sheets.number, 2) == 0: SheetView { s: Sheets.now; }
+            if !root.searches && Sheets.open && mod(Sheets.number, 2) == 1: SheetView { s: Sheets.now; }
+            if !root.searches && !Sheets.open: Rectangle {
+                if root.form == 0 && mod(Sheets.turn, 2) == 0: SheetView { s: Sheets.menu; }
+                if root.form == 0 && mod(Sheets.turn, 2) == 1: SheetView { s: Sheets.menu; }
+                if root.form == 1: NewPage { }
+                if root.form == 2: AddServer { }
+                if root.form == 3: OldShares { }
+                if root.form == 4: MountPage { }
+                if root.form == 5: ChangePage { }
+                if root.form == 6: FstabPage { }
+                if root.form == 7: NetworkPage { }
+                if root.form == 13: DatasetPages { }
+                if root.form == 14: PeoplePages { }
+                if root.form == 9: AddressesPage {
+                    hosts: root.first-ips;
+                    first-ip(k, t) => { root.first-ip(k, t); }
+                    message: root.ip-message;
+                    back => { root.addresses = false; }
+                }
+                if root.form == 10: DefaultsPage {
+                    proxmox-pattern <=> root.proxmox-pattern;
+                    dns-pattern <=> root.dns-pattern;
+                    pattern-hint: root.pattern-hint;
+                    pattern-message: root.pattern-message;
+                    patterns-edited => { root.patterns-edited(); }
+                    any-host: root.first-ips.length > 0;
+                    open-addresses => { root.addresses = true; }
+                    user <=> root.ssh-user;
+                    user-bad: root.ssh-user-bad;
+                    has-key: root.has-key;
+                    key-title: root.key-title;
+                    key-details: root.key-details;
+                    copied: root.key-copied;
+                    time-zone <=> root.time-zone;
+                    packages <=> root.packages;
+                    security-updates <=> root.security-updates;
+                    message: root.setup-message != "" ? root.setup-message : root.ssh-message;
+                    edited => { root.setup-edited(); }
+                    user-edited => { root.ssh-user-edited(); }
+                    copy-key => { root.copy-key(); }
+                    make-key => { root.make-key(); }
+                }
+                if root.form == 8: KeyPage {
+                    has-key: root.has-key;
+                    key-title: root.key-title;
+                    copied: root.key-copied;
+                    about: root.ssh-message;
+                    private-copied: root.private-copied;
+                    copy-private-key => { root.copy-private-key(); }
+                    make-key => { root.make-key(); }
+                    imported: root.key-imported;
+                    locked: root.key-locked;
+                    import-message: root.import-message;
+                    import-bad: root.import-bad;
+                    import-file => { root.import-file(); }
+                    import-paste => { root.import-paste(); }
+                    unlock(p) => { root.unlock-key(p); }
+                    cancel-import => { root.cancel-import(); }
+                    use-own-key => { root.use-own-key(); }
+                    copy-key => { root.copy-key(); }
+                }
+                if root.form == 11: ConnectionsPage {
+                    rows: root.connections;
+                    form <=> root.c-form;
+                    unifi: root.unifi;
+                    u-address <=> root.u-address;
+                    u-user <=> root.u-user;
+                    u-password <=> root.u-password;
+                    u-message: root.u-message;
+                    edit-unifi => { root.edit-unifi(); }
+                    save-unifi => { root.save-unifi(); }
+                    remove-unifi => { root.remove-unifi(); }
+                    leftovers: root.leftovers;
+                    left-text: root.left-text;
+                    left-busy: root.left-busy;
+                    find-left => { root.find-left(); }
+                    remove-left(mac) => { root.remove-left(mac); }
+                    current: root.c-row;
+                    replacing <=> root.c-replacing;
+                    cluster: root.c-cluster;
+                    hosts <=> root.c-hosts;
+                    hosts-changed <=> root.c-hosts-changed;
+                    nameless: root.c-nameless;
+                    add-host => { root.add-host(); }
+                    drop-host(i) => { root.drop-host(i); }
+                    add(cluster) => { root.add-connection(cluster); }
+                    back => { root.edit-connection(""); }
+                    name <=> root.c-name;
+                    address <=> root.c-address;
+                    address-was: root.c-address-was;
+                    token <=> root.c-token;
+                    message: root.c-message;
+                    copied: root.c-copied;
+                    edit(id) => { root.edit-connection(id); }
+                    remove(id) => { root.remove-connection(id); }
+                    trust(id) => { root.trust-certificate(id); }
+                    copy-command(t) => { root.copy-command(t); }
+                    save => { root.save-connection(); }
+                }
+                if root.form == 12: CrawlspacePage {
+                    version: root.version;
+                    open-link(to) => { root.open-link(to); }
+                    open-logs => { root.open-logs(); }
+                    open-licenses => { root.open-licenses(); }
+                    autostart <=> root.autostart;
+                    set-autostart(on) => { root.set-autostart(on); }
+                    file-message: root.file-message;
+                    file-bad: root.file-bad;
+                    save-file => { root.save-file(); }
+                    load-file => { root.load-file(); }
+                    theme-index <=> root.theme-index;
+                    match-icon <=> root.match-icon;
+                    scheme-index <=> root.scheme-index;
+                    scheme-names: root.scheme-names;
+                    icons: root.icons;
+                    icon-index: root.icon-index;
+                    tray-preview: root.tray-preview;
+                    save-appearance => { root.save-appearance(); }
+                    pick-icon(i) => { root.pick-icon(i); }
+                }
             }
-            if root.page == 15 && !Sheets.open: WarningsPage { of: root.of; back => { root.go(root.from); } }
-            if root.page == 14 && !Sheets.open && Servers.opened != "key" && !root.addresses: DefaultsPage {
-                of: root.of;
-                back => { root.go(root.from); }
-                proxmox-pattern <=> root.proxmox-pattern;
-                dns-pattern <=> root.dns-pattern;
-                pattern-hint: root.pattern-hint;
-                pattern-message: root.pattern-message;
-                patterns-edited => { root.patterns-edited(); }
-                any-host: root.first-ips.length > 0;
-                open-addresses => { root.addresses = true; }
-                user <=> root.ssh-user;
-                user-bad: root.ssh-user-bad;
-                has-key: root.has-key;
-                key-title: root.key-title;
-                key-details: root.key-details;
-                copied: root.key-copied;
-                time-zone <=> root.time-zone;
-                packages <=> root.packages;
-                security-updates <=> root.security-updates;
-                message: root.setup-message != "" ? root.setup-message : root.ssh-message;
-                edited => { root.setup-edited(); }
-                user-edited => { root.ssh-user-edited(); }
-                copy-key => { root.copy-key(); }
-                make-key => { root.make-key(); }
-            }
-            if root.page == 14 && !Sheets.open && Servers.opened == "key": KeyPage {
-                has-key: root.has-key;
-                key-title: root.key-title;
-                copied: root.key-copied;
-                about: root.ssh-message;
-                private-copied: root.private-copied;
-                copy-private-key => { root.copy-private-key(); }
-                make-key => { root.make-key(); }
-                imported: root.key-imported;
-                locked: root.key-locked;
-                import-message: root.import-message;
-                import-bad: root.import-bad;
-                import-file => { root.import-file(); }
-                import-paste => { root.import-paste(); }
-                unlock(p) => { root.unlock-key(p); }
-                cancel-import => { root.cancel-import(); }
-                use-own-key => { root.use-own-key(); }
-                copy-key => { root.copy-key(); }
-            }
-            if root.page == 11 && !Sheets.open: AppsPage { }
-            if root.page == 2 && !Sheets.open: ConnectionsPage {
-                of: root.of;
-                leave-page => { root.go(root.from); }
-                rows: root.connections;
-                form <=> root.c-form;
-                unifi: root.unifi;
-                u-address <=> root.u-address;
-                u-user <=> root.u-user;
-                u-password <=> root.u-password;
-                u-message: root.u-message;
-                edit-unifi => { root.edit-unifi(); }
-                save-unifi => { root.save-unifi(); }
-                remove-unifi => { root.remove-unifi(); }
-                leftovers: root.leftovers;
-                left-text: root.left-text;
-                left-busy: root.left-busy;
-                find-left => { root.find-left(); }
-                remove-left(mac) => { root.remove-left(mac); }
-                current: root.c-row;
-                replacing <=> root.c-replacing;
-                cluster: root.c-cluster;
-                hosts <=> root.c-hosts;
-                hosts-changed <=> root.c-hosts-changed;
-                nameless: root.c-nameless;
-                add-host => { root.add-host(); }
-                drop-host(i) => { root.drop-host(i); }
-                add(cluster) => { root.add-connection(cluster); }
-                back => { root.edit-connection(""); }
-                name <=> root.c-name;
-                address <=> root.c-address;
-                address-was: root.c-address-was;
-                token <=> root.c-token;
-                message: root.c-message;
-                copied: root.c-copied;
-                edit(id) => { root.edit-connection(id); }
-                remove(id) => { root.remove-connection(id); }
-                trust(id) => { root.trust-certificate(id); }
-                copy-command(t) => { root.copy-command(t); }
-                save => { root.save-connection(); }
-            }
-            if root.page == 3 && !Sheets.open: GeneralPage {
-                autostart <=> root.autostart;
-                set-autostart(on) => { root.set-autostart(on); }
-                of: root.of;
-                back => { root.go(root.from); }
-                file-message: root.file-message;
-                file-bad: root.file-bad;
-                save-file => { root.save-file(); }
-                load-file => { root.load-file(); }
-            }
-            if root.page == 4 && !Sheets.open: AppearancePage {
-                of: root.of;
-                back => { root.go(root.from); }
-                theme-index <=> root.theme-index;
-                match-icon <=> root.match-icon;
-                scheme-index <=> root.scheme-index;
-                scheme-names: root.scheme-names;
-                icons: root.icons;
-                icon-index: root.icon-index;
-                tray-preview: root.tray-preview;
-                save-appearance => { root.save-appearance(); }
-                pick-icon(i) => { root.pick-icon(i); }
-            }
-            if root.page == 7 && !Sheets.open: SharesPage { connections => { root.go(2); } }
-            if root.page == 12 && !Sheets.open && Copies.of != "": BackUpPage { }
-            if root.page == 12 && !Sheets.open && Copies.opened != "": CopyPage { }
-            if root.page == 12 && !Sheets.open && Copies.of == "" && Copies.opened == "": SheetView { s: Sheets.backups; finds: Sheets.finds; find <=> Sheets.find; found => { Sheets.searched(); } ways: Sheets.ways; way(which, i) => { Sheets.way(which, i); } }
-            if root.page == 8 && !Sheets.open: PeoplePage { connections => { root.go(2); } }
-            if root.page == 9 && !Sheets.open: UpdatesPage { of: root.of; back => { root.go(root.from); } version: root.version; }
-            if root.page == 5 && !Sheets.open: AboutPage { of: root.of; back => { root.go(root.from); } version: root.version; open-licenses => { root.open-licenses(); } open-link(to) => { root.open-link(to); } open-logs => { root.open-logs(); } }
         }
         }
     }
