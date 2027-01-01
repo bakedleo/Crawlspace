@@ -324,7 +324,7 @@ try {
   $first = (Find "DNS Name of Host 1").GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
   if ($first -ne "pve-c.lan") { throw "the first host is $first" }
   Shot "6-connection-add-cluster"
-  Press "Cancel"                # asks, because something is typed
+  Press "Back"                  # asks, because something is typed
   Press "Leave"
   Press "General"
   [void](Find "pve-photos-1 is photos-1.pve")   # by default
