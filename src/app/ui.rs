@@ -259,6 +259,12 @@ struct App {
     updating: Vec<(String, u32)>,
     /// The machines that are picked in the list, as "whole" and number, while some can be.
     picked: Option<std::collections::BTreeSet<(String, u32)>>,
+    /// The apps that are picked on their page: user@host, whether it is a container, and its id.
+    picked_apps: Option<std::collections::BTreeSet<care::Which>>,
+    /// What is still to be done with them. Each server does one after another.
+    app_queue: Vec<(care::Which, crawlspace::core::apps::Power)>,
+    /// Those of the last click that did not work.
+    app_failed: Vec<String>,
     /// The private key is in the clipboard under this number.
     secret: Option<u32>,
     /// A key that waits for its passphrase.
@@ -330,6 +336,9 @@ impl App {
             watch: Default::default(),
             updating: vec![],
             picked: None,
+            picked_apps: None,
+            app_queue: vec![],
+            app_failed: vec![],
             secret: None,
             locked_key: None,
             typed_known: HashMap::new(),

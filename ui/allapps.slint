@@ -12,6 +12,13 @@ export component AppsPage inherits Page {
     finds: Apps.any;
     find <=> Apps.find;
     found => { Apps.searched(); }
+    tools: !Apps.any ? [] : Apps.selecting ? ["Select All"] : ["Select"];
+    tool(t) => { if (t == "Select") { Apps.select(true); } else { Apps.select-all(); } }
+    selecting: Apps.selecting;
+    selected: Apps.selected;
+    bulk: Apps.bulk;
+    bulk-clicked(what) => { Apps.start-bulk(what); }
+    unselect => { Apps.select(false); }
     notice: Machines.notice;
     notice-bad: Machines.notice-bad;
     close-notice => { Machines.close-notice(); }
@@ -21,5 +28,5 @@ export component AppsPage inherits Page {
     if Apps.any && Apps.all.length == 0: Hint { text: "No app or server fits \u{201C}" + Apps.find + "\u{201D}."; }
     if Apps.away.length > 0: Gap { }
     if Apps.away.length > 0: Heading { text: "Servers Without an Answer"; hint: "Their apps appear above once they say which they have"; }
-    for s in Apps.away: RowCard { icon: Ic.server; title: s.name; sub: s.about; bad: s.bad; opens: true; open => { Apps.machine(s.key); } }
+    for s in Apps.away: RowCard { icon: Ic.server; title: s.name; sub: s.about; bad: s.bad; opens: !Apps.selecting; open => { Apps.machine(s.key); } }
 }

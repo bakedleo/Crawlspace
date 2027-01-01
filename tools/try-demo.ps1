@@ -147,6 +147,20 @@ try {
     Shot "3-apps-stopped"
     Press "Start jellyfin on media-server"
     [void](Find "Stop jellyfin on media-server" 40)
+    Press "Select"                 # two at once, one after the other
+    Press "jellyfin"
+    Press "photos-web"
+    Shot "3-apps-select"
+    Press "Stop Selected"
+    [void](Find "Stop jellyfin and photos-web?" 20)
+    Press "Stop"
+    [void](Find "Start jellyfin on media-server" 40)
+    [void](Find "Start photos-web on media-server" 40)
+    Press "Select"
+    Press "Select All"
+    Press "Start Selected"
+    [void](Find "Stop jellyfin on media-server" 40)
+    [void](Find "Stop photos-web on media-server" 40)
     Press "Restart jellyfin on media-server"
     [void](Find "Restart jellyfin on media-server" 40)
     Press "Open jellyfin"

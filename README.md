@@ -26,7 +26,7 @@ A Windows tray app that looks after the virtual machines on your Proxmox servers
 
 - See what each server lacks of your standard setup, its updates and its mounts, and put that right
 - Start, stop and restart the programs you installed on a server and its Docker containers. The services that come with Ubuntu are left out
-- See the apps and Docker containers of all your Ubuntu servers on one page, and start, stop or restart them there
+- See the apps and Docker containers of all your Ubuntu servers on one page, and start, stop or restart one or several of them there
 - See the log of an app, open its web page, and update its image, with the old one coming back if the new one does not start
 - Update all servers each week by themselves, one after another
 - Follow updates while they run, and see afterwards what they changed
