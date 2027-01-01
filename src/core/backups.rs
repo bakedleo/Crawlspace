@@ -276,7 +276,7 @@ fn copy_line(key: &str, on: &str, c: &Copy, stopping: bool, unstopped: bool) -> 
     let sub = format!("{amount}From {} on {} to {on}", t.source, t.host);
     let sub = if unstopped && !stopping { format!("It could not be stopped and goes on. {sub}") } else { sub };
     let l = Line::progress(&format!("stop {key}"), ic::SHARE, last(&t.source), sub, t.moved.percent.map(|p| p as f32 / 100.0));
-    Some(running(l, t.moved.percent, false, "Stop copying now? The next backup copies what is missing then. Older versions stay", stopping)).map(|l| l.bad(unstopped && !stopping))
+    Some(running(l, t.moved.percent, false, "Stop the replication now? The next one sends what is missing. Snapshots stay", stopping)).map(|l| l.bad(unstopped && !stopping))
 }
 
 fn running(l: Line, percent: Option<u8>, waits: bool, question: &str, stopping: bool) -> Line {
@@ -432,7 +432,7 @@ pub fn page(p: &Page, find: &str, o: &mut Order) -> Sheet {
     }
     l.extend(runs);
 
-    section(&mut l, "Datasets", "Copies on another TrueNAS, which nobody can change");
+    section(&mut l, "Datasets", "Replicated to another TrueNAS, read-only");
     if p.more {
         l.last_mut().unwrap().action = "Add".into();
     }
@@ -441,7 +441,7 @@ pub fn page(p: &Page, find: &str, o: &mut Order) -> Sheet {
             0 => ("No TrueNAS Yet", "Connect two on the Connections page to copy datasets from one to the other"),
             1 => ("No Second TrueNAS", "Connect another one on the Connections page to copy datasets to it"),
             _ if p.reading => ("Asking the TrueNAS Servers…", ""),
-            _ => ("No Backups Yet", "Press Add to pick a dataset that is copied each night"),
+            _ => ("No Backups Yet", "Press Add to replicate a dataset each night"),
         };
         l.push(Line::row("no copies", ic::SHARE, title, sub));
     }

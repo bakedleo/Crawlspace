@@ -220,7 +220,7 @@ fn arranged(all: &[MachineRow], names: Vec<[String; 2]>, find: &str, o: &mut Ord
             rank: match o.sort() {
                 "State" => (does.rank().0, r.name.to_lowercase()),
                 "Memory" => (-r.memory as i64, r.name.to_lowercase()),
-                "VM Number" => (if r.host == "own" { i64::MAX } else { r.vmid as i64 }, r.name.to_lowercase()),
+                "VM ID" => (if r.host == "own" { i64::MAX } else { r.vmid as i64 }, r.name.to_lowercase()),
                 _ => (0, r.name.to_lowercase()),
             },
             group: match o.group() {

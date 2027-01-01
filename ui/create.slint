@@ -225,7 +225,7 @@ export component NewPage inherits Rectangle {
                 padding-left: 18px;
                 padding-right: 18px;
                 spacing: 12px;
-                Line { icon: Ic.wrench; title: "Runs on Processors Is Not Set"; description: "The machine runs on all processors. " + New.no-affinity + " Once it is set, it counts from the next time the machine is shut down and started."; }
+                Line { icon: Ic.wrench; title: "CPU Affinity Is Not Set"; description: "The machine runs on all processors. " + New.no-affinity + " Once it is set, it counts from the next time the machine is shut down and started."; }
                 HorizontalLayout {
                     padding-left: 36px;
                     spacing: 8px;
@@ -274,7 +274,7 @@ export component NewPage inherits Rectangle {
         note: "You can leave this page while the machine is made.";
         SettingCard { icon: Ic.tag; title: "Name"; description: New.full-name == "" || New.full-name == New.name ? "What runs on it" : New.full-name + " in Proxmox"; fill: true; LineEdit { accessible-label: "Name"; placeholder-text: "photos"; text <=> New.name; edited => { New.message = ""; New.name-edited(); } } }
         SettingCard { icon: Ic.server; title: "Server"; description: New.place-free; fill: true; ComboBox { accessible-label: "Server"; model: New.places; current-index <=> New.place; selected => { New.picked-place(); } } }
-        SettingCard { icon: Ic.info; title: "VM Number"; description: "Its number in Proxmox"; fill: true; LineEdit { accessible-label: "VM Number"; placeholder-text: "Next free number"; text <=> New.vmid; edited => { New.message = ""; New.vmid-typed = self.text != ""; New.vmid-edited(); } } }
+        SettingCard { icon: Ic.info; title: "VM ID"; description: "Its ID in Proxmox"; fill: true; LineEdit { accessible-label: "VM ID"; placeholder-text: "Next free number"; text <=> New.vmid; edited => { New.message = ""; New.vmid-typed = self.text != ""; New.vmid-edited(); } } }
         if New.vmid-note != "": Text { text: New.vmid-note; font-size: 12px; color: New.vmid-bad ? Look.bad : Look.text-dim; wrap: word-wrap; }
         SettingCard { icon: Ic.desktop; title: "System"; description: New.system-hint; fill: true; ComboBox { accessible-label: "System"; model: New.systems; current-index <=> New.system; selected => { New.picked-other(); } } }
         Gap { }
@@ -290,7 +290,7 @@ export component NewPage inherits Rectangle {
                 padding-bottom: 14px;
                 spacing: 12px;
                 Line { icon: Ic.wrench; title: "Processors"; description: New.cpus-hint; SpinBox { accessible-label: "Processors"; width: 160px; minimum: 1; maximum: New.cpus-max; value <=> New.cpus; } }
-                Line { title: "Runs on Processors"; description: New.affinity-missing ? "Proxmox does not let Crawlspace set it yet. Copy the command, run it as root in the server’s shell, once for a whole cluster, then check again." : New.affinity ? "Runs only on the picked ones" : "Runs on any of them"; Switch { accessible-label: "Runs on Processors"; enabled: !New.affinity-missing; checked <=> New.affinity; } }
+                Line { title: "CPU Affinity"; description: New.affinity-missing ? "Proxmox does not let Crawlspace set it yet. Copy the command, run it as root in the server’s shell, once for a whole cluster, then check again." : New.affinity ? "Runs only on the picked ones" : "Runs on any of them"; Switch { accessible-label: "CPU Affinity"; enabled: !New.affinity-missing; checked <=> New.affinity; } }
                 if New.affinity-missing: HorizontalLayout {
                     padding-left: 36px;
                     spacing: 8px;

@@ -234,6 +234,9 @@ pub fn history(h: &History) -> Sheet {
 
 // ---------------------------------------------------------------- one TrueNAS
 
+/// The title of the row with the button for it.
+const SCRUB: &str = "Scrub";
+
 pub fn nas(address: &str, r: &Reading, temps: &BTreeMap<String, i64>, limit: u32, can_ssh: bool, busy: &[String], dismissed: &[(Item, i64)]) -> Sheet {
     let h = &r.health;
     let short = address.split('.').next().unwrap_or(address);
@@ -270,19 +273,11 @@ pub fn nas(address: &str, r: &Reading, temps: &BTreeMap<String, i64>, limit: u32
         let more = h.pools.iter().find(|o| o.name == p.name);
         let mut m = vec![meter("Used", p.used, p.total, limit)];
         if let Some(o) = more.map(|o| o.older).filter(|o| *o > 0) {
-            m.push(Meter { name: "Only in older versions".into(), text: size(o), part: if p.total == 0 { 0.0 } else { (o as f64 / p.total as f64) as f32 }, bad: false });
+            m.push(Meter { name: "Used by snapshots".into(), text: size(o), part: if p.total == 0 { 0.0 } else { (o as f64 / p.total as f64) as f32 }, bad: false });
         }
         l.push(Line::meters(&format!("pool {}", p.name), ic::STORAGE, &p.name, m));
         let Some(pool) = more else { continue };
-        let key = format!("scrub {}", p.name);
-        let (text, dot, word) = pool.scrub.as_ref().map_or(("Never yet".to_string(), IDLE, "Never"), |s| s.about(|ms| when(ms / 1000)));
-        let title = match &pool.scrub {
-            Some(s) if s.resilver => "A Disk Is Filled",
-            _ => "Check of All Files",
-        };
-        let row = Line::row(&key, ic::SYNC, title, upper(&text)).state(dot, word).bad(dot == BAD);
-        let running = pool.scrub.as_ref().is_some_and(|s| s.running);
-        l.push(if running { row } else { row.act("Start Now").off(busy.contains(&key)) });
+        scans(&mut l, pool, busy);
     }
     if !h.drives.is_empty() {
         section(&mut l, "Disks", "");
@@ -296,6 +291,33 @@ pub fn nas(address: &str, r: &Reading, temps: &BTreeMap<String, i64>, limit: u32
         _ => (BAD, "Problem".into()),
     };
     Sheet { title: short.into(), state, state_text: word, tools: vec!["Check Now".into()], lines: l, ..Default::default() }
+}
+
+/// The scrub of a pool and the button for it. A resilver has a row of its own, so that the button
+/// never stands beside it.
+fn scans(l: &mut Vec<Line>, pool: &super::health::Pool, busy: &[String]) {
+    let (name, last) = (&pool.name, pool.scrub.as_ref());
+    let rebuild = last.filter(|s| s.resilver);
+    if let Some(s) = rebuild {
+        let (text, dot, word) = s.about(|ms| when(ms / 1000));
+        l.push(Line::row(&format!("rebuild {name}"), ic::SYNC, "Resilver", upper(&text)).state(dot, word).bad(dot == BAD));
+    }
+    let key = format!("scrub {name}");
+    let what = format!("Reads all data in {name} and repairs errors");
+    let row = match last.filter(|s| !s.resilver) {
+        Some(s) => {
+            let (text, dot, word) = s.about(|ms| when(ms / 1000));
+            Line::row(&key, ic::SYNC, SCRUB, format!("{what}. {}", if s.running || s.stopped { text } else { format!("Last: {text}") })).state(dot, word).bad(dot == BAD)
+        }
+        // (the TrueNAS only tells of the newer one)
+        None if rebuild.is_some() => Line::row(&key, ic::SYNC, SCRUB, what),
+        None => Line::row(&key, ic::SYNC, SCRUB, what).state(IDLE, "Never"),
+    };
+    // (ZFS does one of the two at a time)
+    match last.filter(|s| s.running) {
+        Some(s) if !s.resilver => l.push(row),
+        running => l.push(row.act("Start Scrub").off(running.is_some() || busy.contains(&key))),
+    }
 }
 
 // ---------------------------------------------------------------- older versions
@@ -316,36 +338,36 @@ pub fn older(used: u64, older: u64, all: Option<&[Version]>, can_open: bool, day
     let part = |n: u64| if used == 0 { 0.0 } else { (n as f64 / used as f64) as f32 };
     l.push(Line::meters("space", ic::STORAGE, "", vec![
         Meter { name: "Files now".into(), text: size(now), part: part(now), bad: false },
-        Meter { name: "Only in older versions".into(), text: size(older), part: part(older), bad: false },
+        Meter { name: "Used by snapshots".into(), text: size(older), part: part(older), bad: false },
     ]));
-    l.push(Line::hint("how", if can_open { "Open shows the folder as it was then, in File Explorer. Copy from there what you want back." } else { "Turn SMB on for this dataset to open older versions in File Explorer." }));
+    l.push(Line::hint("how", if can_open { "Open shows the snapshot in File Explorer. Copy from there what you want back." } else { "Turn SMB on for this dataset to open snapshots in File Explorer." }));
     let about = match (&nights.backup, nights.days) {
-        (Some((on, days)), None) => format!("The backup to {on} keeps one each night already, for {days} days"),
+        (Some((on, days)), None) => format!("The backup to {on} takes one each night already and keeps it for {days} days"),
         _ => "At 01:00 by the clock of the TrueNAS. Brings back what was deleted or changed, but doesn’t help when the pool is lost".into(),
     };
-    l.push(Line::switch("night", ic::CLOCK, "Keep One Each Night", about, nights.days.is_some()).off(nights.busy || nights.days.is_none() && nights.backup.is_some()));
+    l.push(Line::switch("night", ic::CLOCK, "Nightly Snapshots", about, nights.days.is_some()).off(nights.busy || nights.days.is_none() && nights.backup.is_some()));
     if let Some(days) = nights.days {
         let mut all: Vec<u32> = STAYS.iter().copied().chain([days]).collect();
         all.sort_unstable();
         all.dedup();
-        l.push(Line::choice("nights", ic::CLOCK, "Each Stays For", "Deleted files need their space until then", all.iter().map(|d| format!("{d} Days")).collect(), all.iter().position(|d| *d == days).unwrap_or(0)).off(nights.busy));
+        l.push(Line::choice("nights", ic::CLOCK, "Keep For", "Deleted files need their space until then", all.iter().map(|d| format!("{d} Days")).collect(), all.iter().position(|d| *d == days).unwrap_or(0)).off(nights.busy));
     }
-    section(&mut l, "Kept Now", "Deleting one frees what is only in it. Your files now stay as they are");
+    section(&mut l, "Snapshots", "Deleting one frees only what no other snapshot uses. Your files stay as they are");
     match all {
-        None => l.push(Line::row("reading", ic::CLOCK, "Reading the Older Versions…", "")),
-        Some([]) => l.push(Line::row("none", ic::CHECK, "None", "There are no older versions of this dataset")),
+        None => l.push(Line::row("reading", ic::CLOCK, "Reading the Snapshots…", "")),
+        Some([]) => l.push(Line::row("none", ic::CHECK, "None", "This dataset has no snapshots")),
         Some(all) => l.extend(super::health::groups(all).into_iter().map(|(made, g)| match (made, &g[..]) {
             (Made::Nightly | Made::Night | Made::Schedule, [first, .., last]) => {
                 let sum: u64 = g.iter().map(|v| v.used).sum();
                 let _ = first;
-                Line::row(&format!("group {made:?}"), if made == Made::Nightly { ic::SHIELD } else { ic::CLOCK }, made.together(), format!("Hold {}. {} versions, the oldest of {}", size(sum), g.len(), day(last.at))).opens()
+                Line::row(&format!("group {made:?}"), if made == Made::Nightly { ic::SHIELD } else { ic::CLOCK }, made.together(), format!("Use {}. {} snapshots, the oldest of {}", size(sum), g.len(), day(last.at))).opens()
             }
             (_, g) => version(g[0], days, can_open, busy),
         })),
     }
     section(&mut l, "For All Datasets", "");
-    l.push(Line::choice("keep", ic::CLOCK, "Keep Those of Crawlspace", "Taken before permissions change, on all datasets", KEEP.iter().map(|d| keep_text(*d)).collect(), KEEP.iter().position(|d| *d == days).unwrap_or(1)));
-    Sheet { title: "Older Versions".into(), lines: l, ..Default::default() }
+    l.push(Line::choice("keep", ic::CLOCK, "Keep Snapshots of Crawlspace", "Those taken before permissions change, on all datasets", KEEP.iter().map(|d| keep_text(*d)).collect(), KEEP.iter().position(|d| *d == days).unwrap_or(1)));
+    Sheet { title: "Snapshots".into(), lines: l, ..Default::default() }
 }
 
 fn version(v: &Version, days: u32, can_open: bool, busy: bool) -> Line {
@@ -356,13 +378,13 @@ fn version(v: &Version, days: u32, can_open: bool, busy: bool) -> Line {
             None => "by Crawlspace. Stays until you delete it".into(),
         },
         Made::Nightly => "for the backup".into(),
-        Made::Night => "kept each night".into(),
-        Made::Schedule => "by a schedule in TrueNAS".into(),
+        Made::Night => "nightly snapshot".into(),
+        Made::Schedule => "by a snapshot task in TrueNAS".into(),
         Made::Hand => "made in TrueNAS. Stays until you delete it".into(),
     };
     let by = if v.held { format!("{by}. Something still needs it") } else { by };
     let row = Line::row(&format!("version {}", v.id), icon, if made.comes_and_goes() { upper(&when(v.at)) } else { v.title() }, format!("{}. {}, {by}", holds(v.used), upper(&when(v.at))));
-    let row = if v.held { row } else { row.act("Delete").ask(if made == Made::Nightly { "Delete this version? If it is the last one that the backup has too, the next backup copies everything again." } else { "Delete this version? What is only in it is gone for good." }, "Delete") };
+    let row = if v.held { row } else { row.act("Delete").ask(if made == Made::Nightly { "Delete this snapshot? If it is the last one that the backup has too, the next replication sends everything again." } else { "Delete this snapshot? What is only in it is gone for good." }, "Delete") };
     (if can_open { row.other("Open") } else { row }).off(busy)
 }
 
@@ -444,7 +466,7 @@ pub fn hardware(look: &Look, node: &str, vmid: u32, wish: &Wish, memory_used: Op
     let cpus = cpu_choices(h.cpus, look.host_cpus);
     let memory = memory_choices(h.memory, look.host_memory);
     let mut l = vec![Line::choice("cpus", ic::CHIP, "Processors", if look.host_cpus > 0 { format!("{node} has {}", look.host_cpus) } else { String::new() }, cpus.iter().map(u32::to_string).collect(), cpus.iter().position(|n| *n == wish.cpus).unwrap_or(0))];
-    l.push(Line::typed("affinity", ic::CHIP, "Runs on Processors", if can_pin { format!("Which processors of {node}, such as 0-5. Empty means all") } else { format!("Which processors of {node}. Copy the command on the Connections page and run it again to change this") }, &wish.affinity).off(!can_pin));
+    l.push(Line::typed("affinity", ic::CHIP, "CPU Affinity", if can_pin { format!("Which processors of {node}, such as 0-5. Empty means all") } else { format!("Which processors of {node}. Copy the command on the Connections page and run it again to change this") }, &wish.affinity).off(!can_pin));
     let uses = memory_used.map(|u| format!("It uses {} now", of(u, h.memory << 20)));
     let free = (look.host_free > 0).then(|| format!("{node} has {} free", size(look.host_free)));
     l.push(Line::choice("memory", ic::PULSE, "Memory", uses.into_iter().chain(free).collect::<Vec<_>>().join(". "), memory.iter().map(|m| size(m << 20)).collect(), memory.iter().position(|m| *m == wish.memory).unwrap_or(0)));
@@ -470,9 +492,9 @@ pub fn hardware(look: &Look, node: &str, vmid: u32, wish: &Wish, memory_used: Op
     }
     if !look.hosts.is_empty() {
         let names = look.hosts.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(" or ");
-        l.push(Line::row("host", ic::SERVER, "Host", format!("On {node}. It can move to {names}")).opens());
+        l.push(Line::row("host", ic::SERVER, "Host", format!("On {node}. It can migrate to {names}")).opens());
     }
-    l.push(Line::row("number", ic::TAG, "VM Number", vmid.to_string()).opens());
+    l.push(Line::row("number", ic::TAG, "VM ID", vmid.to_string()).opens());
     l.iter_mut().for_each(|r| r.off |= working);
     let dirty = *wish != Wish::of(h);
     let restarts = look.running && (wish.cpus != h.cpus || wish.memory != h.memory || wish.affinity != h.affinity);
@@ -521,10 +543,10 @@ pub fn number(look: &Look, vmid: u32, typed: &str, free: Option<bool>, busy: Opt
         (Some(n), Some(false)) => format!("{vmid} now. {n} is taken already"),
         (Some(_), None) => format!("{vmid} now"),
     };
-    let mut l = vec![Line::typed("number", ic::TAG, "VM Number", about, typed).off(busy.is_some() || plan.is_err()).bad(free == Some(false) && number.is_some())];
+    let mut l = vec![Line::typed("number", ic::TAG, "VM ID", about, typed).off(busy.is_some() || plan.is_err()).bad(free == Some(false) && number.is_some())];
     if let Err(why) = &plan {
         l.push(Line::row("can't", ic::INFO, "Its Number Can’t Change", why).bad(true));
-        return Sheet { title: "VM Number".into(), lines: l, ..Default::default() };
+        return Sheet { title: "VM ID".into(), lines: l, ..Default::default() };
     }
     section(&mut l, "What Will Change", "When you press the button, in this order");
     if !look.snapshots.is_empty() {
@@ -535,11 +557,11 @@ pub fn number(look: &Look, vmid: u32, typed: &str, free: Option<bool>, busy: Opt
     l.push(Line::row("2", ic::TAG, format!("Make {new} with the Same Settings"), "The same name, MAC address and processors, so its IP address and DNS name stay"));
     l.push(Line::row("3", ic::STORAGE, "Hand Its Disks Over", format!("Nothing is copied. If a step fails, VM {vmid} gets them back")));
     Sheet {
-        title: "VM Number".into(),
+        title: "VM ID".into(),
         save: if look.running { "Shut Down and Change" } else { "Change" }.into(),
         save_ready: number.is_some() && free == Some(true) && busy.is_none(),
         dirty: !typed.trim().is_empty() && typed.trim() != vmid.to_string(),
-        note: busy.unwrap_or(if look.running { "It starts again with the new number." } else { "" }).into(),
+        note: busy.unwrap_or(if look.running { "It starts again with the new ID." } else { "" }).into(),
         lines: l,
         ..Default::default()
     }
@@ -562,10 +584,10 @@ pub fn move_to(look: &Look, node: &str, to: (usize, usize), busy: Option<&str>) 
         Line::choice("there", ic::STORAGE, "Its Disks", if none { "That host has no storage for disks" } else { "Where they go on that host" }, places, to.1),
     ];
     if look.hardware.raw.contains_key("affinity") {
-        l.push(Line::row("affinity", ic::INFO, "Runs on Processors Stays", format!("It keeps the processors {}. Look at Hardware afterwards if the other host has fewer", look.hardware.affinity)));
+        l.push(Line::row("affinity", ic::INFO, "CPU Affinity Stays", format!("It keeps the processors {}. Look at Hardware afterwards if the other host has fewer", look.hardware.affinity)));
     }
     l.iter_mut().for_each(|r| r.off = busy.is_some());
-    Sheet { title: "Host".into(), save: "Move".into(), save_ready: busy.is_none() && !none && !look.hosts.is_empty(), note: busy.unwrap_or(if look.running { "It stays on while it moves. Its disks are copied, which can take long." } else { "Its disks are copied, which can take long." }).into(), lines: l, ..Default::default() }
+    Sheet { title: "Host".into(), save: "Migrate".into(), save_ready: busy.is_none() && !none && !look.hosts.is_empty(), note: busy.unwrap_or(if look.running { "It stays on while it migrates. Its disks are copied, which can take long." } else { "Its disks are copied, which can take long." }).into(), lines: l, ..Default::default() }
 }
 
 /// The storage that is picked on that page: None keeps the names.
@@ -594,7 +616,7 @@ pub struct Kept<'a> {
 
 fn snapshot(s: &Snapshot) -> Line {
     let by = if s.is_ours() { "by Crawlspace" } else { "by you" };
-    Line::row(&format!("snapshot {}", s.name), ic::CAMERA, s.title(), format!("{}, {by}. {}", upper(&when(s.at)), s.stays())).act("Go Back").ask(format!("Go back to {}? What changed on this machine since then is lost. Files on a TrueNAS stay as they are", when(s.at)), "Go Back").other("Delete")
+    Line::row(&format!("snapshot {}", s.name), ic::CAMERA, s.title(), format!("{}, {by}. {}", upper(&when(s.at)), s.stays())).act("Roll Back").ask(format!("Roll back to {}? What changed on this machine since then is lost. Files on a TrueNAS stay as they are", when(s.at)), "Go Back").other("Delete")
 }
 
 fn backup(b: &Backup) -> Line {
@@ -983,6 +1005,28 @@ mod tests {
             keys.dedup();
             assert_eq!(keys.len(), n, "{}", s.title);
         }
+    }
+
+    #[test]
+    fn the_button_of_a_pool_says_what_it_starts() {
+        use super::super::health::Scrub;
+        let of = |s: Option<Scrub>| {
+            let (mut l, mut pool) = (vec![], health::demo().pools.remove(0));
+            pool.scrub = s;
+            scans(&mut l, &pool, &[]);
+            l
+        };
+        let l = of(None);
+        assert_eq!((l.len(), l[0].title.as_str(), l[0].action.as_str(), l[0].state_text.as_str()), (1, "Scrub", "Start Scrub", "Never"));
+        let l = of(Some(Scrub { end: 1_080_000, percent: 100, ..Default::default() }));
+        assert!(l[0].sub.starts_with("Reads all data in tank and repairs errors. Last: ") && l[0].sub.ends_with(", took 18 minutes. No errors"), "{}", l[0].sub);
+        // after a rebuild: its row has no button, and the check says nothing of it
+        let rebuild = Scrub { resilver: true, end: 3_600_000, percent: 100, ..Default::default() };
+        let l = of(Some(rebuild.clone()));
+        assert_eq!(l.iter().map(|l| (l.title.as_str(), l.action.as_str(), l.off)).collect::<Vec<_>>(), [("Resilver", "", false), ("Scrub", "Start Scrub", false)]);
+        assert!(!l[1].sub.contains("Last") && l[1].state_text.is_empty());
+        assert!(of(Some(Scrub { running: true, ..rebuild }))[1].off);
+        assert_eq!(of(Some(Scrub { running: true, ..Default::default() }))[0].action, "");
     }
 
     #[test]

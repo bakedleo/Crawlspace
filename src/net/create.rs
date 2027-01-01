@@ -124,7 +124,7 @@ async fn run(m: &mut Making, step: Step, client: &Client, shell: &Arc<dyn Ssh>, 
     // (before anything is made or reserved, and once more right before the machine)
     if let (Some(n), Step::Download | Step::Make) = (plan.vmid, step) {
         if !client.is_free(n).await.map_err(proxmox)? {
-            return Err(format!("The VM number {n} is taken by now. Start over with another one."));
+            return Err(format!("The VM ID {n} is taken by now. Start over with another one."));
         }
     }
     match step {

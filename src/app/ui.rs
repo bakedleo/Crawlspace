@@ -1035,7 +1035,7 @@ impl App {
             problem = problem.or(Some(w.get_vmid_note().into()));
         }
         if w.get_affinity() && plan.affinity.is_empty() {
-            problem = problem.or(Some("Pick the processors it may run on, or turn Runs on Processors off.".into()));
+            problem = problem.or(Some("Pick the processors it may run on, or turn CPU Affinity off.".into()));
         }
         let mut affinity_key = String::new();
         if !self.demo && problem.is_none() && !plan.affinity.is_empty() {
@@ -1662,7 +1662,7 @@ impl App {
             Cmd::NumberChecked(host, typed, free) => {
                 if let Some((w, _)) = self.place().filter(|(w, p)| p.host == host && w.get_vmid_typed() && w.get_vmid().trim() == typed) {
                     w.set_vmid_bad(!free);
-                    w.set_vmid_note(if free { format!("{typed} is free.") } else { format!("The VM number {typed} is taken already.") }.into());
+                    w.set_vmid_note(if free { format!("{typed} is free.") } else { format!("The VM ID {typed} is taken already.") }.into());
                 }
             }
             Cmd::Entry(d) => self.on_entry(d),

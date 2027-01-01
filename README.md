@@ -45,10 +45,10 @@ A Windows tray app that looks after the virtual machines on your Proxmox servers
 - Keep people and groups the same on all your TrueNAS servers, and pick what each may do in a dataset
 - See on each page only who or what has access, and add others. Change, back up or reset several datasets at once
 - See the health of pools and drives, and the alerts of the TrueNAS
-- Keep older versions of a dataset each night, also without a backup. Open them in File Explorer, and delete them. Snapshots that Crawlspace takes before it changes permissions go after 30 days
+- Take nightly snapshots of a dataset, also without a backup. Open them in File Explorer, and delete them. Snapshots that Crawlspace takes before it changes permissions go after 30 days
 - Make and delete datasets
 - Reset permissions that are a mess, after a snapshot
-- Back up a dataset each night to another TrueNAS, with older versions, and use the copy when the first one is gone
+- Replicate a dataset each night to another TrueNAS, with its snapshots, and use the copy when the first one is gone
 
 **Warnings**
 

@@ -74,7 +74,7 @@ impl App {
                 let (_, state, details) = c.about(chrono::Local::now());
                 ("Open", format!("To {on}. {state}. {}", details.split_once(". ").map_or("", |(_, r)| r)).trim().into())
             }
-            None if self.nas.list.len() > 1 => ("Back Up", "A copy each night that nobody can change, with older versions".into()),
+            None if self.nas.list.len() > 1 => ("Back Up", "Replicated to another TrueNAS each night, read-only, with snapshots".into()),
             None => ("", "Connect a second TrueNAS for this".into()),
         }
     }

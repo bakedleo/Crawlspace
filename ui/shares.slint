@@ -203,7 +203,7 @@ component DatasetPage inherits Page {
     }
     if !Shares.many: Heading { text: "Protection"; }
     if !Shares.many: RowCard { icon: Ic.shield; title: "Backup"; sub: Shares.backup-text; opens: Shares.backup != "" && !Shares.working && !Shares.locked && Shares.changes.length == 0; open => { Shares.back-up(); } }
-    if !Shares.many: RowCard { icon: Ic.clock; title: "Older Versions"; sub: Shares.older; opens: !Shares.locked; open => { Sheets.opened("older"); } }
+    if !Shares.many: RowCard { icon: Ic.clock; title: "Snapshots"; sub: Shares.older; opens: !Shares.locked; open => { Sheets.opened("older"); } }
     Gap { }
     Heading { text: "People"; hint: Shares.people-hint; add: Shares.people-ready ? "Add" : ""; label: "Add People"; ready: !Shares.working; act => { Shares.start-add(1); } }
     if !Shares.many: SettingCard { icon: Ic.desktop; title: "Share with People (SMB)"; description: Shares.smb-text; control-width: 80px; Follow { label: "SMB for " + Shares.title; enabled: !Shares.locked && !Shares.working; on: Shares.smb; switched(on) => { Shares.switch-smb(on); } } }
@@ -227,7 +227,7 @@ component DatasetPage inherits Page {
     if !Shares.many && !Shares.locked && !root.deleting: RowCard {
         icon: Ic.bin;
         title: "Delete This Dataset";
-        sub: "With all files in it and its older versions. Its shares come off the servers first";
+        sub: "With all files in it and its snapshots. Its shares come off the servers first";
         Mid { Button { text: "Delete"; accessible-label: "Delete " + Shares.title; enabled: !Shares.working && !Shares.touched; clicked => { root.confirm = ""; root.deleting = true; Shares.delete-it(false); } } }
     }
     if root.deleting: TypeCard {
@@ -312,7 +312,7 @@ component DatasetCard inherits RowCard {
         Menu {
             MenuItem { title: "Open"; activated => { Shares.open(root.d.nas, root.d.id); } }
             MenuSeparator { }
-            if !root.d.locked: MenuItem { title: "Older Versions"; activated => { Shares.quick(root.d.nas, root.d.id, "Older"); } }
+            if !root.d.locked: MenuItem { title: "Snapshots"; activated => { Shares.quick(root.d.nas, root.d.id, "Older"); } }
             if !root.d.locked && Shares.rows.length > 1: MenuItem { title: "Backup"; activated => { Shares.quick(root.d.nas, root.d.id, "Backup"); } }
         }
     }
@@ -368,7 +368,7 @@ export component SharesPage inherits Rectangle {
             }
             if Shares.by-nas && n.any && n.datasets.length == 0: NothingFits { here: true; }
             VerticalLayout { spacing: 6px; for d in Shares.by-nas ? n.datasets : []: DatasetCard { d: d; } }
-            if n.copies.length > 0: Hint { text: "Copies from another TrueNAS"; }
+            if n.copies.length > 0: Hint { text: "Replicated from Another TrueNAS"; }
             for c in n.copies: RowCard {
                 icon: Ic.shield;
                 title: c.name;

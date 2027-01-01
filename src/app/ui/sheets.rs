@@ -71,11 +71,11 @@ impl Task {
             Task::Certificates => "Renewing the certificates…",
             Task::Disk(_, _, Some(_)) => "Moving the disk. This can take long…",
             Task::Disk(..) => "Making the disk larger…",
-            Task::Number(_) => "Changing the number…",
-            Task::Move(..) => "Moving to the other host. This can take long…",
+            Task::Number(_) => "Changing the VM ID…",
+            Task::Move(..) => "Migrating to the other host. This can take long…",
             Task::Take(_) => "Taking the snapshot…",
             Task::Drop(_) => "Deleting the snapshot…",
-            Task::GoBack(_) => "Going back to the snapshot…",
+            Task::GoBack(_) => "Rolling back to the snapshot…",
             Task::BackUp(_) => "Backing up. This can take long…",
             Task::Restore(_) => "Restoring the backup. This can take long…",
             Task::Nightly(Some(_)) => "Setting up the nightly backup…",
@@ -90,11 +90,11 @@ impl Task {
             Task::Certificates => (About::Machine, format!("Renewed the Secure Boot Certificates of {name}")),
             Task::Disk(_, _, Some(to)) => (About::Disk, format!("Moved a Disk of {name} to {to}")),
             Task::Disk(_, size, _) => (About::Disk, format!("Made a Disk of {name} Larger{}", size.map(|s| format!(", to {s} GB")).unwrap_or_default())),
-            Task::Number(n) => (About::Machine, format!("Gave {name} the Number {n}")),
-            Task::Move(to, _) => (About::Machine, format!("Moved {name} to {to}")),
+            Task::Number(n) => (About::Machine, format!("Gave {name} the VM ID {n}")),
+            Task::Move(to, _) => (About::Machine, format!("Migrated {name} to {to}")),
             Task::Take(_) => (About::Backup, format!("Took a Snapshot of {name}")),
             Task::Drop(_) => (About::Backup, format!("Deleted a Snapshot of {name}")),
-            Task::GoBack(_) => (About::Backup, format!("Took {name} Back to a Snapshot")),
+            Task::GoBack(_) => (About::Backup, format!("Rolled {name} Back to a Snapshot")),
             Task::BackUp(_) => (About::Backup, format!("Backed Up {name}")),
             Task::Restore(_) => (About::Backup, format!("Restored {name} from a Backup")),
             Task::Nightly(on) => (About::Backup, format!("Turned the Nightly Backup of {name} {}", if on.is_some() { "On" } else { "Off" })),
@@ -460,14 +460,14 @@ impl App {
         match at {
             At::Hardware(_) => "Hardware",
             At::Disk(..) => "Disk",
-            At::Number(_) => "VM Number",
+            At::Number(_) => "VM ID",
             At::Host(_) => "Host",
             At::Snapshots(_) => "Snapshots",
             At::Kept(_) => "Backups",
             At::Place(..) => "Host",
             At::App(..) => "App",
             At::Nas(_) => "TrueNAS",
-            At::Older(..) | At::Group(..) => "Older Versions",
+            At::Older(..) | At::Group(..) => "Snapshots",
             At::Weekly => "Weekly Updates",
             At::History => "What Crawlspace Did",
             At::Dismissed => "Dismissed Warnings",
@@ -751,7 +751,7 @@ impl App {
             }
             At::Older(nas, id) | At::Group(nas, id, _) => {
                 let all = s.versions.get(&(nas.clone(), id.clone()));
-                let Some((r, d)) = self.dataset(nas, id) else { return Sheet { title: "Older Versions".into(), ..Default::default() } };
+                let Some((r, d)) = self.dataset(nas, id) else { return Sheet { title: "Snapshots".into(), ..Default::default() } };
                 let busy = s.pressed.iter().any(|p| p.0 == *nas && p.1.starts_with("version "));
                 let can_open = r.smb_of(d).is_some();
                 match at {
@@ -764,7 +764,7 @@ impl App {
                         };
                         let older = pages::older(d.used, d.older, all.map(Vec::as_slice), can_open, self.settings.version_days(), busy, &nights);
                         // (opened from the list, nothing else says of which dataset)
-                        if self.nas.is_open() { older } else { Sheet { title: format!("Older Versions of {}", d.name()), ..older } }
+                        if self.nas.is_open() { older } else { Sheet { title: format!("Snapshots of {}", d.name()), ..older } }
                     }
                 }
             }
@@ -1165,7 +1165,7 @@ impl App {
             At::Hardware(_) => {
                 let Some(mut w) = self.sheets.wish.clone() else { return };
                 let Some(cpus) = affinity(&w.affinity, if l.host_cpus == 0 { 1024 } else { l.host_cpus }) else {
-                    return self.say_sheet(&format!("Runs on Processors: type processors from 0 to {}, such as 0-5,8.", l.host_cpus.max(1) - 1), true);
+                    return self.say_sheet(&format!("CPU Affinity: type processors from 0 to {}, such as 0-5,8.", l.host_cpus.max(1) - 1), true);
                 };
                 if w.affinity != l.hardware.affinity {
                     w.affinity = create::ranges(&cpus);
@@ -1644,7 +1644,7 @@ impl App {
                     sys::open_url(&p);
                     None
                 }
-                None => Some(format!(r"Windows could not open that version. Open \\{share} in File Explorer, right-click it, and pick Restore previous versions.", share = share)),
+                None => Some(format!(r"Windows could not open that snapshot. Open \\{share} in File Explorer, right-click it, and pick Restore previous versions.", share = share)),
             }));
         });
     }
@@ -1684,7 +1684,7 @@ impl App {
             .collect();
         let name = d.name().to_string();
         if !now {
-            let mut text = format!("{} of files go, with all older versions of them. This can’t be undone.", machines::size(d.used));
+            let mut text = format!("{} of files go, with all their snapshots. This can’t be undone.", machines::size(d.used));
             if !on.is_empty() {
                 text += &format!(" {} {} it mounted: Crawlspace takes it off there first. Apps that use it lose it.", crawlspace::core::accounts::listed(&on.iter().map(|o| o.1.clone()).collect::<Vec<_>>()), if on.len() == 1 { "has" } else { "have" });
             }
@@ -2027,7 +2027,7 @@ impl App {
             Done::Dropped(nas, id, n, why) => {
                 self.sheets.pressed.retain(|p| p.0 != nas || !p.1.starts_with("version "));
                 let name = id.rsplit('/').next().unwrap_or_default().to_string();
-                self.record(About::Backup, format!("Deleted an Older Version of {name}"), why.clone().unwrap_or_default(), n == 0);
+                self.record(About::Backup, format!("Deleted a Snapshot of {name}"), why.clone().unwrap_or_default(), n == 0);
                 self.read_versions(&nas, &id);
                 self.look_again();
                 if let Some(why) = why {
@@ -2038,15 +2038,15 @@ impl App {
                 self.sheets.pressed.retain(|p| (&p.0, &p.1) != (&address, &key));
                 let (what, name) = key.split_once(' ').unwrap_or_default();
                 if what == "scrub" {
-                    self.record(About::Disk, format!("Started a Check of All Files on {name}"), r.as_ref().err().cloned().unwrap_or_default(), r.is_err());
+                    self.record(About::Disk, format!("Started a Scrub of {name}"), r.as_ref().err().cloned().unwrap_or_default(), r.is_err());
                 }
                 if what == "night" {
                     let (id, short_name) = (name.to_string(), name.rsplit('/').next().unwrap_or_default());
                     let days = r.as_ref().ok().and_then(|r| r.nights.iter().find(|n| n.0 == id)).map(|n| n.1);
                     let title = match (&r, days) {
-                        (Err(_), _) => format!("Nightly Versions of {short_name}"),
-                        (_, Some(d)) => format!("{short_name} Keeps a Version Each Night for {d} Days"),
-                        _ => format!("{short_name} Keeps No Nightly Versions Any More"),
+                        (Err(_), _) => format!("Nightly Snapshots of {short_name}"),
+                        (_, Some(d)) => format!("{short_name} Keeps Nightly Snapshots for {d} Days"),
+                        _ => format!("{short_name} Has No Nightly Snapshots Any More"),
                     };
                     self.record(About::Backup, title, r.as_ref().err().cloned().unwrap_or_default(), r.is_err());
                 }
@@ -2058,7 +2058,7 @@ impl App {
             }
             Done::Tidied(address, n) => {
                 if n > 0 {
-                    self.record(About::Backup, format!("Deleted {n} Older Version{} on {}", if n == 1 { "" } else { "s" }, short(&address)), "Taken by Crawlspace before permissions changed, and kept as long as you set", false);
+                    self.record(About::Backup, format!("Deleted {n} Snapshot{} on {}", if n == 1 { "" } else { "s" }, short(&address)), "Taken by Crawlspace before permissions changed, and kept as long as you set", false);
                     self.sheets.versions.retain(|k, _| k.0 != address);
                     self.look_again();
                 }

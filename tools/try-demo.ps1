@@ -191,7 +191,7 @@ try {
     Shot "10-truenas"
     Press "Dismiss News"
     Gone "Dismiss News"
-    Press "Start Now Check of All Files"
+    Press "Start Scrub Scrub"
     Press "Back"
     [void](Find "Hosts and Storage")
     Press "Dismiss truenas Has a Disk with Errors"
@@ -237,7 +237,7 @@ try {
     RightClick "Open photos"
     Shot "11-menu"
     [System.Windows.Forms.SendKeys]::SendWait("{DOWN}{DOWN}{ENTER}")
-    [void](Find "Older Versions of photos")
+    [void](Find "Snapshots of photos")
     Press "Back"
     Fill "Search" ""
     Press "Machines"
@@ -267,9 +267,9 @@ try {
     Shot "10-disk"
     Press "Save"
     Gone "Where It Is"
-    Reach "Open VM Number"
-    Press "Open VM Number"
-    Fill "VM Number" "110"
+    Reach "Open VM ID"
+    Press "Open VM ID"
+    Fill "VM ID" "110"
     [void](Find "101 now. 110 is free" 40)
     Shot "10-number"
     Press "Cancel"
@@ -364,13 +364,13 @@ try {
   Part "older" {
     Press "Shares"
     Press "Open photos"
-    Reach "Open Older Versions"
-    Press "Open Older Versions"
-    [void](Find "Open Each Night for the Backup" 40)
-    Press "Keep One Each Night"
-    [void](Find "Each Stays For" 40)
+    Reach "Open Snapshots"
+    Press "Open Snapshots"
+    [void](Find "Open Nightly for the Backup" 40)
+    Press "Nightly Snapshots"
+    [void](Find "Keep For" 40)
     Shot "10-older"
-    Press "Open Each Night for the Backup"
+    Press "Open Nightly for the Backup"
     Shot "10-older-nightly"
     Press "Back"
     Press "Back"
@@ -765,12 +765,12 @@ try {
     Press "Add the Machine"       # nothing filled in yet: says what is missing
     Shot "8-new-machine-empty"
     Fill "Name" "photos"
-    Fill "VM Number" "101"
-    [void](Find "The VM number 101 is taken already.")
-    Fill "VM Number" "150"
+    Fill "VM ID" "101"
+    [void](Find "The VM ID 101 is taken already.")
+    Fill "VM ID" "150"
     [void](Find "150 is free.")
     Scroll "Crawlspace" -3 264
-    Press "Runs on Processors"
+    Press "CPU Affinity"
     Scroll "Crawlspace" -2 264
     Press "Processor 4"
     Press "Processor 5"

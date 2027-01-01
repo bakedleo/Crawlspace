@@ -1125,7 +1125,7 @@ impl App {
             g.set_title(d.name().into());
             g.set_line(format!("{} on {}, {}{}", d.id, e.nas, machines::size(d.used), if d.locked { ". Locked" } else { "" }).into());
             let night = self.nas.list.get(&e.nas).and_then(|o| o.reading.as_ref()).and_then(|r| r.nights.iter().find(|n| n.0 == e.id)).map(|n| format!("One each night, for {} days. ", n.1)).unwrap_or_default();
-            g.set_older(format!("{night}{}", if d.older > 0 { format!("{} are only in older versions", machines::size(d.older)) } else { "To get back what was deleted or changed".into() }).into());
+            g.set_older(format!("{night}{}", if d.older > 0 { format!("Snapshots use {}", machines::size(d.older)) } else { "To get back what was deleted or changed".into() }).into());
             let (action, text) = self.backup_of(&e.nas, &e.id);
             let share = self.dataset(&e.nas, &e.id).and_then(|(r, d)| r.smb_of(d)).map(|s| s.name.clone()).unwrap_or_else(|| d.name().into());
             g.set_smb_text(if e.wish.smb { format!(r"\\{}\{share}", e.nas) } else { "Off, so nobody can open it from Windows".into() }.into());

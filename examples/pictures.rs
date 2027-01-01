@@ -468,7 +468,7 @@ fn truenas(g: &Shares, name: &str) {
         g.set_touched(true);
         g.set_line("tank/audio on truenas.home.arpa, 86 GB".into());
         g.set_backup("Back Up".into());
-        g.set_backup_text("A copy each night that nobody can change, with older versions".into());
+        g.set_backup_text("Replicated to another TrueNAS each night, read-only, with snapshots".into());
         g.set_people_ready(true);
         g.set_people_hint("Who can open it from Windows".into());
         g.set_servers_hint("Where it is mounted, at /mnt/audio".into());
