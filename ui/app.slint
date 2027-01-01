@@ -428,10 +428,10 @@ export component MainWindow inherits Window {
                     }
                 }
                 NavItem { icon: Ic.home; text: "Overview"; count: Nav.problems; problem: true; selected: root.page == 10; clicked => { root.visit(10); } }
-                NavItem { icon: Ic.desktop; text: "Machines"; count: Nav.updates; selected: root.page == 0; clicked => { root.visit(0); } }
+                NavItem { icon: Ic.desktop; text: "Machines"; count: Nav.updates; brief: Nav.updates-brief; selected: root.page == 0; clicked => { root.visit(0); } }
                 NavItem { icon: Ic.apps; text: "Apps"; count: Nav.apps; problem: true; selected: root.page == 11; clicked => { root.visit(11); } }
                 NavItem { icon: Ic.share; text: "Shares"; selected: root.page == 7; clicked => { root.visit(7); } }
-                NavItem { icon: Ic.shield; text: "Backups"; count: Nav.backups; selected: root.page == 12; clicked => { root.visit(12); } }
+                NavItem { icon: Ic.shield; text: "Backups"; count: Nav.backups; brief: ""; selected: root.page == 12; clicked => { root.visit(12); } }
                 NavItem { icon: Ic.person; text: "Users and Groups"; selected: root.page == 8; clicked => { root.visit(8); } }
                 Rectangle { vertical-stretch: 1; }
                 if root.demo: HorizontalLayout {

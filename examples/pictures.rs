@@ -839,6 +839,7 @@ fn main() {
                 let n = w.global::<Nav>();
                 n.set_problems("3".into());
                 n.set_updates("13 updates".into());
+                n.set_updates_brief("13".into());
                 n.set_apps("1".into());
                 n.set_backups("Running".into());
                 w.global::<Machines>().set_state(2);

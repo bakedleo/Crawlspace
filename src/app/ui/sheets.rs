@@ -642,6 +642,7 @@ impl App {
         g.set_problems(count(problems));
         let updates: u32 = self.servers().iter().filter_map(|s| self.care.get(&s.target)?.report()?.updates).sum();
         g.set_updates(if updates > 0 { format!("{updates} update{}", if updates == 1 { "" } else { "s" }) } else { String::new() }.into());
+        g.set_updates_brief(count(updates as usize));
         let bad = |a: &&One_| a.sick || matches!(a.state, AppState::Failed | AppState::Lost);
         g.set_apps(count(self.servers().iter().filter_map(|s| self.apps_of(&s.target)).flatten().filter(bad).count()));
         g.set_backups(if self.backups_run() { "Running" } else { "" }.into());

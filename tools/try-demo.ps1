@@ -169,6 +169,7 @@ try {
     Press "Start Selected"
     [void](Find "Stop jellyfin on media-server" 40)
     [void](Find "Stop photos-web on media-server" 40)
+    [void](Find "Stop speedtest on media-server" 40)   # the last one: the buttons work again
     Press "Restart jellyfin on media-server"
     [void](Find "Restart jellyfin on media-server" 40)
     Press "Open jellyfin"
