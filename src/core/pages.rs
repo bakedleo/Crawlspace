@@ -587,6 +587,8 @@ pub struct OneApp<'a> {
     pub details: Option<&'a Details>,
     /// The name of the server in DNS.
     pub host: &'a str,
+    /// The name of the server.
+    pub server: &'a str,
     /// Its shares: folder, where it is from, and whether it is mounted.
     pub shares: &'a [(String, String, bool)],
     /// The others of its group.
@@ -662,6 +664,9 @@ pub fn app(o: &OneApp) -> Sheet {
         }));
     }
     l.iter_mut().for_each(|r| r.off |= o.busy.is_some());
+    // (it also works while something is done there)
+    let after = l.iter().position(|r| r.key == "web").unwrap_or(0) + 1;
+    l.insert(after, Line::row("server", ic::SERVER, "Server", o.server).act("Open SSH"));
     section(&mut l, "Log", if o.follow { "New lines appear by themselves" } else { "The last lines that it wrote" });
     let head = l.last_mut().unwrap();
     head.action = if o.follow { "Stop Following" } else { "Follow" }.into();
@@ -785,6 +790,17 @@ mod tests {
             keys.sort();
             keys.dedup();
             assert_eq!(keys.len(), n, "{}", s.title);
+        }
+    }
+
+    #[test]
+    fn an_app_leads_to_its_server() {
+        let list = crate::net::ubuntu::demo("alex@media", &Default::default()).apps.unwrap();
+        for a in &list {
+            let page = app(&OneApp { app: a, details: None, host: "media.lan", server: "media-server", shares: &[], group: &[], follow: false, copied: false, busy: Some("Updating") });
+            let row = page.lines.iter().find(|r| r.key == "server").unwrap();
+            assert_eq!((row.sub.as_str(), row.action.as_str(), row.off), ("media-server", "Open SSH", false));
+            assert!(page.lines[0].off);
         }
     }
 

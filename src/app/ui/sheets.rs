@@ -589,7 +589,9 @@ impl App {
                 let group: Vec<&One_> = all.iter().filter(|a| !app.group.is_empty() && a.group == app.group && a.id != app.id).collect();
                 let care = self.care.get(target);
                 let busy = care.and_then(|c| c.step());
-                let mut page = pages::app(&pages::OneApp { app, details: s.details.as_ref(), host: target.split('@').nth(1).unwrap_or_default(), shares: &shares, group: &group, follow: s.follow, copied: s.copied, busy: busy.as_deref() });
+                let host = target.split('@').nth(1).unwrap_or_default();
+                let server = self.servers().into_iter().find(|s| s.target == *target).map_or(host.to_string(), |s| s.name);
+                let mut page = pages::app(&pages::OneApp { app, details: s.details.as_ref(), host, server: &server, shares: &shares, group: &group, follow: s.follow, copied: s.copied, busy: busy.as_deref() });
                 // (on this page a problem of the last job is about the app)
                 if let (true, Some(c)) = (busy.is_none(), care) {
                     page.note = c.problem().into();
@@ -1285,6 +1287,11 @@ impl App {
                 }
             }
             ("web", _) => self.open_web(target, kind, id),
+            ("server", "Open SSH") => {
+                if let Some(s) = self.servers().into_iter().find(|s| s.target == target) {
+                    self.open_ssh(&s.id, s.vmid);
+                }
+            }
             ("image", _) => self.app_job(target, Job::AppUpdate(id.into())),
             ("head", "Copy") => {
                 let text = self.sheets.details.as_ref().map(|d| d.log.join("\r\n")).unwrap_or_default();

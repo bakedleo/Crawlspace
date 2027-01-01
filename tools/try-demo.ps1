@@ -222,6 +222,7 @@ try {
     Reach "Open photos-web"
     Press "Open photos-web"
     [void](Find "Update A New Version Is There" 40)
+    Press "Open SSH Server"      # the demo opens no window
     Press "Follow Log"
     Shot "10-app"
     Press "Stop Following Log"

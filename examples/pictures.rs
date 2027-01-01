@@ -152,7 +152,7 @@ fn sheets(w: &MainWindow, hosts: &[crawlspace::core::machines::Host], name: &str
         "sheet-number" => ("Hardware", pages::number(&look, 101, "110", Some(true), None)),
         "sheet-host" => ("Hardware", pages::move_to(&look, "attic", (0, 0), None)),
         "sheet-snapshots" => ("media-server", pages::kept(&Kept { look: &look, naming: Some("before-cleanup"), storage: 0, can_plan: true, busy: None })),
-        "sheet-app" => ("media-server", pages::app(&OneApp { app: photos, details: Some(&apps::demo_details(photos)), host: "media-server.home.arpa", shares: &[("/mnt/videos".into(), "truenas.home.arpa:/mnt/tank/videos".into(), true)], group: &[list.iter().find(|a| a.id == "photos-database").unwrap()], follow: false, copied: false, busy: None })),
+        "sheet-app" => ("media-server", pages::app(&OneApp { app: photos, details: Some(&apps::demo_details(photos)), host: "media-server.home.arpa", server: "media-server", shares: &[("/mnt/videos".into(), "truenas.home.arpa:/mnt/tank/videos".into(), true)], group: &[list.iter().find(|a| a.id == "photos-database").unwrap()], follow: false, copied: false, busy: None })),
         "sheet-truenas" => ("Shares", pages::nas("truenas.home.arpa", &nas, &[("sda", 34), ("sdb", 35), ("sdc", 34), ("sdd", 41)].into_iter().map(|(n, t)| (n.to_string(), t)).collect(), 80, true, &[])),
         "sheet-older" => ("photos", pages::older(678 << 30, 38 << 30, Some(&health::demo_versions("tank/photos")), true, 30, false, &pages::Nights { days: Some(14), backup: None, busy: false })),
         "sheet-weekly" => ("Overview", pages::weekly(&weekly, &[("alex@web".into(), "web".into(), true), ("alex@garage-pi".into(), "garage-pi".into(), false)], true, "The next time is Sunday at 04:00")),
