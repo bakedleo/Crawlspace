@@ -1,12 +1,14 @@
 // What runs on the servers that Ubuntu did not bring: on the page of its server, and of all of them on
 // a page of the menu.
 import { Button } from "std-widgets.slint";
-import { Look, Ic, Gap, Mid, AskRow, EmptyCard, Heading } from "shared.slint";
+import { Look, Ic, Gap, Mid, AskRow, EmptyCard, Heading, ListWays } from "shared.slint";
 
 // first, second: what its buttons do, "Start", "Restart", "Stop" or ""
 export struct AppRow { id: string, container: bool, name: string, about: string, state: int, state-text: string, first: string, second: string, web: bool, ready: bool,
     // where it runs: user@host, the name of the server, and the connection with its number
     at: string, on: string, host: string, vmid: int }
+// Those below one heading. title: "" while the list is not grouped
+export struct AppGroup { title: string, apps: [AppRow] }
 // A server that did not say which apps it has. key: for its page
 export struct AwayRow { key: string, name: string, about: string, bad: bool }
 
@@ -17,8 +19,10 @@ export global Apps {
     // its page, and its web page
     callback open(string, int, bool, string);
     callback web(string, int, bool, string);
-    // the apps of all servers, as far as the search finds them, and the servers without an answer
-    in property <[AppRow]> all;
+    // the apps of all servers that the search and Show leave, and the servers without an answer
+    in property <[AppGroup]> groups;
+    in property <ListWays> ways;
+    callback way(int, int);
     in property <[AwayRow]> away;
     in property <bool> any;
     in property <int> state;

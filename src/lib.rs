@@ -4,6 +4,7 @@ pub mod core {
     pub mod accounts;
     pub mod appearance;
     pub mod apps;
+    pub mod arrange;
     pub mod copies;
     pub mod create;
     pub mod hardware;

@@ -2,7 +2,8 @@
 //! draws the same windows into picture files.
 
 use crawlspace::core::copies::{Copy, Went};
-use crate::{Meter, SheetLine, SheetPage, BulkRow, CopyRow, PoolRow, ConnectionRow, DatasetRow, AccountRow, NumberRow, People, PickRow, WhoRow, NasRow, Shares, FirstIp, HostRow, IconTile, Look, MachineRow, Machines, MainWindow, New, StepRow};
+use crate::{AppGroup, AppRow, Apps, DatasetGroup, ListWays, MachineGroup, Meter, SheetLine, SheetPage, BulkRow, CopyRow, PoolRow, ConnectionRow, DatasetRow, AccountRow, NumberRow, People, PickRow, WhoRow, NasRow, Shares, FirstIp, HostRow, IconTile, Look, MachineRow, Machines, MainWindow, New, StepRow};
+use crawlspace::core::arrange::{Does, One, Order, Rank};
 use crawlspace::core::appearance::{Appearance, Palette, ThemeMode};
 use crawlspace::core::icon::{icon_style, render_icon, IconStyle, ICONS};
 use crawlspace::core::create::{Place, Plan, Setup, Step, System};
@@ -68,12 +69,18 @@ pub struct Known {
     /// A job runs there or waits, so its word comes first.
     pub busy: bool,
     pub picked: bool,
+    /// Updates wait there.
+    pub updates: bool,
+    /// An Ubuntu server that was not checked yet, so its word still comes.
+    pub unread: bool,
 }
 
 /// Puts what is known into the row of a machine that is on and answers.
 fn know(mut r: MachineRow, k: Known) -> MachineRow {
     r.picked = k.picked;
+    (r.updates, r.unread, r.busy) = (k.updates, r.unread || k.unread, r.busy || k.busy);
     if !k.system.is_empty() {
+        r.kind = kind(&k.system).into();
         r.system = k.system.into();
     }
     let by_key = match k.key {
@@ -106,9 +113,19 @@ fn know(mut r: MachineRow, k: Known) -> MachineRow {
 
 /// A server that is not on Proxmox.
 pub fn own_row(i: usize, name: &str, address: &str, k: Known) -> MachineRow {
-    let r = MachineRow { vmid: i as i32, name: name.into(), system: address.into(), running: true, usable: true, ssh: true, word: "Not checked".into(), word_state: Dot::Idle as i32, reach: address.into(), ..Default::default() };
+    let r = MachineRow { vmid: i as i32, name: name.into(), system: address.into(), kind: "Ubuntu".into(), host: "own".into(), whole: "own".into(), running: true, usable: true, ssh: true, word: "Not checked".into(), word_state: Dot::Idle as i32, reach: address.into(), ..Default::default() };
     // (nothing else says that it is on)
     know(MachineRow { state: Dot::Good as i32, ..r }, k)
+}
+
+/// The system of a machine in one word, to group by.
+fn kind(system: &str) -> &'static str {
+    match system {
+        "" => "Not Known",
+        s if s.starts_with("Ubuntu") => "Ubuntu",
+        s if s.starts_with("Windows") || s.starts_with("Microsoft") => "Windows",
+        _ => "Other Systems",
+    }
 }
 
 /// For the check box of a heading: there is something below it, and all of it is picked.
@@ -116,7 +133,7 @@ pub fn all_picked(mut each: impl Iterator<Item = bool>) -> bool {
     each.next().is_some_and(|first| first && each.all(|p| p))
 }
 
-fn host_row(h: &Host, p: Part, known: &impl Fn(&Host, &Machine) -> Known, find: &str) -> HostRow {
+fn host_row(h: &Host, p: Part, known: &impl Fn(&Host, &Machine) -> Known) -> HostRow {
     let machines = p.machines.iter().map(|m| {
         let (dot, text) = h.state(m);
         let row = MachineRow {
@@ -138,7 +155,13 @@ fn host_row(h: &Host, p: Part, known: &impl Fn(&Host, &Machine) -> Known, find: 
             system: m.guest.system.clone().unwrap_or_else(|| m.details()).into(),
             word: text.into(),
             word_state: dot as i32,
-            hidden: !is_found(find, &[&m.name, m.address().unwrap_or_default(), &m.vmid.to_string()]),
+            host: h.id.as_str().into(),
+            whole: h.whole().into(),
+            on: p.title.as_str().into(),
+            kind: if m.guest.windows { "Windows" } else { kind(m.guest.system.as_deref().unwrap_or_default()) }.into(),
+            memory: (m.memory >> 20) as f32,
+            unread: text == "Not known",
+            busy: h.is_busy(m.vmid),
             container: m.container,
             ..Default::default()
         };
@@ -146,9 +169,6 @@ fn host_row(h: &Host, p: Part, known: &impl Fn(&Host, &Machine) -> Known, find: 
     });
     let machines: Vec<MachineRow> = machines.collect();
     HostRow {
-        picked: all_picked(machines.iter().filter(|m| m.usable && !m.hidden).map(|m| m.picked)),
-        found: machines.iter().filter(|m| !m.hidden).count() as i32,
-        can_pick: machines.iter().any(|m| m.usable),
         id: h.id.as_str().into(),
         whole: h.whole().into(),
         note: p.note.into(),
@@ -158,7 +178,66 @@ fn host_row(h: &Host, p: Part, known: &impl Fn(&Host, &Machine) -> Known, find: 
         summary: p.summary.into(),
         memory: p.memory.into(),
         failed: p.failed,
+        ..Default::default()
     }
+}
+
+/// What the three lists above the cards offer, with what is picked now.
+pub fn ways(o: &Order) -> ListWays {
+    let words = |w: &[&str]| strings(w.iter().copied());
+    ListWays { filters: words(o.ways.filters), sorts: words(o.ways.sorts), groups: words(o.ways.groups), filter: o.filter as i32, sort: o.sort as i32, group: o.group as i32 }
+}
+
+fn machine_does(r: &MachineRow) -> Does {
+    match r {
+        _ if r.state_text == "Not known" => Does::NotKnown,
+        _ if !r.problem.is_empty() => Does::NeedsALook,
+        _ if !r.running => Does::Off,
+        _ if !r.busy && matches!(r.word_state, 1 | 2) => Does::NeedsALook,
+        _ => Does::Running,
+    }
+}
+
+/// The machines and servers that the list shows, below their headings: of the hosts, or of the
+/// state or system of each.
+fn arranged(all: &[MachineRow], names: Vec<[String; 2]>, find: &str, o: &mut Order) -> Vec<(String, Vec<MachineRow>)> {
+    let one = |(r, names): (&MachineRow, [String; 2])| {
+        let does = machine_does(r);
+        let number = if r.host == "own" { String::new() } else { r.vmid.to_string() };
+        One {
+            key: format!("{}/{}", r.whole, r.vmid),
+            found: is_found(find, &[&names[0], &names[1], &number]),
+            fits: match o.filter() {
+                "Running" => r.running && does != Does::NotKnown,
+                "Off" => does == Does::Off,
+                "Needs a Look" => does == Does::NeedsALook,
+                "With Updates" => r.updates,
+                "Ubuntu" | "Windows" => r.kind == o.filter(),
+                _ => true,
+            },
+            rank: match o.sort() {
+                "State" => (does.rank().0, r.name.to_lowercase()),
+                "Memory" => (-r.memory as i64, r.name.to_lowercase()),
+                "VM ID" => (if r.host == "own" { i64::MAX } else { r.vmid as i64 }, r.name.to_lowercase()),
+                _ => (0, r.name.to_lowercase()),
+            },
+            group: match o.group() {
+                "State" => does.rank(),
+                "System" => (["Ubuntu", "Windows", "Other Systems"].iter().position(|k| r.kind == *k).unwrap_or(3) as i64, r.kind.to_string()),
+                // (the headings of the hosts are there already)
+                "Host" => (0, format!("{}/{}", r.whole, r.on)),
+                _ => Rank::default(),
+            },
+            unread: r.unread,
+        }
+    };
+    let rows = all.iter().zip(names).map(one).collect();
+    o.place(rows).into_iter().map(|g| (g.title, g.rows.into_iter().map(|i| all[i].clone()).collect())).collect()
+}
+
+/// The rows that a check box at a heading is about, and what it shows.
+fn tick(rows: &[MachineRow]) -> (bool, bool) {
+    (all_picked(rows.iter().filter(|m| m.usable).map(|m| m.picked)), rows.iter().any(|m| m.usable))
 }
 
 /// Whether the user looks for this, by any part of its name.
@@ -228,15 +307,107 @@ pub fn sheet(was: &SheetPage, s: &Sheet, of: &str) -> SheetPage {
     }
 }
 
-pub fn machines(m: &Machines, hosts: &[Host], known: impl Fn(&Host, &Machine) -> Known) {
+/// `own`: the servers that are not on Proxmox, each with its address.
+pub fn machines(m: &Machines, hosts: &[Host], known: impl Fn(&Host, &Machine) -> Known, own: Vec<(String, MachineRow)>, o: &mut Order) {
     let (dot, text) = overview(hosts);
     m.set_state(dot as i32);
     m.set_state_text(text.into());
-    let find = m.get_find();
-    let rows: Vec<HostRow> = shown(hosts).flat_map(|h| h.parts().into_iter().map(|p| host_row(h, p, &known, &find)).collect::<Vec<_>>()).collect();
-    let keep = |was: &HostRow, new: HostRow| HostRow { machines: renew(&was.machines, new.machines.iter().collect(), |a, b| a.vmid == b.vmid, |_, r| r).unwrap_or(was.machines.clone()), ..new };
-    if let Some(all) = renew(&m.get_hosts(), rows, |a, b| a.whole == b.whole && a.name == b.name, keep) {
+    let mut rows: Vec<HostRow> = shown(hosts).flat_map(|h| h.parts().into_iter().map(|p| host_row(h, p, &known)).collect::<Vec<_>>()).collect();
+    let mut all: Vec<MachineRow> = rows.iter().flat_map(|h| h.machines.iter()).collect();
+    let address = |r: &MachineRow| hosts.iter().find(|h| r.host == h.id.as_str()).and_then(|h| h.machine(r.vmid as u32)?.address()).unwrap_or_default().to_string();
+    let mut names: Vec<[String; 2]> = all.iter().map(|r| [r.name.to_string(), address(r)]).collect();
+    names.extend(own.iter().map(|(a, r)| [r.name.to_string(), a.clone()]));
+    let own: Vec<MachineRow> = own.into_iter().map(|o| o.1).collect();
+    all.extend(own.iter().cloned());
+    let by_host = o.group() == "Host";
+    let mut groups = arranged(&all, names, &m.get_find(), o);
+    let mut below = |whole: &str, name: &str| {
+        let title = format!("{whole}/{name}");
+        groups.iter().position(|g| by_host && g.0 == title).map(|i| groups.remove(i).1).unwrap_or_default()
+    };
+    for h in &mut rows {
+        let here = below(&h.whole, &h.name);
+        (h.picked, h.can_pick) = tick(&here);
+        h.listed = ModelRc::new(VecModel::from(here));
+    }
+    let own_listed = below("own", "");
+    let same = |a: &MachineRow, b: &MachineRow| a.vmid == b.vmid && a.whole == b.whole;
+    let into = |was: &ModelRc<MachineRow>, new: &ModelRc<MachineRow>| renew(was, new.iter().collect(), same, |_, r| r).unwrap_or(was.clone());
+    if let Some(all) = renew(&m.get_hosts(), rows, |a, b| a.whole == b.whole && a.name == b.name, |was, new| HostRow { machines: into(&was.machines, &new.machines), listed: into(&was.listed, &new.listed), ..new }) {
         m.set_hosts(all);
+    }
+    if let Some(all) = renew(&m.get_own(), own, same, |_, r| r) {
+        m.set_own(all);
+    }
+    m.set_own_picked(tick(&own_listed).0);
+    if let Some(all) = renew(&m.get_own_listed(), own_listed, same, |_, r| r) {
+        m.set_own_listed(all);
+    }
+    let group = |(title, rows): (String, Vec<MachineRow>)| {
+        let (picked, can_pick) = tick(&rows);
+        MachineGroup { title: title.into(), picked, can_pick, machines: ModelRc::new(VecModel::from(rows)) }
+    };
+    let groups = if by_host { vec![] } else { groups.into_iter().map(group).collect() };
+    if let Some(all) = renew(&m.get_groups(), groups, |a, b| a.title == b.title, |was, new| MachineGroup { machines: into(&was.machines, &new.machines), ..new }) {
+        m.set_groups(all);
+    }
+    m.set_by_host(by_host);
+}
+
+/// The machines that the list shows now, below whatever heading.
+pub fn machines_in_view(m: &Machines) -> Vec<MachineRow> {
+    if !m.get_by_host() {
+        return m.get_groups().iter().flat_map(|g| g.machines.iter().collect::<Vec<_>>()).collect();
+    }
+    let mut all: Vec<MachineRow> = m.get_hosts().iter().flat_map(|h| h.listed.iter().collect::<Vec<_>>()).collect();
+    all.extend(m.get_own_listed().iter());
+    all
+}
+
+/// The apps of all servers, as far as the search and Show leave them.
+pub fn apps(g: &Apps, all: Vec<AppRow>, o: &mut Order) {
+    let find = g.get_find();
+    let one = |r: &AppRow| {
+        let does = match (r.state, r.state_text.as_str()) {
+            (3, "No answer") => Does::NotKnown,
+            (3, _) => Does::Off,
+            (0, _) => Does::Running,
+            // (on its way to on or off)
+            (1, t) if t.ends_with('\u{2026}') => Does::Running,
+            _ => Does::NeedsALook,
+        };
+        let name = r.name.to_lowercase();
+        One {
+            key: format!("{}|{}|{}", r.at, r.container, r.id),
+            found: is_found(&find, &[&r.name, &r.on, &r.about]),
+            fits: match o.filter() {
+                "Running" => does == Does::Running,
+                "Off" => does == Does::Off,
+                "Needs a Look" => does == Does::NeedsALook,
+                "Containers" => r.container,
+                "Programs" => !r.container,
+                _ => true,
+            },
+            rank: match o.sort() {
+                "State" => (does.rank().0, name),
+                "Server" => (0, format!("{}\n{name}", r.on.to_lowercase())),
+                _ => (0, name),
+            },
+            group: match o.group() {
+                "Server" => (0, r.on.to_string()),
+                "State" => does.rank(),
+                "Kind" if r.container => (1, "Containers".into()),
+                "Kind" => (0, "Programs".into()),
+                _ => Rank::default(),
+            },
+            unread: does == Does::NotKnown,
+        }
+    };
+    let rows = all.iter().map(one).collect();
+    let group = |g: crawlspace::core::arrange::Group| AppGroup { title: g.title.into(), apps: ModelRc::new(VecModel::from(g.rows.into_iter().map(|i| all[i].clone()).collect::<Vec<_>>())) };
+    let keep = |was: &AppGroup, new: AppGroup| AppGroup { apps: renew(&was.apps, new.apps.iter().collect(), |a, b| a.at == b.at && a.id == b.id && a.container == b.container, |_, r| r).unwrap_or(was.apps.clone()), ..new };
+    if let Some(all) = renew(&g.get_groups(), o.place(rows).into_iter().map(group).collect(), |a, b| a.title == b.title, keep) {
+        g.set_groups(all);
     }
 }
 
@@ -389,7 +560,7 @@ pub struct About {
 }
 
 /// A TrueNAS with its datasets.
-pub fn nas_row(address: &str, r: Option<&Reading>, problem: &str, busy: bool, find: &str, about: impl Fn(&Reading, &Dataset) -> About) -> NasRow {
+pub fn nas_row(address: &str, r: Option<&Reading>, problem: &str, busy: bool, about: impl Fn(&Reading, &Dataset) -> About) -> NasRow {
     let (dot, text) = match r {
         _ if !problem.is_empty() => (Dot::Problem, "Not connected"),
         _ if busy => (Dot::Busy, if r.is_some() { "Working…" } else { "Connecting…" }),
@@ -426,13 +597,11 @@ pub fn nas_row(address: &str, r: Option<&Reading>, problem: &str, busy: bool, fi
             (false, true) => (Dot::Good, "NFS"),
             _ => (Dot::Idle, "Not shared"),
         };
-        DatasetRow { id: d.id.as_str().into(), name: d.name().into(), details: parts.join(". ").into(), state: dot as i32, state_text: text.into(), locked, working: a.working, picked: a.picked, hidden: !is_found(find, &[&d.id]) }
+        DatasetRow { id: d.id.as_str().into(), name: d.name().into(), details: parts.join(". ").into(), state: dot as i32, state_text: text.into(), locked, working: a.working, shared: smb || nfs, picked: a.picked, nas: address.into(), busy, size: (d.used >> 20) as f32 }
     };
     let datasets: Vec<DatasetRow> = r.map(|r| r.datasets.iter().map(|d| row(r, d)).collect()).unwrap_or_default();
-    let can = |d: &&DatasetRow| !busy && !d.hidden && !d.locked && !d.working;
     NasRow {
-        picked: all_picked(datasets.iter().filter(can).map(|d| d.picked)),
-        can_pick: datasets.iter().any(|d| can(&d)),
+        any: !datasets.is_empty(),
         can_open: r.is_some(),
         address: address.into(),
         details: r.map_or("TrueNAS".into(), |r| format!("TrueNAS {}{}", r.version, if r.datasets.is_empty() && r.copies.is_empty() { ". It has no dataset yet" } else { "" })).into(),
@@ -443,12 +612,85 @@ pub fn nas_row(address: &str, r: Option<&Reading>, problem: &str, busy: bool, fi
         ssh: SharedString::new(),
         datasets: ModelRc::new(VecModel::from(datasets)),
         copies: ModelRc::new(VecModel::from(r.map(|r| r.copies.iter().map(|c| copy_row(address, c)).collect::<Vec<_>>()).unwrap_or_default())),
+        ..Default::default()
     }
 }
 
-/// The same rows stay in place, so that a switch or a text box is not lost.
-pub fn nas(g: &Shares, rows: Vec<NasRow>) {
-    let keep = |was: &NasRow, new: NasRow| NasRow { datasets: renew(&was.datasets, new.datasets.iter().collect(), |a, b| a.id == b.id, |_, d| d).unwrap_or(was.datasets.clone()), copies: renew(&was.copies, new.copies.iter().collect(), |a, b| a.key == b.key, |_, c| c).unwrap_or(was.copies.clone()), ..new };
+pub fn can_pick(d: &DatasetRow) -> bool {
+    !d.busy && !d.locked && !d.working
+}
+
+fn dataset_tick(rows: &[DatasetRow]) -> (bool, bool) {
+    (all_picked(rows.iter().filter(|d| can_pick(d)).map(|d| d.picked)), rows.iter().any(can_pick))
+}
+
+/// The datasets that the list shows now, below whatever heading.
+pub fn datasets_in_view(g: &Shares) -> Vec<DatasetRow> {
+    if g.get_by_nas() { g.get_rows().iter().flat_map(|n| n.datasets.iter().collect::<Vec<_>>()).collect() } else { g.get_groups().iter().flat_map(|n| n.datasets.iter().collect::<Vec<_>>()).collect() }
+}
+
+/// Each TrueNAS with its datasets, or the datasets of all below other headings. The same rows stay
+/// in place, so that a switch or a text box is not lost.
+pub fn nas(g: &Shares, mut rows: Vec<NasRow>, o: &mut Order) {
+    let find = g.get_find();
+    let by_nas = o.group() == "TrueNAS";
+    let all: Vec<DatasetRow> = rows.iter().flat_map(|n| n.datasets.iter().collect::<Vec<_>>()).collect();
+    let one = |d: &DatasetRow| {
+        // (the same words as on the row)
+        let state = match d.state_text.as_str() {
+            "Needs a look" | "Resetting\u{2026}" => (0, "Needs a Look"),
+            "SMB and NFS" => (1, "SMB and NFS"),
+            "SMB" => (2, "SMB"),
+            "NFS" => (3, "NFS"),
+            _ => (4, "Not Shared"),
+        };
+        // (with its path, so that one in another one comes after that)
+        let name = d.id.to_lowercase();
+        One {
+            key: format!("{}/{}", d.nas, d.id),
+            found: is_found(&find, &[&d.id]),
+            fits: match o.filter() {
+                "Shared" => d.shared,
+                "Not Shared" => !d.shared,
+                "Needs a Look" => state.0 == 0,
+                _ => true,
+            },
+            rank: match o.sort() {
+                "State" => (state.0, name),
+                "Size" => (-d.size as i64, name),
+                _ => (0, name),
+            },
+            group: match o.group() {
+                "TrueNAS" => (0, d.nas.to_string()),
+                "State" => (state.0, state.1.into()),
+                _ => Rank::default(),
+            },
+            unread: false,
+        }
+    };
+    let ones = all.iter().map(one).collect();
+    let mut groups: Vec<(String, Vec<DatasetRow>)> = o.place(ones).into_iter().map(|g| (g.title, g.rows.into_iter().map(|i| all[i].clone()).collect())).collect();
+    for n in &mut rows {
+        let here = groups.iter().position(|g| by_nas && g.0 == n.address.as_str()).map(|i| groups.remove(i).1).unwrap_or_default();
+        (n.picked, n.can_pick) = dataset_tick(&here);
+        n.datasets = ModelRc::new(VecModel::from(here));
+        // (a copy is not shared and not broken, so it only belongs to the whole list)
+        let copies: Vec<CopyRow> = n.copies.iter().filter(|c| o.filter() == "All" && is_found(&find, &[&c.name])).collect();
+        n.copies = ModelRc::new(VecModel::from(copies));
+    }
+    let same = |a: &DatasetRow, b: &DatasetRow| a.id == b.id && a.nas == b.nas;
+    let into = |was: &ModelRc<DatasetRow>, new: &ModelRc<DatasetRow>| renew(was, new.iter().collect(), same, |_, d| d).unwrap_or(was.clone());
+    let group = |(title, rows): (String, Vec<DatasetRow>)| {
+        let (picked, can_pick) = dataset_tick(&rows);
+        let place = |d: DatasetRow| DatasetRow { details: format!("On {}. {}", d.nas.split('.').next().unwrap_or_default(), d.details).into(), ..d };
+        DatasetGroup { title: title.into(), picked, can_pick, datasets: ModelRc::new(VecModel::from(rows.into_iter().map(place).collect::<Vec<_>>())) }
+    };
+    let groups = if by_nas { vec![] } else { groups.into_iter().map(group).collect() };
+    if let Some(all) = renew(&g.get_groups(), groups, |a, b| a.title == b.title, |was, new| DatasetGroup { datasets: into(&was.datasets, &new.datasets), ..new }) {
+        g.set_groups(all);
+    }
+    g.set_by_nas(by_nas);
+    let keep = |was: &NasRow, new: NasRow| NasRow { datasets: into(&was.datasets, &new.datasets), copies: renew(&was.copies, new.copies.iter().collect(), |a, b| a.key == b.key, |_, c| c).unwrap_or(was.copies.clone()), ..new };
     if let Some(all) = renew(&g.get_rows(), rows, |a, b| a.address == b.address, keep) {
         g.set_rows(all);
     }
@@ -563,25 +805,39 @@ pub fn opens(all: &All, a: &Account, person: bool, with: &[String], picked: &BTr
     (own, adds)
 }
 
-/// The people and the groups.
-pub fn people(g: &People, all: &All) {
+/// The people and the groups, as far as the search and Show leave them.
+pub fn people(g: &People, all: &All, o: &mut Order) {
     let row = |a: &Account, details: String| {
         let differs = a.differs();
         let state = if a.number().is_none() { "Number differs" } else if differs.is_some() && !a.missing.is_empty() { "Missing" } else if differs.is_some() { "Differs" } else { "" };
         AccountRow { name: a.name.as_str().into(), details: differs.map_or(details.clone(), |d| format!("{details}. {d}")).into(), state: if a.admin { "" } else { state }.into() }
     };
-    let members = accounts::people(all).into_iter().map(|a| {
+    let (persons, teams) = (accounts::people(all), accounts::groups(all));
+    g.set_any_member(!persons.is_empty());
+    g.set_any_group(!teams.is_empty());
+    let find = g.get_find();
+    let one = |a: &Account, kind: i64| One {
+        key: format!("{kind}/{}", a.name),
+        found: is_found(&find, &[&a.name, &a.full_name]),
+        fits: o.filter() == "All" || !a.admin && a.differs().is_some(),
+        rank: (if o.sort() == "Number" { a.number().unwrap_or(i64::MAX) } else { 0 }, a.name.to_lowercase()),
+        group: (kind, String::new()),
+        unread: false,
+    };
+    let ones = persons.iter().map(|a| one(a, 0)).chain(teams.iter().map(|a| one(a, 1))).collect();
+    let places: Vec<usize> = o.place(ones).into_iter().flat_map(|g| g.rows).collect();
+    let members = places.iter().filter_map(|i| persons.get(*i)).map(|a| {
         let mut details = if a.with.is_empty() { "In no group".to_string() } else { format!("In {}", accounts::listed(&a.with)) };
         if a.admin {
             details += ". An admin, so everything but the groups is changed in TrueNAS";
         } else if a.smb {
-            details += &format!(". {}", accounts::can_open(all, &a, true));
+            details += &format!(". {}", accounts::can_open(all, a, true));
         } else {
             details += ". Does not sign in to SMB shares";
         }
-        row(&a, details)
+        row(a, details)
     });
-    let groups = accounts::groups(all).iter().map(|a| row(a, format!("{}. {}", if a.with.is_empty() { "Nobody is in it".into() } else { accounts::listed(&a.with) }, accounts::can_open(all, a, false)))).collect();
+    let groups = places.iter().filter_map(|i| teams.get(i.checked_sub(persons.len())?)).map(|a| row(a, format!("{}. {}", if a.with.is_empty() { "Nobody is in it".into() } else { accounts::listed(&a.with) }, accounts::can_open(all, a, false)))).collect();
     if let Some(all) = renew(&g.get_members(), members.collect(), |a, b| a.name == b.name, |_, r| r) {
         g.set_members(all);
     }

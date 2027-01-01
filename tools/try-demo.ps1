@@ -253,6 +253,38 @@ try {
     Fill "Search" ""
     [void](Find "Open media-server")
   }
+  Part "arrange" {
+    Press "Machines"
+    Choose "Show" "{DOWN}{DOWN}{ENTER}"          # those that are off
+    Gone "Open media-server"
+    [void](Find "Open test-bench")
+    Shot "10-show-off"
+    Choose "Show" "{UP}{UP}{ENTER}"
+    [void](Find "Open media-server")
+    Choose "Group By" "{DOWN}{ENTER}"            # by state
+    Shot "10-group-by-state"
+    Press "Select"
+    Press "All of Off"
+    [void](Find "1 selected")
+    Choose "Show" "{DOWN}{ENTER}"                # those that run: what is picked is said, though not seen
+    [void](Find "1 selected, 1 of them not in view here")
+    Press "Cancel"
+    Choose "Show" "{UP}{ENTER}"
+    Choose "Group By" "{UP}{ENTER}"
+    [void](Find "Add a Machine on Attic")
+    Press "Apps"
+    Choose "Group By" "{DOWN}{DOWN}{DOWN}{ENTER}"   # by kind
+    [void](Find "Programs")
+    Shot "10-apps-by-kind"
+    Choose "Group By" "{UP}{UP}{UP}{ENTER}"
+    Press "Shares"
+    Choose "Sort By" "{DOWN}{DOWN}{ENTER}"       # by size
+    Choose "Group By" "{DOWN}{ENTER}"            # by how they are shared
+    [void](Find "Not Shared")
+    Shot "10-shares-by-state"
+    Choose "Group By" "{UP}{ENTER}"
+    Choose "Sort By" "{UP}{UP}{ENTER}"
+  }
   Part "delete-dataset" {
     Press "Shares"
     Press "Open videos"

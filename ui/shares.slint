@@ -1,17 +1,23 @@
 // The page of the shares: the datasets of each TrueNAS with SMB and NFS, and the servers that
 // mount them. A TrueNAS is connected on the Connections page, in connections.slint.
 import { Button, ComboBox, LineEdit } from "std-widgets.slint";
-import { Look, Ic, Page, AskRow, Gap, Mid, Hint, SettingCard, RowCard, EmptyCard, Heading, Follow, WhoRow, PickRow, BulkRow, WhoList, AddPage, TypeCard } from "shared.slint";
+import { Look, Ic, Page, AskRow, Gap, Mid, Hint, SettingCard, RowCard, EmptyCard, Heading, Follow, WhoRow, PickRow, BulkRow, WhoList, AddPage, TypeCard, ListWays, NothingFits } from "shared.slint";
 import { Sheets } from "sheet.slint";
 import { Copies, CopyRow, BackUpPage, CopyPage } from "copies.slint";
 
 // state and state-text: how it is shared, or that something is wrong. picked: while some are picked
-export struct DatasetRow { id: string, name: string, details: string, state: int, state-text: string, locked: bool, working: bool, picked: bool, hidden: bool }
+export struct DatasetRow { id: string, name: string, details: string, state: int, state-text: string, locked: bool, working: bool, picked: bool,
+    // the TrueNAS that it is on, whether that one is at work, and how much is in it, in MB
+    nas: string, busy: bool, size: float, shared: bool }
+// Datasets of all TrueNAS servers below one heading, when they are not grouped by server
+export struct DatasetGroup { title: string, datasets: [DatasetRow], picked: bool, can-pick: bool }
 export struct NasRow {
     address: string, details: string, state: int, state-text: string, problem: string, busy: bool,
     // "Set Up SSH", "Open SSH" or ""
     ssh: string,
+    // the ones that the search and Show leave, and whether it has any
     datasets: [DatasetRow],
+    any: bool,
     // all that can be picked are, and there is something to pick
     picked: bool, can-pick: bool,
     // it was read, so its page has something
@@ -24,6 +30,11 @@ export struct FoundRow { address: string, details: string, good: bool }
 
 export global Shares {
     in property <[NasRow]> rows;
+    // the datasets are below their TrueNAS. Else they are in `groups`
+    in property <bool> by-nas: true;
+    in property <[DatasetGroup]> groups;
+    in property <ListWays> ways;
+    callback way(int, int);
     // the page of a dataset is open, as "address/id", or that of several as "many"
     in-out property <string> opened;
     // 0 its own page, 1 people are added, 2 servers are added, 3 the NFS options, 4 permissions are reset
@@ -120,6 +131,8 @@ export global Shares {
     callback pick(string, string, bool);
     // all of one TrueNAS
     callback pick-all(string, bool);
+    // all below one heading of `groups`
+    callback pick-group(string, bool);
     callback start-bulk(string);
     // a change that the app did not finish, or ""
     in property <string> interrupted;
@@ -276,6 +289,21 @@ component AddDataset inherits Page {
     SettingCard { icon: Ic.gear; title: "Made For"; description: "Sets its kind of permissions, and with SMB that upper and lower case count as the same"; control-width: 260px; fill: true; ComboBox { accessible-label: "Made For"; model: ["SMB and NFS", "SMB", "NFS"]; current-index <=> Shares.kind; } }
 }
 
+component DatasetCard inherits RowCard {
+    in property <DatasetRow> d;
+    icon: Ic.storage;
+    title: root.d.name;
+    sub: root.d.details;
+    state: root.d.state;
+    state-text: root.d.state-text;
+    opens: !root.d.busy && !root.d.working;
+    open => { Shares.open(root.d.nas, root.d.id); }
+    selecting: Shares.selecting;
+    can-pick: !root.d.busy && !root.d.working && !root.d.locked;
+    picked: root.d.picked;
+    pick(on) => { Shares.pick(root.d.nas, root.d.id, on); }
+}
+
 export component SharesPage inherits Rectangle {
     callback connections();
     if Copies.of != "": BackUpPage { }
@@ -285,6 +313,8 @@ export component SharesPage inherits Rectangle {
         finds: Shares.rows.length > 0;
         find <=> Shares.find;
         found => { Shares.searched(); }
+        ways: Shares.ways;
+        way(which, i) => { Shares.way(which, i); }
         tools: Shares.rows.length == 0 ? [] : Shares.selecting ? ["Select All"] : ["Check Now", "Select"];
         tool(t) => { if (t == "Check Now") { Shares.refresh(); } else if (t == "Select") { Shares.select(true); } else { Shares.select-all(); } }
         selecting: Shares.selecting;
@@ -297,37 +327,33 @@ export component SharesPage inherits Rectangle {
         close-notice => { Shares.close-notice(); }
         if Shares.rows.length == 0: EmptyCard { icon: Ic.storage; title: "No TrueNAS Yet"; sub: "Connect one, and its datasets appear here to share by SMB and NFS."; action: "Connect TrueNAS"; act => { root.connections(); } }
         if Shares.interrupted != "": AskRow { icon: Ic.info; name: "A Change Was Interrupted"; about: Shares.interrupted; action: "Put Back"; label: "Put the Shares Back"; other: "Leave It"; act => { Shares.put-back(); } other-act => { Shares.leave-it(); } }
-        for n[i] in Shares.rows: VerticalLayout {
+        for g[i] in Shares.by-nas ? [] : Shares.groups: VerticalLayout {
             spacing: 6px;
             if i > 0: Gap { }
+            if g.title != "" || Shares.selecting: Heading { text: g.title != "" ? g.title : "All Datasets"; selecting: Shares.selecting; picked: g.picked; can-pick: g.can-pick; pick(on) => { Shares.pick-group(g.title, on); } }
+            for d in g.datasets: DatasetCard { d: d; }
+        }
+        if !Shares.by-nas && Shares.groups.length == 0 && Shares.rows.length > 0: NothingFits { }
+        for n[i] in Shares.rows: VerticalLayout {
+            spacing: 6px;
+            if i > 0 || !Shares.by-nas: Gap { }
             Heading {
                 text: n.address;
                 hint: n.problem != "" ? n.problem : n.details;
                 bad: n.problem != "";
-                add: !Shares.selecting && (n.datasets.length > 0 || n.state == 0) ? "Add" : "";
+                add: !Shares.selecting && (n.any || n.state == 0) ? "Add" : "";
                 label: "Add a Dataset on " + n.address;
                 ready: !n.busy;
                 act => { Shares.new-dataset(n.address); }
-                selecting: Shares.selecting && n.datasets.length > 0;
+                selecting: Shares.selecting && Shares.by-nas && n.any;
                 picked: n.picked;
                 can-pick: n.can-pick;
                 pick(on) => { Shares.pick-all(n.address, on); }
                 if !Shares.selecting && n.can-open: Mid { Button { text: "Details"; accessible-label: "Details of " + n.address; clicked => { Sheets.opened("nas " + n.address); } } }
                 if n.ssh != "" && !Shares.selecting: Mid { Button { text: n.ssh; accessible-label: n.ssh + " to " + n.address; enabled: !n.busy; clicked => { Shares.ssh(n.address); } } }
             }
-            VerticalLayout { for d in n.datasets: VerticalLayout { padding-bottom: d.hidden ? 0px : 6px; if !d.hidden: RowCard {
-                icon: Ic.storage;
-                title: d.name;
-                sub: d.details;
-                state: d.state;
-                state-text: d.state-text;
-                opens: !n.busy && !d.working;
-                open => { Shares.open(n.address, d.id); }
-                selecting: Shares.selecting;
-                can-pick: !n.busy && !d.working && !d.locked;
-                picked: d.picked;
-                pick(on) => { Shares.pick(n.address, d.id, on); }
-            } } }
+            if Shares.by-nas && n.any && n.datasets.length == 0: NothingFits { here: true; }
+            VerticalLayout { spacing: 6px; for d in Shares.by-nas ? n.datasets : []: DatasetCard { d: d; } }
             if n.copies.length > 0: Hint { text: "Copies from another TrueNAS"; }
             for c in n.copies: RowCard {
                 icon: Ic.shield;

@@ -1,6 +1,6 @@
 // All machines, on their page and in the tray panel.
 import { Button, LineEdit, ScrollView, Switch, Palette } from "std-widgets.slint";
-import { Look, Icon, Ic, IconButton, Page, Gap, Mid, State, Card, Hint, SectionTitle, SettingCard, RowCard, AskRow, EndCard, EmptyCard, Heading, Tick, BulkRow, TypeCard } from "shared.slint";
+import { Look, Icon, Ic, IconButton, Page, Gap, Mid, State, Card, Hint, SectionTitle, SettingCard, RowCard, AskRow, EndCard, EmptyCard, Heading, Tick, BulkRow, TypeCard, ListWays, NothingFits } from "shared.slint";
 import { New, NewPage } from "create.slint";
 import { Sheets, Lines } from "sheet.slint";
 import { Servers, UbuntuPart, UbuntuInside } from "ubuntu.slint";
@@ -15,15 +15,22 @@ export struct MachineRow {
     // the key of this PC is not there yet; or it is, but sudo asks
     can-put: bool, can-free: bool,
     picked: bool,
-    // it is not among those that the user looks for
-    hidden: bool,
+    // for the list that is not below the hosts: the connection, its server or cluster, and the host
+    host: string, whole: string, on: string,
+    // to sort and filter by: its system in a word, its memory in MB, whether updates wait, and
+    // whether its state is still being read
+    kind: string, memory: float, updates: bool, unread: bool, busy: bool,
     // LXC, which has no hardware of its own
     container: bool,
 }
 // a new machine that was not finished
 export struct UnfinishedRow { mac: string, name: string, details: string, busy: bool }
 // id: the connection that answers. whole: the same for all connections to a cluster
-export struct HostRow { id: string, whole: string, name: string, summary: string, note: string, memory: string, failed: bool, ssh: string, machines: [MachineRow], picked: bool, can-pick: bool, found: int }
+export struct HostRow { id: string, whole: string, name: string, summary: string, note: string, memory: string, failed: bool, ssh: string, machines: [MachineRow], picked: bool, can-pick: bool,
+    // those of its machines that the search and Show leave, in the order of the list
+    listed: [MachineRow] }
+// Machines of all hosts below one heading, when they are not grouped by host
+export struct MachineGroup { title: string, machines: [MachineRow], picked: bool, can-pick: bool }
 
 // What both windows show, and what a click asks for.
 export global Machines {
@@ -79,6 +86,12 @@ export global Machines {
     in property <int> making-state;
     // the servers that the user added, which are not on Proxmox
     in property <[MachineRow]> own;
+    in property <[MachineRow]> own-listed;
+    // the machines are below their hosts. Else they are in `groups`
+    in property <bool> by-host: true;
+    in property <[MachineGroup]> groups;
+    in property <ListWays> ways;
+    callback way(int, int);
     // asks all of them again: DNS, the keys and the updates
     callback check();
     // several at once
@@ -92,6 +105,8 @@ export global Machines {
     callback pick(string, bool);
     // all below one heading: the row of the server, or "own" without a name
     callback pick-all(string, string, bool);
+    // all below one heading of `groups`
+    callback pick-group(string, bool);
     in property <bool> own-picked;
     callback start-bulk(string);
     // puts the key of this PC on a server, and lets the user use sudo there
@@ -136,6 +151,8 @@ component MachineCard inherits Rectangle {
     in property <bool> small;
     // not on Proxmox, so there is no switch
     in property <bool> own;
+    // say on which host it is
+    in property <bool> placed;
     property <bool> selecting: !root.small && Machines.selecting;
     property <bool> can-pick: root.own || root.m.usable;
     // the machine that the user is asked about: "whole/number"
@@ -182,7 +199,7 @@ component MachineCard inherits Rectangle {
             spacing: 2px;
             Text { text: root.asking ? "Shut down " + root.m.name + "?" : root.m.name; font-size: 14px; font-weight: root.small ? 600 : 400; color: Look.text; overflow: elide; }
             if root.small: HorizontalLayout { alignment: start; State { state: root.m.state; text: root.m.state-text; } }
-            if !root.small: Text { text: root.m.problem != "" ? root.m.problem : root.m.system; font-size: 12px; color: root.m.problem != "" ? Look.bad : Look.text-dim; overflow: elide; }
+            if !root.small: Text { text: root.m.problem != "" ? root.m.problem : root.placed && root.m.on != "" ? root.m.system + ". On " + root.m.on : root.m.system; font-size: 12px; color: root.m.problem != "" ? Look.bad : Look.text-dim; overflow: elide; }
         }
         if !root.small && !root.asking: State { state: root.m.word-state; text: root.m.word; width: 120px; }
         HorizontalLayout {
@@ -342,6 +359,8 @@ component MachineList inherits Page {
     finds: Machines.hosts.length > 0;
     find <=> Machines.find;
     found => { Machines.searched(); }
+    ways: Machines.ways;
+    way(which, i) => { Machines.way(which, i); }
     tools: Machines.selecting ? ["Select All"] : ["Check Now", "Select"];
     tool(t) => { if (t == "Check Now") { Machines.check(); } else if (t == "Select") { Machines.select(true); } else { Machines.select-all(); } }
     selecting: Machines.selecting;
@@ -374,9 +393,16 @@ component MachineList inherits Page {
         other: u.busy ? "" : "Keep";
         other-act => { Machines.keep(u.mac); }
     }
-    for h[i] in Machines.hosts: VerticalLayout {
+    for g[i] in Machines.by-host ? [] : Machines.groups: VerticalLayout {
         spacing: 6px;
         if i > 0 || Machines.making != "" || Machines.unfinished.length > 0: Gap { }
+        if g.title != "" || Machines.selecting: Heading { text: g.title != "" ? g.title : "All Machines"; selecting: Machines.selecting; picked: g.picked; can-pick: g.can-pick; pick(on) => { Machines.pick-group(g.title, on); } }
+        for m in g.machines: MachineCard { host: m.host; whole: m.whole; own: m.host == "own"; placed: true; m: m; asked <=> root.asked; }
+    }
+    if !Machines.by-host && Machines.groups.length == 0 && Machines.hosts.length > 0: NothingFits { }
+    for h[i] in Machines.hosts: VerticalLayout {
+        spacing: 6px;
+        if i > 0 || !Machines.by-host || Machines.making != "" || Machines.unfinished.length > 0: Gap { }
         Heading {
             text: h.name;
             hint: h.failed || h.note == "" ? h.summary : h.summary + " " + h.note;
@@ -384,18 +410,19 @@ component MachineList inherits Page {
             add: Machines.selecting ? "" : "Add";
             label: "Add a Machine on " + h.name;
             act => { Machines.create(h.id, h.name); }
-            selecting: Machines.selecting && h.machines.length > 0;
+            selecting: Machines.selecting && Machines.by-host && h.machines.length > 0;
             picked: h.picked;
             can-pick: h.can-pick;
             pick(on) => { Machines.pick-all(h.whole, h.name, on); }
             if h.ssh != "" && !Machines.selecting: Mid { Button { text: "Open SSH"; accessible-label: "Open SSH to " + h.name; clicked => { Machines.host-ssh(h.ssh); } } }
         }
-        VerticalLayout { for m in h.machines: VerticalLayout { padding-bottom: m.hidden ? 0px : 6px; if !m.hidden: MachineCard { host: h.id; whole: h.whole; m: m; asked <=> root.asked; } } }
-        if h.machines.length > 0 && h.found == 0: Hint { text: "Nothing here has \u{201C}" + Machines.find + "\u{201D} in its name."; }
+        VerticalLayout { spacing: 6px; for m in Machines.by-host ? h.listed : []: MachineCard { host: h.id; whole: h.whole; m: m; asked <=> root.asked; } }
+        if Machines.by-host && h.machines.length > 0 && h.listed.length == 0: NothingFits { here: true; }
     }
     Gap { }
-    Heading { text: "Not on Proxmox"; hint: Machines.own.length == 0 ? "Ubuntu servers that run somewhere else" : ""; add: Machines.selecting ? "" : "Add"; label: "Add a Server"; act => { Servers.opened = "add"; } selecting: Machines.selecting && Machines.own.length > 0; picked: Machines.own-picked; pick(on) => { Machines.pick-all("own", "", on); } }
-    VerticalLayout { for m in Machines.own: VerticalLayout { padding-bottom: m.hidden ? 0px : 6px; if !m.hidden: MachineCard { host: "own"; whole: "own"; own: true; m: m; asked <=> root.asked; } } }
+    Heading { text: "Not on Proxmox"; hint: Machines.own.length == 0 ? "Ubuntu servers that run somewhere else" : ""; add: Machines.selecting ? "" : "Add"; label: "Add a Server"; act => { Servers.opened = "add"; } selecting: Machines.selecting && Machines.by-host && Machines.own.length > 0; picked: Machines.own-picked; pick(on) => { Machines.pick-all("own", "", on); } }
+    VerticalLayout { spacing: 6px; for m in Machines.by-host ? Machines.own-listed : []: MachineCard { host: "own"; whole: "own"; own: true; m: m; asked <=> root.asked; } }
+    if Machines.by-host && Machines.own.length > 0 && Machines.own-listed.length == 0: NothingFits { here: true; }
     Gap { }
     Heading { text: "For All Ubuntu Servers"; }
     SettingCard { icon: Ic.camera; title: "Take a Snapshot Before Updates"; description: "For servers on Proxmox. Kept for 7 days"; control-width: 120px; Switch { accessible-label: "Take a Snapshot Before Updates"; checked <=> Servers.snapshot; toggled => { Servers.snapshot-edited(); } } }
