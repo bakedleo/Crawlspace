@@ -405,6 +405,7 @@ impl App {
                 path: "/mnt/tank/backups/truenas-archive".into(),
                 used: 1434 << 30,
                 task: Some(crawlspace::core::copies::Task { id: 1, source: "tank/archive".into(), host: "truenas.home.arpa".into(), days: 30, hour: 2, went: crawlspace::core::copies::Went::Good, at: Some(chrono::Local::now().timestamp_millis() - 3_600_000), whole: true, ..Default::default() }),
+                empty: false,
             };
             let two = Read { copies: vec![copy], datasets: vec![Dataset { id: "tank/backup".into(), path: "/mnt/tank/backup".into(), used: 900 << 30, ..Default::default() }], space: vec![crawlspace::core::watch::Space { name: "tank".into(), used: 3110 << 30, total: 3725 << 30 }], smb: vec![], nfs: vec![found(1, "192.168.1.21"), found(2, "web.home.arpa")], ..shares::demo() };
             let one = One { client: Arc::new(Nas::new("truenas-2.home.arpa", shares::ADMIN, Secret::Key(String::new()), Arc::default())), pins: Arc::default(), reading: Some(two), problem: String::new(), busy: false, can_ask: true };

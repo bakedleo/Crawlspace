@@ -18,6 +18,8 @@ pub struct Order {
     pub pool: String,
     pub days: u32,
     pub hour: u32,
+    /// A copy that is there already, to go on with. None: a new one.
+    pub into: Option<String>,
 }
 
 /// What takes a step back when a later one fails.
@@ -84,7 +86,11 @@ async fn set_up(from: &Nas, a: &mut Session, b: &mut Session, o: &Order, undo: &
     if pool["locked"] == true {
         return Err(format!("The pool {} is locked. Unlock it on the web page of the TrueNAS first.", o.pool));
     }
-    if let Some(why) = no_room(number(&source["used"]), number(&pool["available"])) {
+    let has = match &o.into {
+        Some(id) => number(&there.iter().find(|d| d["id"] == id.as_str()).ok_or_else(|| format!("There is no {id} any more."))?["used"]),
+        None => 0,
+    };
+    if let Some(why) = no_room(number(&source["used"]).saturating_sub(has), number(&pool["available"])) {
         return Err(why);
     }
     let tasks = b.rows::<Value>("replication.query", json!([])).await?;
@@ -92,7 +98,16 @@ async fn set_up(from: &Nas, a: &mut Session, b: &mut Session, o: &Order, undo: &
         return Err(format!("There is a copy of {} already.", o.source));
     }
     let names: Vec<String> = there.iter().chain(&tasks).filter_map(|d| d["target_dataset"].as_str().or(d["id"].as_str())).map(String::from).collect();
-    let goal = target(&names, &o.pool, &host, &o.source);
+    let goal = match &o.into {
+        Some(id) => {
+            if tasks.iter().any(|t| t["target_dataset"] == id.as_str()) {
+                return Err(format!("Another task copies into {id} already."));
+            }
+            goes_on(a, b, &o.source, id).await?;
+            id.clone()
+        }
+        None => target(&names, &o.pool, &host, &o.source),
+    };
 
     // the way from one to the other: SSH with a key that only the second one has
     let user = a.rows::<Value>("user.query", json!([[["username", "=", from.user()]]])).await?.into_iter().find(|u| u["username"] == from.user()).ok_or_else(|| format!("{host} does not know the user {}.", from.user()))?;
@@ -157,6 +172,48 @@ async fn set_up(from: &Nas, a: &mut Session, b: &mut Session, o: &Order, undo: &
     undo.push(Undo::To("replication.delete", json!([made["id"]])));
     // (it goes on by itself)
     b.call("replication.run", json!([made["id"]])).await.map(|_| ())
+}
+
+/// Whether a copy can go on where it was: both need a snapshot in common. One that was never through
+/// has none, and goes on from the one that it began with. Says why not.
+async fn goes_on(a: &mut Session, b: &mut Session, source: &str, copy: &str) -> Said<()> {
+    let (first, second) = (ours(a, source).await?, ours(b, copy).await?);
+    if first.is_empty() || !second.is_empty() && !second.iter().any(|s| first.contains(s)) {
+        return Err(format!("{copy} can't go on, because the snapshot that it was made from is not on the first TrueNAS any more. Pick another place, so that it starts from the beginning."));
+    }
+    Ok(())
+}
+
+/// The names of the snapshots for copies.
+async fn ours(s: &mut Session, dataset: &str) -> Said<Vec<String>> {
+    let all = snapshots_of(s, json!([[["dataset", "=", dataset]]])).await?;
+    Ok(all.iter().filter_map(|s| s["id"].as_str()?.rsplit_once('@')).map(|(_, n)| n.to_string()).filter(|n| n.starts_with("crawlspace-")).collect())
+}
+
+/// Nothing was ever through: each whole copy is a snapshot.
+pub(super) async fn has_none(s: &mut Session, dataset: &str) -> bool {
+    snapshots_of(s, json!([[["dataset", "=", dataset]], { "limit": 1 }])).await.is_ok_and(|all| all.is_empty())
+}
+
+/// A copy that was ended during the first time. ZFS does not mount it before it is whole, which
+/// tells it from a dataset that somebody made there.
+pub(super) async fn is_unfinished(s: &mut Session, dataset: &str, path: &str) -> bool {
+    if path.is_empty() || !has_none(s, dataset).await {
+        return false;
+    }
+    match s.call("filesystem.statfs", json!([path])).await {
+        // (the folder can be there, and is a part of the dataset around it then)
+        Ok(at) => at["source"].as_str().is_some_and(|of| of != dataset),
+        Err(why) => why.contains("ENOENT") || why.to_lowercase().contains("not found") || why.contains("No such file"),
+    }
+}
+
+pub(super) async fn snapshots_of(s: &mut Session, ask: Value) -> Said<Vec<Value>> {
+    match s.rows::<Value>("pool.snapshot.query", ask.clone()).await {
+        // (25.04 has the older name)
+        Err(_) => s.rows::<Value>("zfs.snapshot.query", ask).await,
+        Ok(all) => Ok(all),
+    }
 }
 
 /// The SSH connection of `b` to a host, with what is known of that host now, and the public key.
@@ -338,7 +395,7 @@ async fn until_it_ends(b: &mut Session, c: &Copy, job: &Value, limit: std::time:
 pub async fn change(from: &Nas, to: &Nas, c: &Copy, days: u32, hour: u32) -> Said<()> {
     let (mut a, mut b) = (open(from).await?, open(to).await?);
     let t = now(&mut b, c).await?.ok_or("This copy is not renewed any more.")?;
-    let o = Order { source: t.source, pool: String::new(), days, hour };
+    let o = Order { source: t.source, pool: String::new(), days, hour, into: None };
     let form = with(snapshots(&o), !t.off);
     match tasks_of(&mut a, &o.source).await?.first() {
         Some(id) => a.call("pool.snapshottask.update", json!([id, form])).await?,
@@ -369,7 +426,7 @@ pub async fn turn(from: Option<&Nas>, to: &Nas, c: &Copy, shared: bool, on: bool
             a.call("pool.snapshottask.update", json!([id, { "enabled": on }])).await?;
         }
         if on && all.is_empty() {
-            let o = Order { source: t.source.clone(), pool: String::new(), days: t.days, hour: t.hour };
+            let o = Order { source: t.source.clone(), pool: String::new(), days: t.days, hour: t.hour, into: None };
             a.call("pool.snapshottask.create", json!([snapshots(&o)])).await?;
         }
         Said::Ok(())
@@ -426,12 +483,7 @@ pub async fn stop(from: Option<&Nas>, to: &Nas, c: &Copy, shared: bool) -> Said<
 pub async fn take(from: Option<&Nas>, to: &Nas, c: &Copy, shared: bool, id: &str) -> Said<String> {
     let mut b = open(to).await?;
     let ask = json!([[["dataset", "=", c.id]], { "limit": 1 }]);
-    let there = match b.rows::<Value>("pool.snapshot.query", ask.clone()).await {
-        // (25.04 has the older name)
-        Err(_) => b.rows::<Value>("zfs.snapshot.query", ask).await?,
-        Ok(all) => all,
-    };
-    if there.is_empty() {
+    if snapshots_of(&mut b, ask).await?.is_empty() {
         return Err("There is no whole copy yet.".into());
     }
     // (never into something that is there)
@@ -491,6 +543,10 @@ mod tests {
     /// The TrueNAS with the files (`first`) or the one for the copy. It writes down what it is told to
     /// change, and refuses `fails`.
     async fn nas(first: bool, fails: &'static str, tasks: Value) -> (Nas, Log) {
+        nas_with(first, fails, tasks, |_| json!([{ "id": "x" }])).await
+    }
+
+    async fn nas_with(first: bool, fails: &'static str, tasks: Value, snaps: impl Fn(&str) -> Value + Send + Sync + 'static) -> (Nas, Log) {
         let log: Log = Arc::default();
         let seen = log.clone();
         let s = server(move |method, p| {
@@ -515,7 +571,7 @@ mod tests {
                 "keychaincredential.query" => json!([]),
                 "replication.list_datasets" => json!(["tank", "tank/photos"]),
                 "pool.snapshottask.query" => json!([{ "id": 21, "dataset": "tank/photos", "naming_schema": SCHEMA }, { "id": 22, "dataset": "tank/photos", "naming_schema": "auto-%Y" }]),
-                "pool.snapshot.query" => json!([{ "id": "x" }]),
+                "pool.snapshot.query" => snaps(p[0][0][2].as_str().unwrap_or_default()),
                 "sharing.smb.query" => json!([]),
                 "pool.snapshot.create" => json!({ "id": "tank/photos@crawlspace-1" }),
                 _ => json!({ "id": 9 }),
@@ -530,7 +586,7 @@ mod tests {
     }
 
     fn order() -> Order {
-        Order { source: "tank/photos".into(), pool: "pool".into(), days: 30, hour: 2 }
+        Order { source: "tank/photos".into(), pool: "pool".into(), days: 30, hour: 2, into: None }
     }
 
     #[tokio::test]
@@ -640,6 +696,55 @@ mod tests {
         let start = std::time::Instant::now();
         assert!(std::process::Command::new("sh").args(["-c", &ends(&name).unwrap()]).status().unwrap().success());
         assert!(nas.is_finished() && start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+    }
+
+    #[tokio::test]
+    async fn goes_on_with_a_copy_that_is_there() {
+        let o = Order { into: Some("pool/backups/127-photos".into()), ..order() };
+        // (what the two have: the names after the @)
+        let serve = |first: &'static str, second: &'static str| async move {
+            let with = |s: &'static str| move |id: &str| json!(s.split(' ').filter(|n| !n.is_empty()).map(|n| json!({ "id": format!("{id}@{n}") })).collect::<Vec<_>>());
+            (nas_with(true, "", json!([]), with(first)).await, nas_with(false, "", json!([]), with(second)).await)
+        };
+        // one that was never through, and one that was
+        for both in [("crawlspace-1", ""), ("crawlspace-1 crawlspace-2", "crawlspace-1")] {
+            let ((a, _), (b, lb)) = serve(both.0, both.1).await;
+            start(&a, &b, &o).await.unwrap();
+            let all = lb.lock().unwrap().clone();
+            let made = all.iter().find(|c| c.0 == "replication.create").unwrap();
+            assert_eq!((&made.1[0]["target_dataset"], &made.1[0]["allow_from_scratch"]), (&json!("pool/backups/127-photos"), &json!(false)));
+            assert!(all.iter().any(|c| c.0 == "replication.run"));
+        }
+        for both in [("auto-1", ""), ("crawlspace-2", "crawlspace-1")] {
+            let ((a, la), (b, lb)) = serve(both.0, both.1).await;
+            assert!(start(&a, &b, &o).await.unwrap_err().contains("can't go on"));
+            assert!(names(&la).is_empty() && names(&lb).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn knows_one_that_was_ended_during_the_first_time() {
+        let look = |snaps: Value, at: Result<&'static str, &'static str>| async move {
+            let b = server(move |m, _| {
+                Ok(match m {
+                    "auth.login_ex" => json!({ "response_type": "SUCCESS" }),
+                    "pool.snapshot.query" => snaps.clone(),
+                    "filesystem.statfs" => match at {
+                        Ok(of) => json!({ "source": of }),
+                        Err(why) => return Err(json!({ "code": -32001, "data": { "reason": why } })),
+                    },
+                    _ => json!("pong"),
+                })
+            })
+            .await;
+            is_unfinished(&mut *open(&b).await.unwrap(), "pool/backups/nas-photos", "/mnt/pool/backups/nas-photos").await
+        };
+        assert!(look(json!([]), Ok("pool/backups")).await);
+        assert!(look(json!([]), Err("[ENOENT] Path not found.")).await);
+        // somebody made it there, or it is whole, or nothing is known
+        assert!(!look(json!([]), Ok("pool/backups/nas-photos")).await);
+        assert!(!look(json!([{ "id": "x" }]), Ok("pool/backups")).await);
+        assert!(!look(json!([]), Err("[EPERM] Not allowed")).await);
     }
 
     #[tokio::test]

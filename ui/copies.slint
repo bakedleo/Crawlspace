@@ -12,6 +12,8 @@ export global Copies {
     in property <string> of-on;
     // of-name are several
     in property <bool> several;
+    // the picked place is a copy that is there already
+    in property <bool> goes-on;
     in property <[string]> places;
     in-out property <int> place;
     // the same Proxmox host has both, or another thing to think about, or ""
@@ -49,6 +51,11 @@ export global Copies {
     callback save();
     callback share(bool);
     callback stop();
+    // ended, but the dataset that it was made from is still there
+    in property <bool> can-again;
+    callback again();
+    // the first copy was never through
+    in property <bool> empty;
     // what it is called once it is used
     in-out property <string> new-name;
     // the pool and the datasets that it can be in
@@ -75,7 +82,7 @@ export component BackUpPage inherits Page {
     message: Copies.message;
     note: Copies.busy ? "Setting it up on both TrueNAS servers…" : "";
     Hint { text: "Each night, another TrueNAS fetches what is new in " + Copies.of-name + ". Nobody can change the copy, and this TrueNAS can't either. Datasets inside of " + (Copies.several ? "them are not in it: pick them, too." : "this one are not in it: back them up on their own pages."); }
-    SettingCard { icon: Ic.storage; title: "Copy To"; description: "In the dataset backups there, under a name that nothing has yet"; control-width: 260px; fill: true; ComboBox { accessible-label: "Copy To"; model: Copies.places; current-index <=> Copies.place; selected => { Copies.picked(); } } }
+    SettingCard { icon: Ic.storage; title: "Copy To"; description: Copies.goes-on ? "It goes on with the copy that is there, so only what is missing is copied" : "In the dataset backups there, under a name that nothing has yet"; control-width: 260px; fill: true; ComboBox { accessible-label: "Copy To"; model: Copies.places; current-index <=> Copies.place; selected => { Copies.picked(); } } }
     Times { }
     if Copies.warning != "": Text { text: Copies.warning; font-size: 12px; color: Look.bad; wrap: word-wrap; }
     Gap { }
@@ -103,7 +110,7 @@ export component CopyPage inherits Page {
         ready: !Copies.stopping;
         act => { Copies.halt(); }
     }
-    if !Copies.running: AskRow { icon: Ic.storage; name: Copies.row.state-text; about: Copies.row.details; action: Copies.renewed && !Copies.off ? "Back Up Now" : ""; label: "Back Up Now"; ready: !Copies.busy && !Copies.running; act => { Copies.now(); } }
+    if !Copies.running: AskRow { icon: Ic.storage; name: Copies.row.state-text; about: Copies.row.details; action: Copies.renewed ? (Copies.off ? "" : "Back Up Now") : Copies.can-again ? "Back Up Again" : ""; label: self.action; ready: !Copies.busy && !Copies.running; act => { if (Copies.renewed) { Copies.now(); } else { Copies.again(); } } }
     if Copies.renewed: SettingCard { icon: Ic.restart; title: "Back Up Each Night"; description: Copies.off ? "Off. The copy and its older versions stay, and it goes on from there when you turn it on" : Copies.running ? "Stop the backup that runs now first, then you can turn it off" : "Turn it off to skip it for a while. Everything stays set up"; control-width: 80px; Follow { label: "Back Up Each Night"; enabled: !Copies.busy && !Copies.running; on: !Copies.off; switched(on) => { Copies.turn(on); } } }
     if Copies.renewed: Times { }
     Gap { }
@@ -116,7 +123,7 @@ export component CopyPage inherits Page {
     AskRow {
         icon: Ic.check;
         name: "Use This Copy";
-        about: Copies.renewed ? "For when " + Copies.host + " is gone. It becomes a dataset like the others, to change and to share. To go back later, back it up to the other TrueNAS and use that copy there" : "It becomes a dataset like the others, to change and to share";
+        about: Copies.empty ? "Not yet: the first copy is not finished, so there are no files in it" : Copies.renewed ? "For when " + Copies.host + " is gone. It becomes a dataset like the others, to change and to share. To go back later, back it up to the other TrueNAS and use that copy there" : "It becomes a dataset like the others, to change and to share";
         action: "Use";
         label: "Use This Copy";
         question: Copies.alive ? Copies.host + " still answers. From now on there would be two, and changes in one are not in the other. Use the copy anyway?" : "Use the copy in place of the first one? It is not renewed any more.";

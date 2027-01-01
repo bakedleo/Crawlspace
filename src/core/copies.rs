@@ -32,6 +32,8 @@ pub struct Copy {
     pub used: u64,
     /// None: it is not renewed any more, and stays as it is.
     pub task: Option<Task>,
+    /// No copy was ever through, so it has no files yet.
+    pub empty: bool,
 }
 
 /// What renews it each night.
@@ -128,18 +130,25 @@ pub fn task(v: &Value) -> Option<(String, Task)> {
     Some((v["target_dataset"].as_str()?.into(), task))
 }
 
+/// It is where copies are.
+pub fn is_inside(id: &str) -> bool {
+    id.split_once('/').is_some_and(|(_, r)| r.starts_with(&format!("{FOLDER}/")))
+}
+
 /// Takes the copies out of the datasets, so that nothing shares them or changes their permissions.
-pub fn split(datasets: &mut Vec<Dataset>, tasks: Vec<(String, Task)>) -> Vec<Copy> {
+/// `unfinished`: those that were ended during the first time. TrueNAS makes a copy read-only only
+/// when it is through, so they look like any other dataset.
+pub fn split(datasets: &mut Vec<Dataset>, tasks: Vec<(String, Task)>, unfinished: &[String]) -> Vec<Copy> {
     let mut all: Vec<Copy> = tasks.into_iter().map(|(id, t)| Copy { id, task: Some(t), ..Default::default() }).collect();
-    let inside = |id: &str| id.split_once('/').is_some_and(|(_, r)| r.starts_with(&format!("{FOLDER}/")));
     datasets.retain(|d| {
         if let Some(c) = all.iter_mut().find(|c| c.id == d.id) {
             c.path = d.path.clone();
             c.used = d.used;
             return false;
         }
-        if d.read_only && inside(&d.id) {
-            all.push(Copy { id: d.id.clone(), path: d.path.clone(), used: d.used, task: None });
+        let empty = unfinished.contains(&d.id);
+        if empty || d.read_only && is_inside(&d.id) {
+            all.push(Copy { id: d.id.clone(), path: d.path.clone(), used: d.used, task: None, empty });
             return false;
         }
         true
@@ -155,11 +164,15 @@ pub fn split(datasets: &mut Vec<Dataset>, tasks: Vec<(String, Task)>) -> Vec<Cop
 
 /// The name for a new copy that nothing has yet: never into something that is there.
 pub fn target(taken: &[String], pool: &str, host: &str, source: &str) -> String {
-    let short = host.split('.').next().unwrap_or(host).to_lowercase();
-    let rest = source.split_once('/').map_or(source, |(_, r)| r).replace('/', "-");
-    let first = format!("{pool}/{FOLDER}/{short}-{rest}");
+    let first = first_name(pool, host, source);
     let free = |n: &String| !taken.iter().any(|t| t.eq_ignore_ascii_case(n));
     std::iter::once(first.clone()).chain((2..).map(|i| format!("{first}-{i}"))).find(free).unwrap_or(first)
+}
+
+fn first_name(pool: &str, host: &str, source: &str) -> String {
+    let short = host.split('.').next().unwrap_or(host).to_lowercase();
+    let rest = source.split_once('/').map_or(source, |(_, r)| r).replace('/', "-");
+    format!("{pool}/{FOLDER}/{short}-{rest}")
 }
 
 /// Where a copy goes once it is used in place of the first one: beside the other datasets of its
@@ -194,6 +207,12 @@ impl Copy {
         }
     }
 
+    /// It is not renewed any more, and by its name it was made from this dataset.
+    pub fn is_left_from(&self, host: &str, source: &str) -> bool {
+        let first = first_name(self.id.split('/').next().unwrap_or_default(), host, source);
+        self.task.is_none() && self.id.strip_prefix(&first).is_some_and(|r| r.is_empty() || r.strip_prefix('-').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+    }
+
     /// The dataset with this name in the pool of the copy.
     pub fn at(&self, name: &str) -> String {
         format!("{}/{name}", self.id.split('/').next().unwrap_or_default())
@@ -205,6 +224,9 @@ impl Copy {
 
     /// The dot, the word beside it, and a line about it.
     pub fn about(&self, now: DateTime<Local>) -> (Went, &'static str, String) {
+        if self.task.is_none() && self.empty {
+            return (Went::Off, "Not finished", format!("{}, {}. The first copy was ended before it was through", self.id, size(self.used)));
+        }
         let Some(t) = &self.task else { return (Went::Off, "Not renewed", format!("{}, {}. An older copy that stays as it is", self.id, size(self.used))) };
         let of = format!("Copy of {} on {}", t.source, t.host);
         let when = t.at.map(|at| when(at, now)).unwrap_or_default();
@@ -258,11 +280,21 @@ pub struct Place {
     pub nas: String,
     pub pool: String,
     pub free: u64,
+    /// A copy that is there already, to go on with, and how much it has.
+    pub into: Option<(String, u64)>,
 }
 
-pub fn places<'a>(all: impl Iterator<Item = (&'a String, &'a Reading)>, but: &str) -> Vec<Place> {
-    let mut out: Vec<Place> = all.filter(|(a, _)| a.as_str() != but).flat_map(|(a, r)| r.pools.iter().map(|p| Place { nas: a.clone(), pool: p.clone(), free: r.space.iter().find(|s| s.name == *p).map_or(0, |s| s.total.saturating_sub(s.used)) })).collect();
-    out.sort_by_key(|p| std::cmp::Reverse(p.free));
+/// `of`: the host and the dataset, for a single one. What is left of an earlier copy of it comes first.
+pub fn places<'a>(all: impl Iterator<Item = (&'a String, &'a Reading)>, but: &str, of: Option<(&str, &str)>) -> Vec<Place> {
+    let mut out: Vec<Place> = vec![];
+    for (a, r) in all.filter(|(a, _)| a.as_str() != but) {
+        for p in &r.pools {
+            let free = r.space.iter().find(|s| s.name == *p).map_or(0, |s| s.total.saturating_sub(s.used));
+            let left = r.copies.iter().filter(|c| c.id.split('/').next() == Some(p) && of.is_some_and(|(host, source)| c.is_left_from(host, source)));
+            out.extend(left.map(|c| Some((c.id.clone(), c.used))).chain([None]).map(|into| Place { nas: a.clone(), pool: p.clone(), free, into }));
+        }
+    }
+    out.sort_by_key(|p| (p.into.is_none(), std::cmp::Reverse(p.free)));
     out
 }
 
@@ -294,12 +326,15 @@ mod tests {
     fn copies_are_no_datasets() {
         let d = |id: &str, read_only| Dataset { id: id.into(), path: format!("/mnt/{id}"), read_only, ..Default::default() };
         let mut all = vec![d("pool/backups", false), d("pool/backups/nas-old", true), d("pool/backups/nas-photos", true), d("pool/music", false), d("pool/x", true)];
-        let copies = split(&mut all, [row(json!({ "state": "PENDING" })), json!({ "name": "Other", "direction": "PULL" })].iter().filter_map(task).collect());
+        let copies = split(&mut all, [row(json!({ "state": "PENDING" })), json!({ "name": "Other", "direction": "PULL" })].iter().filter_map(task).collect(), &[]);
         assert_eq!(all.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["pool/music", "pool/x"]);
         assert_eq!(copies.iter().map(|c| (c.name(), c.task.is_some())).collect::<Vec<_>>(), [("nas-old", false), ("nas-photos", true)]);
         // one that is used now can be written to: it is a dataset like the others
         let mut all = vec![d("pool/backups", false), d("pool/backups/nas-photos", false)];
-        assert!(split(&mut all, vec![]).is_empty() && all.len() == 2);
+        assert!(split(&mut all, vec![], &[]).is_empty() && all.len() == 2);
+        // one that was ended during the first time looks the same, and is still a copy
+        let left = split(&mut all, vec![], &["pool/backups/nas-photos".to_string()]);
+        assert!(all.is_empty() && left[0].empty && left[0].is_left_from("nas", "tank/photos") && left[0].about(Local::now()).1 == "Not finished");
     }
 
     #[test]
@@ -308,6 +343,18 @@ mod tests {
         assert_eq!(target(&taken, "pool", "nas.lan", "tank/photos"), "pool/backups/nas-photos-3");
         assert_eq!(target(&[], "pool", "nas.lan", "tank/family/photos"), "pool/backups/nas-family-photos");
         assert!(no_room(100 << 30, 104 << 30).is_some() && no_room(100 << 30, 106 << 30).is_none());
+    }
+
+    #[test]
+    fn what_is_left_of_a_copy_comes_first() {
+        let c = |id: &str, task: bool| Copy { id: format!("pool/backups/{id}"), used: 7, task: task.then(Task::default), ..Default::default() };
+        let is = |id: &str| c(id, false).is_left_from("NAS.lan", "tank/photos");
+        assert!(is("nas-photos") && is("nas-photos-2") && !is("nas-photos-old") && !is("nas-photos-") && !is("nas-photos2") && !c("nas-photos", true).is_left_from("nas.lan", "tank/photos"));
+        let r = Reading { pools: vec!["big".into(), "pool".into()], copies: vec![c("nas-photos", false), c("nas-music", false)], ..Default::default() };
+        let all = [("a".to_string(), Reading::default()), ("b".to_string(), r)];
+        let found = |of| places(all.iter().map(|(a, r)| (a, r)), "a", of).into_iter().map(|p| (p.pool, p.into)).collect::<Vec<_>>();
+        assert_eq!(found(Some(("nas.lan", "tank/photos"))), [("pool".to_string(), Some(("pool/backups/nas-photos".to_string(), 7))), ("big".into(), None), ("pool".into(), None)]);
+        assert_eq!(found(None).len(), 2);
     }
 
     #[test]

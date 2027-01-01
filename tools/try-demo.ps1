@@ -315,6 +315,18 @@ try {
     Shot "12-backups-off"
     Press "Back Up Each Night"
     [void](Find "Back Up Now" 40)
+    Press "Stop Backing Up"
+    Press "Stop"
+    [void](Find "Running Now" 40)
+    Press "OK"
+    Press "Open truenas-archive"
+    Press "Back Up Again"
+    [void](Find "Back Up archive" 40)
+    Shot "12-backups-again"
+    Press "Start the Backup"
+    [void](Find "Stop archive" 40)
+    Press "OK"
+    Press "Open archive"
     Press "Back"
     Press "OK"
     Press "Open media-server"

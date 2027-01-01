@@ -679,7 +679,17 @@ impl Session {
         datasets.sort_by(|a, b| a.id.cmp(&b.id));
         datasets.dedup_by(|a, b| a.id == b.id);
         let tasks = self.rows::<Value>("replication.query", json!([])).await.unwrap_or_default();
-        let copies = crate::core::copies::split(&mut datasets, tasks.iter().filter_map(crate::core::copies::task).collect());
+        let tasks: Vec<_> = tasks.iter().filter_map(crate::core::copies::task).collect();
+        let mut unfinished = vec![];
+        for d in datasets.iter().filter(|d| crate::core::copies::is_inside(&d.id) && !d.read_only && !d.locked && !tasks.iter().any(|(id, _)| *id == d.id)) {
+            if super::copies::is_unfinished(self, &d.id, &d.path).await {
+                unfinished.push(d.id.clone());
+            }
+        }
+        let mut copies = crate::core::copies::split(&mut datasets, tasks, &unfinished);
+        for c in copies.iter_mut().filter(|c| !c.empty && !c.task.as_ref().is_some_and(|t| t.whole)) {
+            c.empty = super::copies::has_none(self, &c.id).await;
+        }
         let smb = self.rows::<Smb>("sharing.smb.query", json!([])).await?;
         let nfs = self.rows::<Nfs>("sharing.nfs.query", json!([])).await?;
         let on = self.rows::<Row>("service.query", json!([])).await?.into_iter().filter(|s| s.state == "RUNNING").map(|s| s.service).collect();

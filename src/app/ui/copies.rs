@@ -24,6 +24,8 @@ pub enum Click {
     /// On or off for a while.
     Turn(bool),
     Stop,
+    /// The opened one is not renewed any more: the page that lets it go on.
+    Again,
     Use,
     Close,
 }
@@ -39,6 +41,7 @@ pub fn wire(w: &MainWindow) {
     g.on_save(move || send(Click::Save));
     g.on_turn(move |on| send(Click::Turn(on)));
     g.on_share(move |on| send(Click::Share(on)));
+    g.on_again(move || send(Click::Again));
     g.on_stop(move || send(Click::Stop));
     g.on_use(move || send(Click::Use));
     g.on_close(move || send(Click::Close));
@@ -77,7 +80,16 @@ impl App {
     }
 
     fn places(&self, address: &str) -> Vec<Place> {
-        copy::places(self.nas.readings(), address)
+        let of = match self.nas.backing.as_slice() {
+            [id] => Some((host_of(address), id.as_str())),
+            _ => None,
+        };
+        copy::places(self.nas.readings(), address, of)
+    }
+
+    /// The TrueNAS and the dataset that a copy was made from, if it is not renewed any more.
+    fn left_from(&self, on: &str, c: &Copy) -> Option<(String, String)> {
+        self.nas.readings().filter(|(a, _)| *a != on).find_map(|(a, r)| Some((a.clone(), r.datasets.iter().find(|d| c.is_left_from(host_of(a), &d.id))?.id.clone()))).filter(|(a, id)| self.copy_of(a, id).is_none())
     }
 
     /// The TrueNAS and the copy that are open.
@@ -126,7 +138,8 @@ impl App {
                 return g.set_message("No other TrueNAS answers now. The Connections page says why.".into());
             };
             // (a message about what failed stays until something else is picked)
-            if let Some(why) = copy::no_room(used, p.free) {
+            g.set_goes_on(p.into.is_some());
+            if let Some(why) = copy::no_room(u64::saturating_sub(used, p.into.as_ref().map_or(0, |i| i.1)), p.free) {
                 g.set_message(why.into());
             }
             let same = self.together(on, &p.nas).map(|h| format!("Both TrueNAS servers are virtual machines on {h}. This copy helps when a file or a pool is lost, but not when that host is."));
@@ -144,7 +157,9 @@ impl App {
         };
         g.set_row(view::copy_row(&on, &c));
         g.set_renewed(c.task.is_some());
-        g.set_there(!c.path.is_empty());
+        g.set_there(!c.path.is_empty() && !c.empty);
+        g.set_empty(c.empty);
+        g.set_can_again(self.left_from(&on, &c).is_some());
         if let Some(t) = &c.task {
             g.set_host(t.host.as_str().into());
             g.set_running(t.went == Went::Running);
@@ -214,7 +229,11 @@ impl App {
                 if let Some(key) = self.copy_of(&nas, &first).filter(|_| ids.len() == 1).map(|(on, c)| format!("{on}/{}", c.id)) {
                     return self.open_copy(key);
                 }
-                let names = self.places(&nas).into_iter().map(|p| format!("{}: {}, {} free", p.nas, p.pool, machines::size(p.free)));
+                self.nas.backing = ids.clone();
+                let names = self.places(&nas).into_iter().map(|p| match p.into {
+                    Some((id, used)) => format!("{}: {id}, {} there", p.nas, machines::size(used)),
+                    None => format!("{}: {}, {} free", p.nas, p.pool, machines::size(p.free)),
+                });
                 g.set_places(view::strings(names));
                 g.set_place(0);
                 g.set_hour(2);
@@ -225,7 +244,17 @@ impl App {
                 g.set_of_on(host_of(&nas).into());
                 g.set_of(format!("{nas}/{first}").into());
                 g.set_several(ids.len() > 1);
-                self.nas.backing = ids;
+                self.show_copy();
+            }
+            Click::Again => {
+                let Some((on, c)) = self.opened() else { return };
+                let Some((nas, id)) = self.left_from(&on, &c) else { return };
+                g.set_opened(SharedString::new());
+                self.on_copy_click(Click::BackUp(nas.clone(), vec![id]));
+                let at = self.places(&nas).iter().position(|p| p.nas == on && p.into.as_ref().is_some_and(|i| i.0 == c.id));
+                if let Some(w) = &self.main {
+                    w.global::<Copies>().set_place(at.unwrap_or(0) as i32);
+                }
                 self.show_copy();
             }
             Click::Picked => {
@@ -243,13 +272,16 @@ impl App {
                 let Some(p) = self.places(on).into_iter().nth(g.get_place().max(0) as usize) else { return };
                 let ids = self.nas.backing.clone();
                 let names = crawlspace::core::accounts::listed(&names_of(&ids));
-                let text = format!("{names} {} being copied to {} now, and each night at {hour:02}:00 from now on. The first time takes a while.", if ids.len() == 1 { "is" } else { "are" }, p.nas);
-                let pool = p.pool;
+                let text = format!("{names} {} being copied to {} now, and each night at {hour:02}:00 from now on. {}", if ids.len() == 1 { "is" } else { "are" }, p.nas, if p.into.is_some() { "It goes on with what is there." } else { "The first time takes a while." });
+                let (pool, into) = (p.pool, p.into.map(|i| i.0));
+                // (of several, each that has a copy there goes on with it)
+                let left = |id: &String| self.nas.list.get(&p.nas).and_then(|o| o.reading.as_ref()).and_then(|r| r.copies.iter().find(|c| c.id.split('/').next() == Some(pool.as_str()) && c.is_left_from(host_of(on), id))).map(|c| c.id.clone());
+                let into: Vec<Option<String>> = if ids.len() == 1 { vec![into] } else { ids.iter().map(left).collect() };
                 self.two(Some(on.to_string()), p.nas, text, true, move |a, b| Box::pin(async move {
                     let a = a.as_ref().ok_or("The TrueNAS is not connected.")?;
                     let mut done: Vec<String> = vec![];
-                    for (id, name) in ids.iter().zip(names_of(&ids)) {
-                        let o = work::Order { source: id.clone(), pool: pool.clone(), days, hour };
+                    for ((id, name), into) in ids.iter().zip(names_of(&ids)).zip(into) {
+                        let o = work::Order { source: id.clone(), pool: pool.clone(), days, hour, into };
                         if let Err(why) = work::start(a, &b, &o).await {
                             return Err(if ids.len() == 1 { why } else if done.is_empty() { format!("{name}: {why} The others were not started.") } else { format!("{name}: {why} Started before that: {}.", crawlspace::core::accounts::listed(&done)) });
                         }
@@ -382,9 +414,15 @@ impl App {
         let r2: &mut Reading = &mut r;
         for id in if of.is_empty() { vec![] } else { self.nas.backing.clone() } {
             let (Some((on, _)), Some(from), id) = (of.split_once('/'), &from, id.as_str()) else { break };
+            let task = Task { id: 9, source: id.into(), host: host_of(from).into(), days, hour, went: Went::Running, ..Default::default() };
+            let into = self.places(on).into_iter().nth(g.get_place().max(0) as usize).and_then(|p| p.into);
+            if let Some(c) = into.and_then(|(id, _)| r2.copies.iter_mut().find(|c| c.id == id)) {
+                c.task = Some(task);
+                continue;
+            }
             let used = self.nas.list.get(on).and_then(|o| o.reading.as_ref()).and_then(|r| r.datasets.iter().find(|d| d.id == id)).map_or(0, |d| d.used);
             let name = copy::target(&[], r2.pools.first().map_or("tank", String::as_str), host_of(from), id);
-            r2.copies.push(Copy { path: format!("/mnt/{name}"), id: name, used, task: Some(Task { id: 9, source: id.into(), host: host_of(from).into(), days, hour, went: Went::Running, ..Default::default() }) });
+            r2.copies.push(Copy { path: format!("/mnt/{name}"), id: name, used, task: Some(task), ..Default::default() });
         }
         if let Some(i) = r2.copies.iter().position(|c| Some(&c.id) == opened.as_ref()) {
             if text.contains("like the others") {

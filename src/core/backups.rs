@@ -577,7 +577,7 @@ mod tests {
     }
 
     fn copy(went: Went, percent: Option<u8>) -> Copy {
-        Copy { id: "pool/backups/nas-photos".into(), path: "/mnt/x".into(), used: 5 << 30, task: Some(Task { id: 1, source: "tank/photos".into(), host: "nas.lan".into(), days: 30, hour: 2, went, at: Some(Local::now().timestamp_millis()), whole: true, moved: Moved { percent, sent: 12 << 30, total: 48 << 30 }, ..Default::default() }) }
+        Copy { id: "pool/backups/nas-photos".into(), path: "/mnt/x".into(), used: 5 << 30, task: Some(Task { id: 1, source: "tank/photos".into(), host: "nas.lan".into(), days: 30, hour: 2, went, at: Some(Local::now().timestamp_millis()), whole: true, moved: Moved { percent, sent: 12 << 30, total: 48 << 30 }, ..Default::default() }), ..Default::default() }
     }
 
     fn line<'a>(s: &'a Sheet, key: &str) -> &'a Line {

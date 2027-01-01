@@ -88,7 +88,7 @@ fn write_png(path: &Path, w: u32, h: u32, px: &[Rgb8Pixel]) {
 fn copies(w: &MainWindow, name: &str) {
     use crawlspace::core::copies::{Copy, Task, Went};
     let at = |hours: i64| Some(chrono::Local::now().timestamp_millis() - hours * 3_600_000);
-    let one = |id: &str, gb: u64, task| Copy { id: format!("tank/backups/truenas-{id}"), path: format!("/mnt/tank/backups/truenas-{id}"), used: gb << 30, task };
+    let one = |id: &str, gb: u64, task| Copy { id: format!("tank/backups/truenas-{id}"), path: format!("/mnt/tank/backups/truenas-{id}"), used: gb << 30, task, empty: false };
     let task = |id: &str, went, why: &str| Some(Task { source: format!("tank/{id}"), host: "truenas.home.arpa".into(), days: 30, hour: 2, went, at: at(1), why: why.into(), whole: true, ..Default::default() });
     let photos = one("photos", 640, task("photos", Went::Good, ""));
     let running = || task("photos", Went::Running, "").map(|t| Task { moved: crawlspace::core::copies::Moved { percent: Some(37), sent: 18 << 30, total: 48 << 30 }, ..t });
@@ -107,6 +107,15 @@ fn copies(w: &MainWindow, name: &str) {
             c.set_of_on("truenas.home.arpa".into());
             c.set_places(view::strings(["truenas-2.home.arpa: tank, 1.4 TB free"].into_iter()));
             c.set_warning("Both TrueNAS servers are virtual machines on pve. This copy helps when a file or a pool is lost, but not when that host is.".into());
+        }
+        "backups-ended" => {
+            let photos = Copy { empty: true, ..one("photos", 310, None) };
+            c.set_opened("truenas-2.home.arpa/tank/backups/truenas-photos".into());
+            c.set_row(view::copy_row("truenas-2.home.arpa", &photos));
+            c.set_empty(true);
+            c.set_can_again(true);
+            c.set_new_name("photos".into());
+            c.set_parents(view::strings(["tank"].into_iter()));
         }
         "shares-copy" | "backups-copy" => {
             let photos = if name == "backups-copy" { one("photos", 640, running()) } else { photos };
@@ -152,7 +161,7 @@ fn sheets(w: &MainWindow, hosts: &[crawlspace::core::machines::Host], name: &str
             use crawlspace::core::backups::{self as b, Host};
             use crawlspace::core::copies::{Copy, Moved, Task, Went};
             let at = Some(chrono::Local::now().timestamp_millis() - 7 * 3_600_000);
-            let copy = |id: &str, gb: u64, went, moved| Copy { id: format!("tank/backups/truenas-{id}"), path: "/mnt/x".into(), used: gb << 30, task: Some(Task { source: format!("tank/{id}"), host: "truenas.home.arpa".into(), days: 30, hour: 2, went, at, whole: true, moved, ..Default::default() }) };
+            let copy = |id: &str, gb: u64, went, moved| Copy { id: format!("tank/backups/truenas-{id}"), path: "/mnt/x".into(), used: gb << 30, task: Some(Task { source: format!("tank/{id}"), host: "truenas.home.arpa".into(), days: 30, hour: 2, went, at, whole: true, moved, ..Default::default() }), empty: false };
             let (one, two) = (copy("archive", 1434, Went::Good, Moved::default()), copy("photos", 640, Went::Running, Moved { percent: Some(37), sent: 18 << 30, total: 48 << 30 }));
             let other = b::demo("basement", chrono::Utc::now().timestamp());
             let all = [Host { id: "attic", name: "Attic", machines: &hosts[0].reading.machines, board: Some(Ok(&board)) }, Host { id: "basement", name: "Basement", machines: &hosts[1].reading.machines, board: Some(Ok(&other)) }];
@@ -718,6 +727,7 @@ fn main() {
             ("backups", 12, &hosts, "", 0, 1040, 1130),
             ("backups-small", 12, &hosts, "", 0, 780, 520),
             ("backups-copy", 12, &hosts, "", 0, 1040, 760),
+            ("backups-ended", 12, &hosts, "", 0, 1040, 760),
             ("backups-add", 12, &hosts, "", 0, 1040, 600),
             ("backups-machine", 12, &hosts, "", 0, 1040, 900),
             ("people", 8, &hosts, "", 0, 1040, 900),
