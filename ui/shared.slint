@@ -169,6 +169,7 @@ export global Ic {
     out property <string> person: "\u{E77B}"; out property <string> stop: "\u{E71A}"; out property <string> close: "\u{E711}";
     out property <string> max: "\u{E922}"; out property <string> min: "\u{E921}"; out property <string> resize: "\u{E740}";
     out property <string> tag: "\u{E8EC}"; out property <string> link: "\u{E71B}"; out property <string> lock: "\u{E72E}"; out property <string> wrench: "\u{E90F}";
+    out property <string> apps: "\u{E71D}";
     out property <string> check: "\u{E73E}"; out property <string> back: "\u{E72B}"; out property <string> next: "\u{E76C}"; out property <string> bin: "\u{E74D}"; out property <string> people: "\u{E716}";
     out property <string> home: "\u{E80F}"; out property <string> warning: "\u{E7BA}"; out property <string> chip: "\u{E950}"; out property <string> clock: "\u{E823}"; out property <string> file: "\u{E8A5}";
     // the symbol for a kind of WhoRow
@@ -303,7 +304,9 @@ export component AskRow inherits RowCard {
     in property <string> question;
     // what the button says then
     in property <string> yes: root.action;
-    in property <string> label: root.action + " " + root.name;
+    // its name for a screen reader, when the same one can be in the list twice
+    in property <string> spoken: root.name;
+    in property <string> label: root.action + " " + root.spoken;
     in property <bool> ready: true;
     // it is the main button of the page
     in property <bool> first;
@@ -329,7 +332,7 @@ export component AskRow inherits RowCard {
         }
     } }
     if root.asking: Mid { Button { text: "Cancel"; clicked => { root.asking = false; } } }
-    if root.other != "" && !root.asking: Mid { Button { text: root.other; accessible-label: root.other + " " + root.name; enabled: root.ready; clicked => { root.other-act(); } } }
+    if root.other != "" && !root.asking: Mid { Button { text: root.other; accessible-label: root.other + " " + root.spoken; enabled: root.ready; clicked => { root.other-act(); } } }
 }
 
 // The last card of a page: what it is about goes. action: "Delete" when it is really gone, "Remove"

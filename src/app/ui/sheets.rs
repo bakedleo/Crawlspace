@@ -468,6 +468,7 @@ impl App {
         let Some(w) = &self.main else { return String::new() };
         match w.get_page() {
             10 => "Overview".into(),
+            11 => "Apps".into(),
             7 if self.nas.is_open() => w.global::<Shares>().get_title().into(),
             7 => "Shares".into(),
             _ => match self.opened_machine() {

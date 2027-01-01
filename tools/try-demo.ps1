@@ -138,6 +138,22 @@ try {
   Start-Sleep 3
   Shot "1-start"
   # the pages of 0.9.0, each from the menu, so that one that fails does not hide the others
+  Part "apps" {
+    Press "Apps"
+    [void](Find "Stop jellyfin on media-server" 40)
+    Shot "3-apps"
+    Press "Stop jellyfin on media-server"
+    [void](Find "Start jellyfin on media-server" 40)
+    Shot "3-apps-stopped"
+    Press "Start jellyfin on media-server"
+    [void](Find "Stop jellyfin on media-server" 40)
+    Press "Restart jellyfin on media-server"
+    [void](Find "Restart jellyfin on media-server" 40)
+    Press "Open jellyfin"
+    [void](Find "Log" 40)
+    Press "Back"
+    [void](Find "Stop jellyfin on media-server")
+  }
   Part "overview" {
     Press "Overview"
     [void](Find "Needs a Look" 60)

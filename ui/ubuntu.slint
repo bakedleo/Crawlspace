@@ -170,7 +170,7 @@ export component UbuntuPart inherits VerticalLayout {
     }
     if root.r.checked: RowCard { icon: Ic.gear; title: "Standard Setup"; sub: root.r.about-setup; opens: root.r.differences.length > 0; open => { Servers.inside = 20; } }
     if root.r.doing == "" && root.r.last != "": RowCard { icon: Ic.check; title: root.r.last; sub: root.r.last-about; opens: true; open => { Servers.inside = 4; } }
-    if root.r.checked && root.r.apps-known: AppList { host: root.r.host; vmid: root.r.vmid; ready: !root.r.busy; apps: root.r.apps; }
+    if root.r.checked && root.r.apps-known: AppList { host: root.r.host; vmid: root.r.vmid; apps: root.r.apps; }
     if root.r.checked: Gap { }
     if root.r.checked: Heading { text: "Shares"; hint: "Mounted now and at each start"; add: "Add"; label: "Mount a Share"; ready: !root.r.busy; act => { Servers.open-mount(root.r.host, root.r.vmid); } }
     if root.r.checked: VerticalLayout {

@@ -1,9 +1,14 @@
-// What runs on a server that Ubuntu did not bring, on the page of that server.
+// What runs on the servers that Ubuntu did not bring: on the page of its server, and of all of them on
+// a page of the menu.
 import { Button } from "std-widgets.slint";
-import { Ic, Gap, Mid, AskRow, EmptyCard, Heading } from "shared.slint";
+import { Look, Ic, Gap, Mid, AskRow, EmptyCard, Heading } from "shared.slint";
 
 // first, second: what its buttons do, "Start", "Restart", "Stop" or ""
-export struct AppRow { id: string, container: bool, name: string, about: string, state: int, state-text: string, first: string, second: string, web: bool }
+export struct AppRow { id: string, container: bool, name: string, about: string, state: int, state-text: string, first: string, second: string, web: bool, ready: bool,
+    // where it runs: user@host, the name of the server, and the connection with its number
+    at: string, on: string, host: string, vmid: int }
+// A server that did not say which apps it has. key: for its page
+export struct AwayRow { key: string, name: string, about: string, bad: bool }
 
 export global Apps {
     // the server, whether it is a container, its id, and what a button said
@@ -12,12 +17,44 @@ export global Apps {
     // its page, and its web page
     callback open(string, int, bool, string);
     callback web(string, int, bool, string);
+    // the apps of all servers, as far as the search finds them, and the servers without an answer
+    in property <[AppRow]> all;
+    in property <[AwayRow]> away;
+    in property <bool> any;
+    in property <int> state;
+    in property <string> state-text;
+    in-out property <string> find;
+    callback searched();
+    callback look-all();
+    callback machine(string);
+}
+
+export component AppCard inherits AskRow {
+    in property <AppRow> a;
+    // it is in the list of all servers
+    in property <bool> all;
+    spoken: root.all ? root.a.name + " on " + root.a.on : root.a.name;
+    icon: root.a.container ? Ic.storage : Ic.desktop;
+    name: root.a.name;
+    about: root.a.about;
+    state: root.a.state;
+    state-text: root.a.state-text;
+    // (in a small window its name needs the room, and its web page is a button on its page, too)
+    property <bool> small: Look.window-width < 900px;
+    buttons: root.small ? 150px : 236px;
+    opens: true;
+    open => { Apps.open(root.a.host, root.a.vmid, root.a.container, root.a.id); }
+    action: root.a.first;
+    ready: root.a.ready;
+    act => { Apps.act(root.a.host, root.a.vmid, root.a.container, root.a.id, root.a.first); }
+    other: root.a.second;
+    other-act => { Apps.act(root.a.host, root.a.vmid, root.a.container, root.a.id, root.a.second); }
+    if root.a.web && !root.small: Mid { Button { text: "Open"; accessible-label: "Open the Web Page of " + root.spoken; clicked => { Apps.web(root.a.host, root.a.vmid, root.a.container, root.a.id); } } }
 }
 
 export component AppList inherits VerticalLayout {
     in property <string> host;
     in property <int> vmid;
-    in property <bool> ready;
     in property <[AppRow]> apps;
     spacing: 6px;
     init => { Apps.look(root.host, root.vmid); }
@@ -26,20 +63,5 @@ export component AppList inherits VerticalLayout {
     Gap { }
     Heading { text: "Apps"; hint: "What was installed on it, and its Docker containers. What comes with Ubuntu is left out"; }
     if root.apps.length == 0: EmptyCard { icon: Ic.desktop; title: "No Apps Yet"; sub: "Installed programs that run all the time and Docker containers appear here by themselves"; }
-    for a in root.apps: AskRow {
-        icon: a.container ? Ic.storage : Ic.desktop;
-        name: a.name;
-        about: a.about;
-        state: a.state;
-        state-text: a.state-text;
-        buttons: 236px;
-        opens: true;
-        open => { Apps.open(root.host, root.vmid, a.container, a.id); }
-        action: a.first;
-        ready: root.ready;
-        act => { Apps.act(root.host, root.vmid, a.container, a.id, a.first); }
-        other: a.second;
-        other-act => { Apps.act(root.host, root.vmid, a.container, a.id, a.second); }
-        if a.web: Mid { Button { text: "Open"; accessible-label: "Open the Web Page of " + a.name; clicked => { Apps.web(root.host, root.vmid, a.container, a.id); } } }
-    }
+    for a in root.apps: AppCard { a: a; }
 }

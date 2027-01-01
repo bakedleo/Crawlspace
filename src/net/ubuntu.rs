@@ -542,7 +542,8 @@ pub fn demo(target: &str, setup: &Setup) -> Report {
         r.drives = vec![Space { name: "/".into(), used: 24 << 30, total: 60 << 30 }];
     } else {
         (r.updates, r.security, r.restart) = (Some(0), 0, target.contains("web"));
-        r.apps = Some(vec![]);
+        let kuma = App { id: "uptime-kuma".into(), about: "louislam/uptime-kuma:2".into(), group: String::new(), ports: vec![3001], ..made_up_apps().remove(2) };
+        r.apps = Some(if target.contains("web") { vec![kuma] } else { vec![] });
         r.drives = vec![Space { name: "/".into(), used: if target.contains("web") { 29 << 30 } else { 9 << 30 }, total: 32 << 30 }];
     }
     r

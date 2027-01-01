@@ -101,6 +101,16 @@ impl Power {
         [Power::Start, Power::Stop, Power::Restart, Power::Install].into_iter().find(|p| p.word() == word)
     }
 
+    /// The state of an app meanwhile.
+    pub const fn now(self) -> &'static str {
+        match self {
+            Power::Start => "Starting…",
+            Power::Stop => "Stopping…",
+            Power::Restart => "Restarting…",
+            Power::Install => "Installing…",
+        }
+    }
+
     pub fn busy(self, name: &str) -> String {
         match self {
             Power::Start => format!("Starting {name}…"),
@@ -144,17 +154,23 @@ impl App {
                 }
             }
         }
-        match self.state {
-            State::Failed if !self.why.is_empty() => parts.push(format!("It ended with: {}", self.why)),
-            State::Failed => parts.push("It ended with an error".into()),
-            State::On if self.sick => parts.push("Its own health check fails".into()),
-            _ if self.vanishes => parts.push("Docker removes it when it stops, so it can only be restarted".into()),
-            State::On if !self.boot => parts.push("Does not start with the server".into()),
-            State::Off if self.boot => parts.push("Starts again when the server restarts".into()),
-            State::Off => parts.push("Stays off when the server restarts".into()),
-            _ => {}
-        }
+        parts.push(self.note());
         parts.iter().map(|p| p.trim().trim_end_matches('.')).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(". ")
+    }
+
+    /// What to know about its state, or "".
+    pub fn note(&self) -> String {
+        match self.state {
+            State::Lost => self.why.clone(),
+            State::Failed if !self.why.is_empty() => format!("It ended with: {}", self.why),
+            State::Failed => "It ended with an error".into(),
+            State::On if self.sick => "Its own health check fails".into(),
+            _ if self.vanishes => "Docker removes it when it stops, so it can only be restarted".into(),
+            State::On if !self.boot => "Does not start with the server".into(),
+            State::Off if self.boot => "Starts again when the server restarts".into(),
+            State::Off => "Stays off when the server restarts".into(),
+            _ => String::new(),
+        }
     }
 
     pub fn powers(&self) -> &'static [Power] {

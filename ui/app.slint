@@ -2,7 +2,8 @@
 import { Button, ComboBox, LineEdit, Switch, Palette } from "std-widgets.slint";
 import { Look, Icon, Ic, NavItem, Hint, PageTitle, SectionTitle, SettingCard, CreditCard, Card, StatusDot, Page, Gap, Mid, State, RowCard, EmptyCard, Heading, Nav } from "shared.slint";
 import { Machines, MachinesPage, PanelWindow } from "machines.slint";
-export { Apps, AppRow } from "apps.slint";
+import { AppsPage } from "allapps.slint";
+export { Apps, AppRow, AwayRow } from "apps.slint";
 import { SetupPage, AddServer, OldShares, Servers } from "ubuntu.slint";
 export { Servers, ServerRow, ShareRow, SourceRow, DifferenceRow, OldRow, MovedRow } from "ubuntu.slint";
 import { Shares, SharesPage, NasRow, DatasetRow, ChangeRow, FoundRow } from "shares.slint";
@@ -227,7 +228,7 @@ export component MainWindow inherits Window {
     min-width: 780px;
     min-height: 480px;
     background: Look.page;
-    // 10 overview, 0 machines, 2 connections, 3 general, 4 appearance, 5 about, 7 shares, 8 users and groups, 9 updates
+    // 10 overview, 0 machines, 11 apps, 2 connections, 3 general, 4 appearance, 5 about, 7 shares, 8 users and groups, 9 updates
     in-out property <int> page <=> Nav.page;
     in property <bool> demo;
     property <int> going <=> Nav.going;
@@ -393,6 +394,7 @@ export component MainWindow inherits Window {
                 }
                 NavItem { icon: Ic.home; text: "Overview"; selected: root.page == 10; clicked => { root.visit(10); } }
                 NavItem { icon: Ic.desktop; text: "Machines"; selected: root.page == 0; clicked => { root.visit(0); } }
+                NavItem { icon: Ic.apps; text: "Apps"; selected: root.page == 11; clicked => { root.visit(11); } }
                 NavItem { icon: Ic.share; text: "Shares"; selected: root.page == 7; clicked => { root.visit(7); } }
                 NavItem { icon: Ic.person; text: "Users and Groups"; selected: root.page == 8; clicked => { root.visit(8); } }
                 NavItem { icon: Ic.plug; text: "Connections"; selected: root.page == 2; clicked => { root.visit(2); } }
@@ -454,6 +456,7 @@ export component MainWindow inherits Window {
                 use-own-key => { root.use-own-key(); }
                 copy-key => { root.copy-key(); }
             }
+            if root.page == 11 && !Sheets.open: AppsPage { }
             if root.page == 2 && !Sheets.open: ConnectionsPage {
                 rows: root.connections;
                 form <=> root.c-form;

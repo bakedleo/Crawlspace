@@ -200,7 +200,7 @@ fn servers(w: &MainWindow, name: &str) {
         SourceRow { id: "1".into(), site: "download.docker.com/linux/ubuntu".into(), about: "noble. Its updates come with the others".into(), state: 0, state_text: "On".into(), on: true },
         SourceRow { id: "2".into(), site: "packages.example.com/apt".into(), about: "noble. The upgrade turned it off, and it could not be turned on for this release yet. Each check tries again".into(), state: 1, state_text: "Off".into(), on: false },
     ];
-    let app = |container, name: &str, about: &str, state, text: &str| AppRow { id: name.into(), container, name: name.into(), about: about.into(), state, state_text: text.into(), first: if state == 3 { "Start" } else { "Restart" }.into(), second: if state == 3 { "" } else { "Stop" }.into(), web: name == "photos-web" || name == "jellyfin" };
+    let app = |container, name: &str, about: &str, state, text: &str| AppRow { id: name.into(), container, name: name.into(), about: about.into(), state, state_text: text.into(), first: if state == 3 { "Start" } else { "Restart" }.into(), second: if state == 3 { "" } else { "Stop" }.into(), web: name == "photos-web" || name == "jellyfin", ready: true, on: "media-server".into(), at: "media".into(), ..Default::default() };
     let apps = vec![
         app(false, "jellyfin", "Jellyfin Media Server", 0, "Running"),
         app(true, "photos-database", "Container of postgres:17. Part of photos", 0, "Running"),
@@ -208,6 +208,16 @@ fn servers(w: &MainWindow, name: &str) {
         app(false, "sonarr", "Sonarr Daemon. It ended with: The port 8989 is in use", 2, "Problem"),
         app(true, "speedtest", "Container of example/speedtest. Stays off when the server restarts", 3, "Off"),
     ];
+    if name.starts_with("apps") {
+        let g = w.global::<Apps>();
+        let mut all: Vec<AppRow> = apps.iter().cloned().map(|a| AppRow { about: match a.name.as_str() { "sonarr" => "On media-server. It ended with: The port 8989 is in use", "speedtest" => "On media-server. Stays off when the server restarts", _ => "On media-server" }.into(), ..a }).collect();
+        all[2] = AppRow { state: 1, state_text: "Restarting…".into(), ready: false, ..all[2].clone() };
+        all.push(AppRow { on: "web".into(), at: "web".into(), web: true, ..app(true, "uptime-kuma", "On web", 0, "Running") });
+        g.set_all(ModelRc::new(VecModel::from(all)));
+        g.set_any(true);
+        (g.set_state(2), g.set_state_text("1 problem".into()));
+        g.set_away(ModelRc::new(VecModel::from(vec![AwayRow { key: "k".into(), name: "files".into(), about: "The key of this PC is not on it yet. Its page puts it there".into(), bad: false }])));
+    }
     let differences = vec![DifferenceRow { title: "Time zone".into(), change: "Etc/UTC becomes Europe/Amsterdam".into() }];
     g.set_known(!["machine-off", "machine-delete", "machine-windows", "machine-key"].contains(&name));
     let all = ServerRow {
@@ -565,6 +575,8 @@ fn main() {
             ("add-server", 0, &hosts, "", 0, 1040, 480),
             ("standard-setup", 0, &hosts, "", 0, 1040, 760),
             ("ssh-key", 0, &hosts, "", 0, 1040, 760),
+            ("apps", 11, &hosts, "", 0, 1040, 760),
+            ("apps-small", 11, &hosts, "", 0, 780, 480),
             ("connections", 2, &cluster, "", 0, 1040, 760),
             ("connections-problem", 2, &broken, "", 0, 1040, 760),
             ("connections-empty", 2, &nobody, "", 0, 1040, 760),

@@ -472,7 +472,7 @@ impl App {
                     h.reading = reading;
                     self.put_typed();
                 }
-                if self.main.as_ref().is_some_and(|w| matches!(w.get_page(), 0 | 10) && w.window().is_visible()) {
+                if self.main.as_ref().is_some_and(|w| matches!(w.get_page(), 0 | 10 | 11) && w.window().is_visible()) {
                     // one that has just started
                     self.check_keys(false);
                     self.check_servers(false);
@@ -711,7 +711,7 @@ impl App {
         self.restyle();
         bring_to_front(self.main.as_ref().unwrap().window());
         // (a page that was there before does not say that it is shown)
-        if matches!(page, 0 | 10) && hidden {
+        if matches!(page, 0 | 10 | 11) && hidden {
             self.open_servers();
         }
     }
@@ -1699,6 +1699,10 @@ impl App {
                         self.look_certificates(false);
                         self.open_servers();
                         self.show_sheets();
+                    }
+                    11 => {
+                        self.look_at_all_apps();
+                        self.open_servers();
                     }
                     8 => self.open_people(),
                     7 => {

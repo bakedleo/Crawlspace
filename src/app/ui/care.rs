@@ -2,7 +2,7 @@
 //! them.
 
 use super::*;
-use crate::{AppRow, Apps, BulkRow, DifferenceRow, ServerRow, Servers, ShareChoice, ShareRow, SourceRow};
+use crate::{AppRow, Apps, AwayRow, BulkRow, DifferenceRow, ServerRow, Servers, ShareChoice, ShareRow, SourceRow};
 use crawlspace::core::apps::{Kind, Power, State};
 use crawlspace::core::settings::{NasShare, Server};
 use crawlspace::core::ubuntu::{folder_for, summary as ubuntu_summary, MountState, Report, Share};
@@ -26,8 +26,17 @@ pub struct Care {
     /// How far the updates or the upgrade are that run now.
     doing: Option<Progress>,
     problem: String,
-    /// The apps are being looked at.
-    looking: bool,
+    /// It is only checked, which an app can start and stop meanwhile.
+    checking: bool,
+    /// What is done with one of its apps, in words.
+    app: Option<(Job, String)>,
+    /// Goes up with each job on an app, and what it was when the other job or the look at the apps
+    /// that still runs began: an older answer does not count over what the job found.
+    turn: u32,
+    began: u32,
+    looking: Option<u32>,
+    /// It did not answer at the last look at its apps.
+    silent: bool,
 }
 
 impl Care {
@@ -36,7 +45,12 @@ impl Care {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.busy.is_some()
+        self.busy.is_some() || self.app.is_some()
+    }
+
+    /// One of its apps can be started or stopped now.
+    fn lets_apps(&self) -> bool {
+        self.app.is_none() && (self.busy.is_none() || self.checking)
     }
 
     pub fn problem(&self) -> &str {
@@ -45,17 +59,19 @@ impl Care {
 
     /// What it does now.
     pub fn step(&self) -> Option<String> {
-        self.busy.clone()
+        self.app.as_ref().map(|a| a.1.clone()).or(self.busy.clone())
     }
 
     /// It takes no SSH, or does not let go of a share.
     pub fn is_stuck(&self) -> bool {
-        self.busy.is_none() && [None, Some(47)].iter().any(|c| self.problem == crawlspace::core::ubuntu::why(*c))
+        !self.is_busy() && [None, Some(47)].iter().any(|c| self.problem == crawlspace::core::ubuntu::why(*c))
     }
 }
 
 pub enum News {
     Busy(Told),
+    /// What the job on an app does now.
+    AppStep(String),
     Done(Job, Result<(), String>, Option<Box<Report>>),
     /// What a comparison of the open share with this one found.
     Compared(String, Result<(String, bool), String>),
@@ -92,6 +108,7 @@ impl App {
         let Some(w) = &self.main else { return };
         self.show_old();
         self.show_moves();
+        self.show_apps();
         let m = w.global::<Machines>();
         view::machines(&m, &self.hosts, |h, one| self.known(&h.id, one.vmid, one.can_ssh() && !one.is_nas(), one.is_ubuntu()));
         let own = self.settings.servers.iter().enumerate().map(|(i, s)| view::own_row(i, &s.name, &s.address, self.known(OWN, i as u32, true, true))).collect();
@@ -117,7 +134,7 @@ impl App {
         };
         g.set_summary(title.into());
         g.set_about_summary(about.into());
-        g.set_can_update_all(self.updating.is_empty() && servers.iter().any(|s| self.care.get(&s.target).is_some_and(|c| c.busy.is_none() && c.report.as_ref().is_some_and(|r| r.updates > Some(0)))));
+        g.set_can_update_all(self.updating.is_empty() && servers.iter().any(|s| self.care.get(&s.target).is_some_and(|c| !c.is_busy() && c.report.as_ref().is_some_and(|r| r.updates > Some(0)))));
         let opened = w.get_opened();
         let open = servers.iter().find(|s| opened == format!("{}/{}", self.whole(&s.id), s.vmid).as_str());
         // (without the key there is nothing but the card about that)
@@ -153,7 +170,7 @@ impl App {
             system: c.report.as_ref().map(|r| r.system.clone()).unwrap_or_default(),
             word: self.word(id, vmid, c),
             problem: c.problem.clone(),
-            busy: c.busy.is_some() || waiting,
+            busy: c.is_busy() || waiting,
             target,
         }
     }
@@ -165,7 +182,7 @@ impl App {
     /// Its state in a word, once something is known.
     fn word(&self, id: &str, vmid: u32, c: &Care) -> Option<(i32, String)> {
         let of = |n: u32| format!("{n} update{}", if n == 1 { "" } else { "s" });
-        Some(match (&c.busy, &c.report) {
+        Some(match (&c.step(), &c.report) {
             // (the rest of it is on its page)
             (Some(b), _) => (1, if b.chars().count() > 20 { format!("{}\u{2026}", b.split(' ').next().unwrap_or_default()) } else { b.clone() }),
             _ if self.is_waiting(id, vmid) => (1, "Waiting\u{2026}".into()),
@@ -193,7 +210,7 @@ impl App {
     }
 
     fn has_updates(&self, id: &str, vmid: u32) -> bool {
-        self.target(id, vmid).and_then(|t| self.care.get(&t)).is_some_and(|c| c.busy.is_none() && c.report.as_ref().is_some_and(|r| r.updates > Some(0)))
+        self.target(id, vmid).and_then(|t| self.care.get(&t)).is_some_and(|c| !c.is_busy() && c.report.as_ref().is_some_and(|r| r.updates > Some(0)))
     }
 
     /// How many are picked, and what can be done with them.
@@ -265,7 +282,7 @@ impl App {
             None if c.busy.is_some() => ("Checking for Updates\u{2026}".into(), String::new()),
             None => ("Updates Not Checked".into(), "Press Check Now".into()),
         };
-        let about = match (&c.doing, &c.busy, report) {
+        let about = match (&c.doing, &c.step(), report) {
             (Some(p), ..) => p.step.clone(),
             (_, Some(b), Some(_)) => b.clone(),
             _ if waiting => "Waiting for the updates of another server".into(),
@@ -299,25 +316,6 @@ impl App {
             };
             SourceRow { id: f.id.as_str().into(), site: f.site.as_str().into(), about: format!("{}. {about}", f.suites).into(), state, state_text: text.into(), on: f.on }
         };
-        let app = |a: &crawlspace::core::apps::App| {
-            let word = |i| a.powers().get(i).map(|p: &Power| p.word()).unwrap_or_default().into();
-            AppRow {
-                id: a.id.as_str().into(),
-                container: a.kind == Kind::Container,
-                name: a.name().into(),
-                about: a.details().into(),
-                state: match a.state {
-                    State::On if !a.sick => 0,
-                    State::Failed | State::Lost => 2,
-                    State::Off => 3,
-                    _ => 1,
-                },
-                state_text: a.state_text().into(),
-                web: self.has_web(&s.target, a),
-                first: word(0),
-                second: word(1),
-            }
-        };
         let apps = report.and_then(|r| r.apps.as_ref());
         let last = report.and_then(|r| r.last.as_ref()).filter(|w| w.end > 0);
         ServerRow {
@@ -330,7 +328,7 @@ impl App {
             last_packages: last.map(Work::packages).unwrap_or_default().into(),
             sources: ModelRc::new(VecModel::from(report.map(|r| r.from.iter().map(source).collect::<Vec<_>>()).unwrap_or_default())),
             apps_known: apps.is_some(),
-            apps: ModelRc::new(VecModel::from(apps.map(|a| a.iter().map(app).collect::<Vec<_>>()).unwrap_or_default())),
+            apps: ModelRc::new(VecModel::from(apps.map(|a| a.iter().map(|a| self.app_row(s, a, false)).collect::<Vec<_>>()).unwrap_or_default())),
             whole: self.whole(&s.id).into(),
             host: s.id.as_str().into(),
             vmid: s.vmid as i32,
@@ -346,7 +344,7 @@ impl App {
             problem: c.problem.as_str().into(),
             stuck: self.is_stuck(&s.id, c),
             had: ModelRc::new(VecModel::from(self.had(&s.target))),
-            busy: c.busy.is_some() || waiting,
+            busy: c.is_busy() || waiting,
             checked: report.is_some(),
             action: if updates > Some(0) { "Update Now" } else if report.is_some_and(|r| r.restart) { "Restart" } else { "" }.into(),
             next: report.map(|r| r.next.as_str()).unwrap_or_default().into(),
@@ -371,15 +369,22 @@ impl App {
     pub fn start_job(&mut self, id: &str, vmid: u32, job: Job) {
         let Some(target) = self.target(id, vmid) else { return };
         let care = self.care.entry(target.clone()).or_default();
-        if care.busy.is_some() {
+        if if job.is_app() { !care.lets_apps() } else { care.is_busy() } {
             return;
         }
-        care.busy = Some(job.busy());
+        if job.is_app() {
+            care.turn += 1;
+            care.app = Some((job.clone(), job.busy()));
+        } else {
+            (care.busy, care.checking, care.began) = (Some(job.busy()), job == Job::Check, care.turn);
+        }
         care.problem.clear();
         if self.demo {
             let mut r = care.report.clone().unwrap_or_else(|| ubuntu::demo(&target, &self.settings.setup));
-            care.doing = ubuntu::made_up_progress(&job);
-            slint::Timer::single_shot(Duration::from_millis(if care.doing.is_some() { 6000 } else { 1200 }), {
+            if !job.is_app() {
+                care.doing = ubuntu::made_up_progress(&job);
+            }
+            slint::Timer::single_shot(Duration::from_millis(if !job.is_app() && care.doing.is_some() { 6000 } else { 1200 }), {
                 let setup = self.settings.setup.clone();
                 move || {
                     ubuntu::made_up(&mut r, &job, &setup);
@@ -390,26 +395,130 @@ impl App {
         }
         let around = self.around(id, vmid, &target, &job);
         self.rt.spawn(async move {
-            let say = |s: Told| push(Cmd::Care(target.clone(), News::Busy(s)));
+            let app = job.is_app();
+            let say = |s: Told| match s {
+                Told::Step(s) if app => push(Cmd::Care(target.clone(), News::AppStep(s))),
+                s => push(Cmd::Care(target.clone(), News::Busy(s))),
+            };
             let (done, report) = ubuntu::run(job.clone(), &around, say).await;
             push(Cmd::Care(target, News::Done(job, done, report.map(Box::new))));
         });
         self.show_servers();
     }
 
-    /// Looks at the apps of the server whose page is open. Its buttons stay as they are meanwhile.
+    /// Looks at the apps of a server. Its buttons stay as they are meanwhile.
     fn look_at_apps(&mut self, id: &str, vmid: u32) {
-        let Some(target) = self.target(id, vmid) else { return };
-        let Some(c) = self.care.get_mut(&target).filter(|c| c.busy.is_none() && !c.looking && c.report.as_ref().is_some_and(|r| r.apps.is_some())) else { return };
-        if self.demo {
+        let Some(target) = self.target(id, vmid).filter(|_| !self.demo) else { return };
+        if matches!(self.keys.get(&target), Some(KeyState::NotThere | KeyState::SudoAsks)) {
             return;
         }
-        c.looking = true;
+        let c = self.care.entry(target.clone()).or_default();
+        if !c.lets_apps() || c.looking.is_some() {
+            return;
+        }
+        c.looking = Some(c.turn);
         let around = self.around(id, vmid, &target, &Job::Check);
         self.rt.spawn(async move {
             let apps = ubuntu::apps(&around).await;
             push(Cmd::Care(target, News::Apps(apps)));
         });
+    }
+
+    // ---- the apps of all servers on one page
+
+    /// Looks at all of them while their page is in view.
+    pub fn look_at_all_apps(&mut self) {
+        let seen = self.main.as_ref().is_some_and(|w| w.get_page() == 11 && w.window().is_visible() && !w.window().is_minimized());
+        if seen {
+            for s in self.servers() {
+                self.look_at_apps(&s.id, s.vmid);
+            }
+        }
+    }
+
+    /// An app as a row, on the page of its server or of all.
+    fn app_row(&self, s: &One, a: &crawlspace::core::apps::App, all: bool) -> AppRow {
+        let c = self.care.get(&s.target);
+        let word = |i| a.powers().get(i).map(|p: &Power| p.word()).unwrap_or_default().into();
+        let now = c.and_then(|c| c.app.as_ref()).and_then(|(job, _)| match job {
+            Job::App(kind, id, power) if *kind == a.kind && *id == a.id => Some(power.now()),
+            Job::AppUpdate(id) if a.kind == Kind::Container && *id == a.id => Some("Updating\u{2026}"),
+            _ => None,
+        });
+        let (state, text) = match a.state {
+            _ if now.is_some() => (1, now.unwrap_or_default()),
+            _ if c.is_some_and(|c| c.silent) => (3, "No answer"),
+            State::On if !a.sick => (0, a.state_text()),
+            State::Failed | State::Lost => (2, a.state_text()),
+            State::Off => (3, a.state_text()),
+            _ => (1, a.state_text()),
+        };
+        AppRow {
+            id: a.id.as_str().into(),
+            container: a.kind == Kind::Container,
+            name: a.name().into(),
+            about: if all { [format!("On {}", s.name), a.note()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(". ") } else { a.details() }.into(),
+            state,
+            state_text: text.into(),
+            web: self.has_web(&s.target, a),
+            first: word(0),
+            second: word(1),
+            ready: !self.is_waiting(&s.id, s.vmid) && c.is_none_or(Care::lets_apps),
+            at: s.target.as_str().into(),
+            on: s.name.as_str().into(),
+            host: s.id.as_str().into(),
+            vmid: s.vmid as i32,
+        }
+    }
+
+    /// Fills in the page with the apps of all servers, by name, so that nothing moves when one stops.
+    pub fn show_apps(&self) {
+        let Some(w) = self.main.as_ref().filter(|w| w.get_page() == 11) else { return };
+        let g = w.global::<Apps>();
+        let (mut rows, mut away, mut counts) = (vec![], vec![], (0, 0));
+        for s in self.servers() {
+            let Some(apps) = self.apps_of(&s.target) else {
+                away.push(self.away_row(&s));
+                continue;
+            };
+            rows.extend(apps.iter().map(|a| self.app_row(&s, a, true)));
+        }
+        for r in &rows {
+            counts = (counts.0 + (r.state == 0) as usize, counts.1 + (r.state == 2) as usize);
+        }
+        rows.sort_by_cached_key(|r| (r.name.to_lowercase(), r.container, r.on.to_lowercase(), r.at.to_string()));
+        g.set_any(!rows.is_empty());
+        let (state, text) = match counts {
+            _ if rows.is_empty() => (3, String::new()),
+            (_, 1) => (2, "1 problem".into()),
+            (on, 0) => (if on > 0 { 0 } else { 3 }, format!("{on} of {} running", rows.len())),
+            (_, n) => (2, format!("{n} problems")),
+        };
+        g.set_state(state);
+        g.set_state_text(text.into());
+        let find = g.get_find().trim().to_lowercase();
+        rows.retain(|r| find.is_empty() || [&r.name, &r.on, &r.about].iter().any(|t| t.to_lowercase().contains(&find)));
+        if let Some(all) = view::renew(&g.get_all(), rows, |a, b| a.at == b.at && a.id == b.id && a.container == b.container, |_, r| r) {
+            g.set_all(all);
+        }
+        if let Some(all) = view::renew(&g.get_away(), away, |a, b| a.key == b.key, |_, r| r) {
+            g.set_away(all);
+        }
+    }
+
+    /// A server that did not say yet which apps it has, and why.
+    fn away_row(&self, s: &One) -> AwayRow {
+        let c = self.care.get(&s.target);
+        let (about, bad) = match self.keys.get(&s.target) {
+            Some(KeyState::NotThere) => ("The key of this PC is not on it yet. Its page puts it there", false),
+            Some(KeyState::SudoAsks) => ("sudo asks for a password there. Its page sets it up", false),
+            _ if c.is_some_and(|c| c.is_busy() || c.looking.is_some()) => ("Asking it now", false),
+            _ => match c.map(Care::problem).filter(|p| !p.is_empty()) {
+                Some(why) => (why, true),
+                None => ("It did not answer", false),
+            },
+        };
+        AwayRow { key: format!("{}/{}", self.whole(&s.id), s.vmid).into(), name: s.name.as_str().into(), about: about.trim_end_matches('.').into(), bad }
     }
 
     pub(super) fn around(&self, id: &str, vmid: u32, target: &str, job: &Job) -> Around {
@@ -562,9 +671,12 @@ impl App {
         match news {
             News::Compared(..) => {}
             News::Apps(now) => {
-                c.looking = false;
+                let fresh = c.looking.take().is_none_or(|t| t == c.turn) && c.lets_apps();
                 // (a job that began meanwhile tells it itself)
-                if let (Some(now), None) = (now, &c.busy) {
+                if fresh {
+                    c.silent = now.is_none();
+                }
+                if let Some(now) = now.filter(|_| fresh) {
                     if let Some(r) = &mut c.report {
                         r.apps = Some(now.clone());
                     }
@@ -573,8 +685,9 @@ impl App {
                 }
             }
             News::Done(job, done, now) if job.is_app() => {
-                c.busy = None;
+                c.app = None;
                 if let Some(apps) = now.and_then(|n| n.apps) {
+                    c.silent = false;
                     self.watch.apps.insert(target.clone(), apps.clone());
                     if let Some(r) = &mut c.report {
                         r.apps = Some(apps);
@@ -582,14 +695,23 @@ impl App {
                 }
                 c.problem = done.as_ref().err().cloned().unwrap_or_default();
                 self.record_job(&target, &job, &done);
+                if let (Err(why), Job::App(kind, id, _), true) = (&done, &job, self.main.as_ref().is_some_and(|w| w.get_page() == 11)) {
+                    let on = self.servers().into_iter().find(|s| s.target == target).map_or(target.clone(), |s| s.name);
+                    self.notice(&format!("{} on {on}: {why}", crawlspace::core::apps::name(id, *kind)), true);
+                }
                 self.warn(&target);
                 self.app_done(&target);
                 self.server_was_busy(&target);
             }
+            News::AppStep(s) => {
+                if let Some(a) = &mut c.app {
+                    a.1 = s;
+                }
+            }
             News::Busy(Told::Step(s)) => (c.busy, c.doing) = (Some(s), None),
             News::Busy(Told::Progress(p)) => c.doing = Some(p),
             News::Done(job, done, report) => {
-                (c.busy, c.doing) = (None, None);
+                (c.busy, c.doing, c.checking) = (None, None, false);
                 let running = report.as_ref().is_some_and(|r| r.upgrading);
                 let news = report.is_some();
                 match (report, &mut c.report) {
@@ -598,7 +720,12 @@ impl App {
                         (known.mounts, known.fstab, known.drives, known.note) = (r.mounts, r.fstab, r.drives, r.note);
                         known.nfs |= matches!(job, Job::Add(_)) && done.is_ok();
                     }
-                    (Some(r), _) => {
+                    (Some(mut r), _) => {
+                        if c.turn != c.began {
+                            // (it may have looked before an app was started or stopped)
+                            r.apps = self.watch.apps.get(&target).cloned().or(r.apps);
+                        }
+                        c.silent = false;
                         c.report = Some(*r);
                         c.at = Some(chrono::Local::now());
                     }
@@ -704,7 +831,7 @@ impl App {
         if self.nas.is_open() || self.nas.is_busy() {
             return;
         }
-        if let Some(c) = self.care.get_mut(target).filter(|c| c.busy.is_none()) {
+        if let Some(c) = self.care.get_mut(target).filter(|c| !c.is_busy()) {
             if let Some(known) = &mut c.report {
                 (known.mounts, known.fstab, known.drives) = (r.mounts.clone(), r.fstab.clone(), r.drives.clone());
             }
@@ -842,11 +969,21 @@ impl App {
                 self.start_job(&id, vmid, job);
             }
             ServerClick::App(id, vmid, container, app, action) => {
-                if let Some(power) = Power::of(&action) {
+                if let Some(power) = Power::of(&action).filter(|_| !self.is_waiting(&id, vmid)) {
+                    if self.main.as_ref().is_some_and(|w| w.get_page() == 11) {
+                        self.notice("", false);
+                    }
                     self.start_job(&id, vmid, Job::App(if container { Kind::Container } else { Kind::Service }, app, power));
                 }
             }
-            ServerClick::LookAtApps(id, vmid) => self.look_at_apps(&id, vmid),
+            ServerClick::LookAtApps(id, vmid) => {
+                // (the first check says it, too)
+                if self.target(&id, vmid).is_some_and(|t| self.apps_of(&t).is_some()) {
+                    self.look_at_apps(&id, vmid);
+                }
+            }
+            ServerClick::LookAtAllApps => self.look_at_all_apps(),
+            ServerClick::SearchedApps => self.show_apps(),
             ServerClick::OpenChange(id, vmid, at) => self.open_change(&id, vmid, &at),
             ServerClick::OpenMount(id, vmid) => self.open_mount(&id, vmid),
             ServerClick::PickedShare(id, vmid) => self.picked_share(&id, vmid),
@@ -1052,6 +1189,8 @@ pub enum ServerClick {
     TurnOn(String, u32, String),
     App(String, u32, bool, String, String),
     LookAtApps(String, u32),
+    LookAtAllApps,
+    SearchedApps,
     Mount(String, u32),
     AddAgain(String, u32, String),
     ForgetShare(String, u32, String),
@@ -1071,6 +1210,9 @@ pub fn wire(w: &MainWindow) {
     g.on_check(move |id, vmid| send(ServerClick::Check(id.into(), vmid as u32)));
     let apps = w.global::<Apps>();
     apps.on_act(move |id, vmid, container, app, action| send(ServerClick::App(id.into(), vmid as u32, container, app.into(), action.into())));
+    apps.on_look_all(move || send(ServerClick::LookAtAllApps));
+    apps.on_searched(move || send(ServerClick::SearchedApps));
+    apps.on_machine(|key| click(Click::ShowMachine(key.into())));
     apps.on_look(move |id, vmid| send(ServerClick::LookAtApps(id.into(), vmid as u32)));
     g.on_update_all(move || send(ServerClick::UpdateAll));
     g.on_act(move |id, vmid| send(ServerClick::Act(id.into(), vmid as u32)));
