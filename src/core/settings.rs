@@ -13,7 +13,7 @@ pub struct Connection {
     /// Never changes; also when the name or the address does.
     pub id: String,
     pub name: String,
-    /// Host or host:port.
+    /// Host or host:port. Of a cluster, the host that is used first.
     pub address: String,
     /// Such as crawlspace@pve!app-1a2b
     pub token_id: String,
@@ -21,8 +21,62 @@ pub struct Connection {
     pub token_secret_enc: String,
     /// SHA-256 of the certificate seen at first contact, hex.
     pub fingerprint: String,
-    /// The hosts of its cluster, to use when this one is off.
+    /// The hosts that Crawlspace found in its cluster, to use when this one is off.
     pub peers: Vec<Peer>,
+    /// The hosts that the user put in order, the first one too. Empty: only `address` is known, as
+    /// in the settings of 0.9.1 and before.
+    pub hosts: Vec<Peer>,
+    /// The name of its cluster, as read last. Empty for a server of its own.
+    pub cluster: String,
+}
+
+impl Connection {
+    /// The hosts that the user typed, the one to use first at the start.
+    pub fn order(&self) -> Vec<Peer> {
+        // (an older version writes only the address)
+        match self.hosts.first() {
+            Some(h) if h.address == self.address => self.hosts.clone(),
+            _ => vec![Peer { name: String::new(), address: self.address.clone(), fingerprint: self.fingerprint.clone() }],
+        }
+    }
+
+    pub fn set_order(&mut self, hosts: Vec<Peer>) {
+        if let Some(first) = hosts.first() {
+            self.address = first.address.clone();
+            self.fingerprint = first.fingerprint.clone();
+            self.hosts = hosts;
+        }
+    }
+
+    /// All hosts in the order in which they are used: the user's, then the others of the cluster.
+    pub fn all_hosts(&self) -> Vec<Peer> {
+        let mut all = self.order();
+        for p in &self.peers {
+            if !all.iter().any(|h| h.is(p)) {
+                all.push(p.clone());
+            }
+        }
+        all
+    }
+
+    /// Puts other hosts in, from top to bottom. What is known of the old ones stays, and when none
+    /// of them is left, this is another server.
+    pub fn put_hosts(&mut self, addresses: &[String]) {
+        let old = self.all_hosts();
+        let known = |a: &String| old.iter().find(|h| &h.address == a).cloned();
+        if !addresses.iter().any(|a| known(a).is_some()) {
+            self.peers.clear();
+            self.cluster.clear();
+        }
+        self.set_order(addresses.iter().map(|a| known(a).unwrap_or_else(|| Peer { address: a.clone(), ..Default::default() })).collect());
+    }
+
+    /// The next certificate of this host is the right one.
+    pub fn forget_certificate(&mut self, address: &str) {
+        let mut hosts = self.order();
+        hosts.iter_mut().chain(&mut self.peers).filter(|h| h.address == address).for_each(|h| h.fingerprint.clear());
+        self.set_order(hosts);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -31,6 +85,18 @@ pub struct Peer {
     pub name: String,
     pub address: String,
     pub fingerprint: String,
+}
+
+impl Peer {
+    /// The address without the port.
+    pub fn host(&self) -> &str {
+        self.address.split(':').next().unwrap_or_default()
+    }
+
+    /// Whether both are the same host. The name is empty until it is known.
+    pub fn is(&self, other: &Peer) -> bool {
+        self.host() == other.host() || !self.name.is_empty() && self.name == other.name
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -141,6 +207,12 @@ pub struct Settings {
     pub weekly: crate::core::weekly::Weekly,
     /// What was told already, by Item::key.
     pub warned: Vec<String>,
+    /// What of it the user wants to hear no more of until it gets worse.
+    pub dismissed: Vec<crate::core::watch::Dismissed>,
+    /// The dismissed alerts of TrueNAS servers that are in there already, as "TrueNAS id".
+    pub taken_alerts: Vec<String>,
+    /// Backups that the user stopped, which the servers count as failed (core/backups.rs).
+    pub stopped: Vec<String>,
     /// The Ubuntu servers that this PC's key opened, as user@host. Only these are asked in the
     /// background.
     pub known_servers: Vec<String>,
@@ -156,6 +228,8 @@ pub struct Settings {
     /// What every new Ubuntu server gets.
     pub setup: Setup,
     pub appearance: Appearance,
+    /// How each list is sorted and grouped, by Ways::name.
+    pub lists: std::collections::BTreeMap<String, crate::core::arrange::Saved>,
     pub updates: Updates,
 }
 
@@ -204,6 +278,9 @@ impl Settings {
         s.unfinished.clear();
         s.open_change = None;
         s.warned.clear();
+        s.dismissed.clear();
+        s.taken_alerts.clear();
+        s.stopped.clear();
         s.weekly.done.clear();
         let mut v = serde_json::to_value(&s).unwrap_or_default();
         v[FILE] = crate::VERSION.into();
@@ -227,6 +304,14 @@ impl Settings {
             c.token_secret_enc = same.map(|o| o.token_secret_enc.clone()).unwrap_or_default();
             c.fingerprint = same.map(|o| o.fingerprint.clone()).unwrap_or_default();
             c.peers = same.map(|o| o.peers.clone()).unwrap_or_default();
+            c.cluster = same.map(|o| o.cluster.clone()).unwrap_or_default();
+            // (the token that is here goes only to hosts that are known here)
+            let here = same.map(Connection::all_hosts);
+            let keep = |h: &Peer| match &here {
+                Some(all) => all.iter().find(|o| o.address == h.address).cloned(),
+                None => Some(Peer { fingerprint: String::new(), ..h.clone() }),
+            };
+            c.hosts = c.hosts.iter().filter_map(keep).collect();
         }
         for t in &mut s.truenas {
             let same = self.truenas.iter().find(|o| o.address == t.address && o.user == t.user);
@@ -240,6 +325,7 @@ impl Settings {
             u.fingerprint = same.map(|o| o.fingerprint.clone()).unwrap_or_default();
         }
         (s.key, s.unfinished, s.open_change, s.warned) = (self.key.clone(), self.unfinished.clone(), self.open_change.clone(), self.warned.clone());
+        (s.dismissed, s.taken_alerts) = (self.dismissed.clone(), self.taken_alerts.clone());
         // (not right away for a time that passed on the other PC)
         s.weekly.last = s.weekly.last.max(chrono::Utc::now().timestamp());
         Ok(s.without_ips().with_names())
@@ -254,6 +340,8 @@ impl Settings {
         self.open_change = self.open_change.take().filter(|c| c.nas != address);
         let short = gone.split('.').next().unwrap_or_default().to_string();
         self.warned.retain(|k| !k.starts_with(&format!("space {gone} ")) && !k.starts_with(&format!("space {short} ")) && !k.starts_with(&format!("copy {short} ")));
+        self.dismissed.retain(|d| !["space", "drive", "pool", "files", "alert", "copy"].iter().any(|w| d.key.starts_with(&format!("{w} {short} "))));
+        self.taken_alerts.retain(|t| !t.starts_with(&format!("{short} ")));
     }
 
     /// Reads the file. One that can't be read is kept beside the new one as settings.bad.json.
@@ -379,14 +467,14 @@ pub fn lacking(rights: &[String]) -> Vec<&'static str> {
 }
 
 /// The few things that Proxmox lets only root do: which processors a machine runs on, the nightly
-/// backup of a machine, and the updates of the host itself. The app's key for the Proxmox server
+/// backup of a machine, stopping a backup that Proxmox started itself, and the updates of the host itself. The app's key for the Proxmox server
 /// starts this script, whatever it asks for, and the script takes nothing but these requests.
 /// It is kept in /etc/pve, which all hosts of a cluster share, as they share the keys of root and
 /// the tokens: running the command on one host is enough.
 /// (No single quotes in it: the command puts each line in a pair.)
 const AFFINITY_SCRIPT: &str = r#"#!/bin/bash
-# Made by Crawlspace. Sets on which processors a machine runs, sets up its nightly backup, and
-# installs the updates of this host. Nothing else.
+# Made by Crawlspace. Sets on which processors a machine runs, sets up its nightly backup, stops
+# a backup, and installs the updates of this host. Nothing else.
 export LC_ALL=C DEBIAN_FRONTEND=noninteractive
 ask=$SSH_ORIGINAL_COMMAND
 no() { echo "$2" >&2; exit "$1"; }
@@ -403,8 +491,18 @@ elif [[ "$ask" =~ ^backup\ ([1-9][0-9]{2,8})\ on\ ([A-Za-z][A-Za-z0-9_.-]{0,99})
   machine
   pvesh get "/cluster/backup/crawlspace-$id" >/dev/null 2>&1 && pvesh delete "/cluster/backup/crawlspace-$id"
   exec pvesh create /cluster/backup --id "crawlspace-$id" --vmid "$id" --storage "$store" --schedule 03:00 --mode snapshot --compress zstd --prune-backups keep-daily=30 --enabled 1 --comment "Made by Crawlspace"
+elif [[ "$ask" =~ ^stop\ (UPID:([A-Za-z0-9-]{1,63}):[0-9A-F]{8}:[0-9A-F]{8,16}:[0-9A-F]{8}:vzdump:[0-9]{0,9}:[A-Za-z0-9@!._-]{3,128}:)$ ]]; then
+  exec pvesh delete "/nodes/${BASH_REMATCH[2]}/tasks/${BASH_REMATCH[1]}"
+elif [[ "$ask" =~ ^unlock\ ([1-9][0-9]{2,8})$ ]]; then
+  # (what a backup that was stopped can leave behind, and only when none runs here)
+  id=${BASH_REMATCH[1]}
+  machine
+  [ "$(sed -n "/^\[/q; s/^lock: *//p" "$f")" = backup ] || exit 0
+  [ "$node" = "$(hostname)" ] || no 3 "machine $id is on $node"
+  pgrep -f "^(task UPID:.*:vzdump:|.*/vzdump )" >/dev/null && no 3 "a backup is running"
+  exec qm unlock "$id"
 elif [ "$ask" = version ]; then
-  echo crawlspace=2 >&2
+  echo crawlspace=3 >&2
 elif [ "$ask" = updates ]; then
   apt-get update -q >/dev/null 2>&1
   apt-get -s dist-upgrade 2>/dev/null | sed -nE "s/^Inst ([^ ]+) .*\(([^ ]+) .*/new=\1 \2/p"
@@ -467,6 +565,43 @@ mod tests {
     }
 
     #[test]
+    fn hosts_in_order() {
+        let peer = |n: &str, a: &str, f: &str| Peer { name: n.into(), address: a.into(), fingerprint: f.into() };
+        let of = |c: &Connection| c.all_hosts().iter().map(|h| h.address.clone()).collect::<Vec<_>>();
+        // as an older version wrote it
+        let old = r#"{"id":"a","address":"pve1.lan","tokenSecretEnc":"x","fingerprint":"f1","peers":[{"name":"pve1","address":"pve1.lan","fingerprint":"f1"},{"name":"pve2","address":"pve2.lan","fingerprint":"f2"}]}"#;
+        let mut c: Connection = serde_json::from_str(old).unwrap();
+        assert_eq!(of(&c), ["pve1.lan", "pve2.lan"]);
+        // the other one first: each keeps its certificate
+        c.put_hosts(&["pve2.lan".into(), "pve1.lan".into()]);
+        assert_eq!((c.address.as_str(), c.fingerprint.as_str(), c.hosts[1].fingerprint.as_str()), ("pve2.lan", "f2", "f1"));
+        assert_eq!(of(&c), ["pve2.lan", "pve1.lan"]);
+        // a name that DNS has for the same host is not there twice
+        c.set_order(vec![peer("pve2", "attic.lan", "f2")]);
+        assert_eq!(of(&c), ["attic.lan", "pve1.lan"]);
+        c.forget_certificate("pve1.lan");
+        assert_eq!((c.peers[0].fingerprint.as_str(), c.fingerprint.as_str()), ("", "f2"));
+        // an older version changed the address in between
+        c.address = "pve9.lan".into();
+        assert_eq!(c.order(), [peer("", "pve9.lan", "f2")]);
+        // another server has nothing of this one
+        c.put_hosts(&["other.lan".into()]);
+        assert_eq!((of(&c), c.fingerprint.as_str()), (vec!["other.lan".to_string()], ""));
+    }
+
+    #[test]
+    fn a_file_adds_no_host_that_gets_the_token() {
+        let mut c = Connection { address: "pve1.lan".into(), token_id: "t@pve!x".into(), token_secret_enc: "S".into(), ..Default::default() };
+        c.put_hosts(&["pve1.lan".into(), "pve2.lan".into()]);
+        let here = Settings { connections: vec![c], ..Default::default() };
+        let read = here.from_file(&here.to_file().replace("pve2.lan", "evil.lan")).unwrap();
+        assert_eq!(read.connections[0].all_hosts().len(), 1);
+        assert_eq!(here.from_file(&here.to_file()).unwrap().connections, here.connections);
+        // on another PC the order stays, and the token is missing anyway
+        assert_eq!(Settings::default().from_file(&here.to_file()).unwrap().connections[0].all_hosts().len(), 2);
+    }
+
+    #[test]
     fn addresses() {
         assert_eq!(clean_address(" https://pve1.home.arpa:8006/#v1 "), Ok("pve1.home.arpa".into()));
         assert_eq!(clean_address("PVE.lan:443"), Ok("pve.lan:443".into()));
@@ -518,7 +653,7 @@ mod tests {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
         }
         std::fs::write(dir.join("etc/pve/nodes/pve2/qemu-server/104.conf"), "").unwrap();
-        for name in ["pveum", "pvesh", "systemd-run", "apt-get"] {
+        for name in ["pveum", "pvesh", "systemd-run", "apt-get", "qm"] {
             let f = dir.join("bin").join(name);
             std::fs::write(&f, format!("#!/bin/bash\necho {name} \"$@\" >> {d}/calls\n")).unwrap();
             std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -544,10 +679,28 @@ mod tests {
         let on = ask("backup 104 on backup-server");
         assert!(on.0 == 0 && on.1.ends_with("pvesh create /cluster/backup --id crawlspace-104 --vmid 104 --storage backup-server --schedule 03:00 --mode snapshot --compress zstd --prune-backups keep-daily=30 --enabled 1 --comment Made by Crawlspace\n"), "{on:?}");
         assert_eq!(ask("backup 999 on x"), (3, String::new()));
+        let task = "UPID:pve2:0012AB34:0A1B2C3D:6776F0A0:vzdump:104:root@pam:";
+        assert_eq!(ask(&format!("stop {task}")), (0, format!("pvesh delete /nodes/pve2/tasks/{task}\n")));
+        assert_eq!(ask(&format!("stop {}", task.replace(":104:root@pam:", "::crawlspace@pve!app-1a2b:"))).0, 0);
+        // a lock that is not there, one that is not of a backup, one while a backup runs, and one that is left
+        let conf = dir.join("etc/pve/nodes/pve2/qemu-server/104.conf");
+        for (name, text) in [("hostname", "#!/bin/bash\necho pve2\n".to_string()), ("pgrep", format!("#!/bin/bash\n[ -f {d}/runs ]\n"))] {
+            let f = dir.join("bin").join(name);
+            std::fs::write(&f, text).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(ask("unlock 104"), (0, String::new()));
+        std::fs::write(&conf, "lock: migrate\n[old]\nlock: backup\n").unwrap();
+        assert_eq!(ask("unlock 104"), (0, String::new()));
+        std::fs::write(&conf, "cores: 2\nlock: backup\n").unwrap();
+        std::fs::write(dir.join("runs"), "").unwrap();
+        assert_eq!(ask("unlock 104"), (3, String::new()));
+        std::fs::remove_file(dir.join("runs")).unwrap();
+        assert_eq!(ask("unlock 104"), (0, "qm unlock 104\n".into()));
         assert_eq!(ask("version"), (0, String::new()));
         assert_eq!(ask("updates").1, "apt-get update -q\napt-get -s dist-upgrade\n");
         assert!(ask("upgrade").1.ends_with("DPkg::Lock::Timeout=300 dist-upgrade\n"));
-        for bad in ["backup 104 on x --all 1", "backup 104 on -x", "backup 104", "upgrade now", "updates;reboot", "version\nreboot", "", "reboot", "affinity 104 1; reboot", "affinity 104 $(reboot)", "affinity 104 1\nreboot", "affinity ../1 1", " affinity 104 1"] {
+        for bad in ["stop UPID:pve2:0012AB34:0A1B2C3D:6776F0A0:qmigrate:104:root@pam:", "stop UPID:../x:0012AB34:0A1B2C3D:6776F0A0:vzdump:104:root@pam:", "stop 104", "unlock x", "unlock 104;reboot", "backup 104 on x --all 1", "backup 104 on -x", "backup 104", "upgrade now", "updates;reboot", "version\nreboot", "", "reboot", "affinity 104 1; reboot", "affinity 104 $(reboot)", "affinity 104 1\nreboot", "affinity ../1 1", " affinity 104 1"] {
             assert_eq!(ask(bad), (2, String::new()), "{bad}");
         }
         std::fs::remove_dir_all(dir).unwrap();

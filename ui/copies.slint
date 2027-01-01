@@ -1,6 +1,6 @@
 // Copies of datasets on another TrueNAS: the page that starts one, and the page of one.
 import { ComboBox, LineEdit } from "std-widgets.slint";
-import { Look, Ic, Page, AskRow, EndCard, Gap, Mid, Hint, SettingCard, Heading, Follow } from "shared.slint";
+import { Look, Ic, Page, AskRow, EndCard, Gap, Mid, Hint, SettingCard, Heading, Follow, Nav } from "shared.slint";
 
 // key: the TrueNAS that has it and the dataset, as "address/id"
 export struct CopyRow { key: string, name: string, details: string, state: int, state-text: string }
@@ -39,6 +39,10 @@ export global Copies {
     in property <string> share-path;
     in property <bool> changed-times;
     callback now();
+    // it runs now: how much is done, from 0 to 1, or below 0. stopping: it was told to stop
+    in property <float> part: -1;
+    in property <bool> stopping;
+    callback halt();
     callback save();
     callback share(bool);
     callback stop();
@@ -58,7 +62,7 @@ component Times inherits VerticalLayout {
 }
 
 export component BackUpPage inherits Page {
-    of: "Shares";
+    of: Nav.page == 12 ? "Backups" : "Shares";
     title: "Back Up " + Copies.of-name;
     back => { Copies.close(); }
     save: "Start";
@@ -76,7 +80,7 @@ export component BackUpPage inherits Page {
 }
 
 export component CopyPage inherits Page {
-    of: "Shares";
+    of: Nav.page == 12 ? "Backups" : "Shares";
     title: Copies.row.name;
     back => { Copies.close(); }
     save: Copies.renewed ? "Save" : "";
@@ -85,7 +89,18 @@ export component CopyPage inherits Page {
     dirty: Copies.changed-times;
     message: Copies.message;
     note: Copies.busy ? "Working…" : "";
-    AskRow { icon: Ic.storage; name: Copies.row.state-text; about: Copies.row.details; action: Copies.renewed ? "Back Up Now" : ""; label: "Back Up Now"; ready: !Copies.busy && !Copies.running; act => { Copies.now(); } }
+    if Copies.running: AskRow {
+        icon: Ic.storage;
+        name: Copies.stopping ? "Stopping…" : Copies.row.state-text;
+        about: Copies.row.details;
+        part: Copies.part;
+        action: "Stop";
+        label: "Stop This Backup";
+        question: "Stop copying now? The next backup copies what is missing then. Older versions stay";
+        ready: !Copies.stopping;
+        act => { Copies.halt(); }
+    }
+    if !Copies.running: AskRow { icon: Ic.storage; name: Copies.row.state-text; about: Copies.row.details; action: Copies.renewed ? "Back Up Now" : ""; label: "Back Up Now"; ready: !Copies.busy && !Copies.running; act => { Copies.now(); } }
     if Copies.renewed: Times { }
     Gap { }
     Heading { text: "Get Files Back"; hint: "The copy itself stays as it is"; }

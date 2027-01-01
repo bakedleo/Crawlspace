@@ -1,6 +1,6 @@
 // The page of the people and groups of all TrueNAS servers, and what each of them can open.
 import { Button, LineEdit, Switch } from "std-widgets.slint";
-import { Look, Ic, Page, Gap, Mid, Hint, SettingCard, RowCard, AskRow, EndCard, EmptyCard, Heading, WhoRow, PickRow, WhoList, AddPage } from "shared.slint";
+import { Look, Ic, Page, Gap, Mid, Hint, SettingCard, RowCard, AskRow, EndCard, EmptyCard, Heading, WhoRow, PickRow, WhoList, AddPage, ListWays, NothingFits } from "shared.slint";
 
 // a person or a group. state: what is not the same on all TrueNAS servers, or ""
 export struct AccountRow { name: string, details: string, state: string }
@@ -17,6 +17,13 @@ export global People {
     in property <bool> notice-bad;
     in property <[AccountRow]> members;
     in property <[AccountRow]> groups;
+    // there are some, also if the search and Show leave none
+    in property <bool> any-member;
+    in property <bool> any-group;
+    in-out property <string> find;
+    callback searched();
+    in property <ListWays> ways;
+    callback way(int, int);
     // 0 the lists, 1 a new person, 2 a new group, 3 the person `name`, 4 the group `name`,
     // 6 the numbers of deleted ones
     in-out property <int> form;
@@ -64,6 +71,8 @@ export global People {
     callback drop-member(string);
     callback drop-group(string);
     callback close-notice();
+    // asks all TrueNAS servers again
+    callback check();
 }
 
 // Its groups, or its people, each with a button to take it out.
@@ -152,6 +161,13 @@ export component PeoplePage inherits Rectangle {
     callback connections();
     if People.form == 0: Page {
         title: "Users and Groups";
+        finds: People.ready;
+        find <=> People.find;
+        found => { People.searched(); }
+        ways: People.ways;
+        way(which, i) => { People.way(which, i); }
+        tools: People.servers > 0 ? ["Check Now"] : [];
+        tool(t) => { People.check(); }
         notice: People.notice;
         notice-bad: People.notice-bad;
         close-notice => { People.close-notice(); }
@@ -159,11 +175,13 @@ export component PeoplePage inherits Rectangle {
         if People.problem != "": Text { text: People.problem; font-size: 12px; color: Look.bad; wrap: word-wrap; }
         if People.servers > 0 && !People.ready && People.problem == "": Hint { text: People.servers > 1 ? "Asking the TrueNAS servers…" : "Asking the TrueNAS…"; }
         if People.ready: Heading { text: "People"; hint: People.servers > 1 ? "Who signs in to the shares from Windows. The same on all TrueNAS servers" : "Who signs in to the shares from Windows"; add: "Add"; label: "Add a Person"; ready: !People.busy; act => { People.start(1, ""); } }
-        if People.ready && People.members.length == 0: EmptyCard { icon: Ic.person; title: "Nobody Yet"; sub: "Servers need no user here. Add them on the page of a dataset, under Shares"; }
+        if People.ready && !People.any-member: EmptyCard { icon: Ic.person; title: "Nobody Yet"; sub: "Servers need no user here. Add them on the page of a dataset, under Shares"; }
+        if People.ready && People.any-member && People.members.length == 0: NothingFits { here: true; }
         for m in People.ready ? People.members : []: RowCard { icon: Ic.person; title: m.name; sub: m.details; state: 1; state-text: m.state; opens: !People.busy; open => { People.start(3, m.name); } }
         if People.ready: Gap { }
         if People.ready: Heading { text: "Groups"; hint: "For several people with the same access"; add: "Add"; label: "Add a Group"; ready: !People.busy; act => { People.start(2, ""); } }
-        if People.ready && People.groups.length == 0: EmptyCard { icon: Ic.people; title: "No Group Yet"; sub: "Such as family, for everybody who may see the photos"; }
+        if People.ready && !People.any-group: EmptyCard { icon: Ic.people; title: "No Group Yet"; sub: "Such as family, for everybody who may see the photos"; }
+        if People.ready && People.any-group && People.groups.length == 0: NothingFits { here: true; }
         for g in People.ready ? People.groups : []: RowCard { icon: Ic.people; title: g.name; sub: g.details; state: 1; state-text: g.state; opens: !People.busy; open => { People.start(4, g.name); } }
         if People.ready && People.gone > 0: Gap { }
         if People.ready && People.gone > 0: RowCard { icon: Ic.tag; title: "Numbers of Deleted Accounts"; sub: People.gone == 1 ? "1 number is kept back" : People.gone + " numbers are kept back"; opens: !People.busy; open => { People.start(6, ""); } }

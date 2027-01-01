@@ -33,6 +33,11 @@ export component NavItem inherits Rectangle {
     in property <string> text;
     in property <string> icon;
     in property <bool> selected;
+    // what waits behind it, such as "3" or "13 updates", or ""
+    in property <string> count;
+    in property <bool> problem;
+    // what a narrow window has room for
+    in property <string> brief: root.count;
     callback clicked();
     height: 36px;
     border-radius: 5px;
@@ -41,6 +46,7 @@ export component NavItem inherits Rectangle {
     border-color: Look.text;
     accessible-role: tab;
     accessible-label: root.text;
+    accessible-description: root.count;
     accessible-item-selected: root.selected;
     accessible-item-selectable: true;
     accessible-action-default => { root.clicked(); }
@@ -61,9 +67,16 @@ export component NavItem inherits Rectangle {
     }
     HorizontalLayout {
         padding-left: 14px;
+        padding-right: 12px;
         spacing: 14px;
         Icon { text: root.icon; width: 18px; }
-        Text { text: root.text; vertical-alignment: center; color: Look.text; font-size: 14px; }
+        Text { text: root.text; vertical-alignment: center; color: Look.text; font-size: 14px; horizontal-stretch: 1; overflow: elide; }
+        if root.count != "": HorizontalLayout {
+            horizontal-stretch: 0;
+            spacing: 6px;
+            VerticalLayout { alignment: center; Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: root.problem ? Look.bad : Look.accent; } }
+            if Look.window-width >= 900px || root.brief != "": Text { text: Look.window-width < 900px ? root.brief : root.count; vertical-alignment: center; color: Look.text-dim; font-size: 12px; }
+        }
     }
 }
 
@@ -169,7 +182,7 @@ export global Ic {
     out property <string> person: "\u{E77B}"; out property <string> stop: "\u{E71A}"; out property <string> close: "\u{E711}";
     out property <string> max: "\u{E922}"; out property <string> min: "\u{E921}"; out property <string> resize: "\u{E740}";
     out property <string> tag: "\u{E8EC}"; out property <string> link: "\u{E71B}"; out property <string> lock: "\u{E72E}"; out property <string> wrench: "\u{E90F}";
-    out property <string> apps: "\u{E71D}";
+    out property <string> apps: "\u{E71D}"; out property <string> box: "\u{E7B8}"; out property <string> pulse: "\u{E9D9}";
     out property <string> check: "\u{E73E}"; out property <string> back: "\u{E72B}"; out property <string> next: "\u{E76C}"; out property <string> bin: "\u{E74D}"; out property <string> people: "\u{E716}";
     out property <string> home: "\u{E80F}"; out property <string> warning: "\u{E7BA}"; out property <string> chip: "\u{E950}"; out property <string> clock: "\u{E823}"; out property <string> file: "\u{E8A5}";
     // the symbol for a kind of WhoRow
@@ -184,6 +197,10 @@ export struct WhoRow { key: string, name: string, details: string, kind: int, le
 export struct PickRow { key: string, head: string, name: string, details: string, kind: int, on: bool }
 // What can be done with all that are picked in a list. question: asked before it is done, or ""
 export struct BulkRow { text: string, question: string }
+
+// What can be picked in a list, and what is: Show, Sort By and Group By. Without `filters` the page
+// has none of them, without `groups` its headings are fixed. core/arrange.rs has the words.
+export struct ListWays { filters: [string], filter: int, sorts: [string], sort: int, groups: [string], group: int }
 
 // A round or square button with only a symbol. The label is for screen readers.
 export component IconButton inherits Rectangle {
@@ -255,8 +272,12 @@ export component RowCard inherits Card {
     in property <bool> selecting;
     in property <bool> picked;
     in property <bool> can-pick: true;
+    // how much is done of something that is going on, from 0 to 1. Below 0 there is no bar
+    in property <float> part: -1;
     callback pick(bool);
     callback open();
+    // a right click, or the key for that menu: where in the window
+    callback menu(length, length);
     min-height: 62px;
     background: ta.enabled && ta.has-hover ? Look.card-hover : Look.card;
     property <bool> focused;
@@ -270,10 +291,24 @@ export component RowCard inherits Card {
         changed has-focus => { root.focused = self.has-focus; }
         key-pressed(e) => {
             if (e.text == " " || e.text == "\n") { root.open(); return accept; }
+            if (e.text == Key.Menu || (e.modifiers.shift && e.text == Key.F10)) { root.menu(root.absolute-position.x + 60px, root.absolute-position.y + root.height / 2); return accept; }
             return reject;
         }
     }
-    ta := TouchArea { enabled: root.selecting ? root.can-pick : root.opens; clicked => { if (root.selecting) { root.pick(!root.picked); } else { root.open(); } } }
+    if root.part >= 0: Rectangle {
+        x: 18px;
+        y: root.height - 5px;
+        width: root.width - 36px;
+        height: 3px;
+        border-radius: 1.5px;
+        background: Look.line;
+        Rectangle { x: 0; width: parent.width * clamp(root.part, 0, 1); height: 3px; border-radius: 1.5px; background: Look.accent; }
+    }
+    ta := TouchArea {
+        enabled: root.selecting ? root.can-pick : root.opens;
+        clicked => { if (root.selecting) { root.pick(!root.picked); } else { root.open(); } }
+        pointer-event(e) => { if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right && !root.selecting) { root.menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); } }
+    }
     HorizontalLayout {
         padding-left: 18px;
         padding-right: root.opens ? 14px : 18px;
@@ -407,6 +442,46 @@ export global Nav {
     in-out property <int> going: -1;
     // how far the list is scrolled, for coming back to it
     in-out property <length> at;
+    // the keys that work on every page. Each press adds one: Esc or the back button of the mouse,
+    // F5, and Ctrl+F
+    in-out property <int> key-back;
+    in-out property <int> key-check;
+    in-out property <int> key-find;
+    // what waits behind the entries of the menu, or ""
+    in property <string> problems;
+    in property <string> updates;
+    // the number alone
+    in property <string> updates-brief;
+    in property <string> apps;
+    in property <string> backups;
+}
+
+// One of the three lists above the cards, with its title before it, or above it in a small window.
+component WayPick inherits Rectangle {
+    in property <string> label;
+    in property <[string]> model;
+    in property <int> index;
+    callback picked(int);
+    property <bool> small: Look.window-width < 900px;
+    height: root.small ? 50px : 32px;
+    changed index => { c.current-index = root.index; }
+    init => { c.current-index = root.index; }
+    t := Text { x: 0; y: root.small ? 0 : (parent.height - self.height) / 2; text: root.label; font-size: 12px; color: Look.text-dim; }
+    c := ComboBox {
+        x: root.small ? 0 : t.width + 8px;
+        y: root.small ? 18px : 0;
+        width: parent.width - self.x;
+        height: 32px;
+        accessible-label: root.label;
+        model: root.model;
+        selected => { root.picked(self.current-index); }
+    }
+}
+
+// What a list says when the search and Show leave nothing of it.
+export component NothingFits inherits Hint {
+    in property <bool> here;
+    text: root.here ? "Nothing here fits what is picked above." : "Nothing fits. Clear the search, or pick All under Show.";
 }
 
 // A line of the bar at the bottom of a page.
@@ -451,6 +526,12 @@ export component Page inherits VerticalLayout {
     in property <bool> finds;
     in-out property <string> find;
     callback found();
+    // F5 does this where "Check Now" is no button beside the title
+    callback check();
+    // below the title, in the same place on each page with a list. way: 0 Show, 1 Sort By,
+    // 2 Group By, and which one was picked there
+    in property <ListWays> ways;
+    callback way(int, int);
     // buttons beside the title
     in property <[string]> tools;
     // while things are picked in the list: how many, and what can be done with them
@@ -468,7 +549,20 @@ export component Page inherits VerticalLayout {
     property <bool> unsaved: root.dirty || root.held;
     changed unsaved => { Nav.dirty = root.unsaved; }
     changed selected => { root.asked = { text: "", question: "" }; }
-    init => { Nav.dirty = root.unsaved; Nav.asking = false; }
+    init => { Nav.dirty = root.unsaved; Nav.asking = false; root.shifted = root.shifts; }
+    function leave() {
+        if (root.dirty) { Nav.to = -1; Nav.asking = true; } else { root.back(); }
+    }
+    // Esc takes back the last thing first: a question, then what is picked, then the page
+    property <int> key-back: Nav.key-back;
+    changed key-back => {
+        if (Nav.asking) { Nav.asking = false; }
+        else if (root.asked.question != "") { root.asked = { text: "", question: "" }; }
+        else if (root.selecting) { root.unselect(); }
+        else if (root.of != "") { root.leave(); }
+    }
+    property <int> key-check: Nav.key-check;
+    changed key-check => { root.check(); }
     HorizontalLayout {
         vertical-stretch: 0;
         padding-left: 28px;
@@ -480,15 +574,37 @@ export component Page inherits VerticalLayout {
         if root.of != "": Mid { IconButton {
             icon: Ic.back;
             label: "Back";
-            clicked => { if (root.dirty) { Nav.to = -1; Nav.asking = true; } else { root.back(); } }
+            clicked => { root.leave(); }
         } }
         // (a narrow window has only room for where the user is)
         if root.of != "" && Look.window-width >= 900px: Text { text: root.of; font-size: 28px; font-weight: 600; color: Look.text-dim; vertical-alignment: center; }
         if root.of != "" && Look.window-width >= 900px: Mid { Icon { text: Ic.next; font-size: 14px; color: Look.text-dim; } }
         Text { text: root.title; font-size: 28px; font-weight: 600; color: Look.text; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; accessible-role: text; accessible-label: root.title; }
         if root.state-text != "": HorizontalLayout { horizontal-stretch: 0; padding-right: 18px; State { state: root.state; text: root.state-text; } }
-        if root.finds: Mid { LineEdit { width: Look.window-width < 900px ? 150px : 200px; placeholder-text: "Search"; accessible-label: "Search"; text <=> root.find; edited => { root.found(); } } }
-        HorizontalLayout { horizontal-stretch: 0; spacing: 8px; for t in root.tools: Mid { Button { text: t; clicked => { root.tool(t); } } } }
+        if root.finds: Mid { property <int> key: Nav.key-find; changed key => { search.focus(); } search := LineEdit { width: Look.window-width < 900px ? 150px : 200px; placeholder-text: "Search"; accessible-label: "Search"; text <=> root.find; edited => { root.found(); } } }
+        if root.tools.length > 0: HorizontalLayout { horizontal-stretch: 0; spacing: 8px; for t in root.tools: Mid { property <int> key: Nav.key-check; changed key => { if (t == "Check Now") { root.tool(t); } } Button { text: t; clicked => { root.tool(t); } } } }
+    }
+    if root.finds && root.ways.filters.length > 0: bar := HorizontalLayout {
+        property <length> each: min(236px, (root.width - 56px - 2 * self.spacing) / 3);
+        vertical-stretch: 0;
+        padding-left: 28px;
+        padding-right: 28px;
+        padding-bottom: 8px;
+        spacing: 14px;
+        alignment: start;
+        WayPick { width: bar.each; label: "Show"; model: root.ways.filters; index: root.ways.filter; picked(i) => { root.way(0, i); } }
+        WayPick { width: bar.each; label: "Sort By"; model: root.ways.sorts; index: root.ways.sort; picked(i) => { root.way(1, i); } }
+        if root.ways.groups.length > 0: WayPick { width: bar.each; label: "Group By"; model: root.ways.groups; index: root.ways.group; picked(i) => { root.way(2, i); } }
+    }
+    // how high the part is that comes and goes above what the user works on: the rest stays in place
+    in property <length> shifts;
+    property <length> shifted;
+    // (a page that opens begins at its top, also when that part is there already)
+    property <bool> settled;
+    Timer { interval: 400ms; running: !root.settled; triggered => { root.shifted = root.shifts; root.settled = true; } }
+    changed shifts => {
+        if (root.settled) { sv.content-y = min(0px, sv.content-y - (root.shifts - root.shifted)); }
+        root.shifted = root.shifts;
     }
     sv := ScrollView {
         property <length> now: self.content-y;

@@ -3,29 +3,29 @@ import { Button, ComboBox, LineEdit, Switch, Palette } from "std-widgets.slint";
 import { Look, Icon, Ic, NavItem, Hint, PageTitle, SectionTitle, SettingCard, CreditCard, Card, StatusDot, Page, Gap, Mid, State, RowCard, EmptyCard, Heading, Nav } from "shared.slint";
 import { Machines, MachinesPage, PanelWindow } from "machines.slint";
 import { AppsPage } from "allapps.slint";
-export { Apps, AppRow, AwayRow } from "apps.slint";
-import { SetupPage, AddServer, OldShares, Servers } from "ubuntu.slint";
+export { Apps, AppRow, AppGroup, AwayRow } from "apps.slint";
+import { AddServer, OldShares, Servers } from "ubuntu.slint";
 export { Servers, ServerRow, ShareRow, SourceRow, DifferenceRow, OldRow, MovedRow } from "ubuntu.slint";
-import { Shares, SharesPage, NasRow, DatasetRow, ChangeRow, FoundRow } from "shares.slint";
-export { Shares, NasRow, DatasetRow, ChangeRow, FoundRow }
-export { WhoRow, PickRow, BulkRow } from "shared.slint";
-import { Copies, CopyRow } from "copies.slint";
+import { Shares, SharesPage, NasRow, DatasetRow, DatasetGroup, ChangeRow, FoundRow } from "shares.slint";
+export { Shares, NasRow, DatasetRow, DatasetGroup, ChangeRow, FoundRow }
+export { WhoRow, PickRow, BulkRow, ListWays } from "shared.slint";
+import { Copies, CopyRow, BackUpPage, CopyPage } from "copies.slint";
 export { Copies, CopyRow }
 import { People, PeoplePage, AccountRow } from "people.slint";
 export { People, AccountRow }
 import { Updates, UpdatesPage } from "updates.slint";
 export { Updates }
-import { GeneralPage, FirstIp } from "general.slint";
-import { Watch, PoolRow, WarnRow } from "watch.slint";
+import { GeneralPage, DefaultsPage, AddressesPage, FirstIp } from "general.slint";
+import { Watch, WarningsPage, PoolRow, WarnRow } from "watch.slint";
 export { Watch, PoolRow, WarnRow }
 export { FirstIp } from "general.slint";
-import { ConnectionsPage, ConnectionRow, LeftoverRow } from "connections.slint";
+import { ConnectionsPage, ConnectionRow, LeftoverRow, HostLine } from "connections.slint";
 export { ConnectionRow } from "connections.slint";
 import { New, StepRow, ShareChoice } from "create.slint";
 import { Sheets, SheetView, SheetPage, SheetLine, Meter } from "sheet.slint";
 export { Sheets, SheetPage, SheetLine, Meter }
-export { UnfinishedRow } from "machines.slint";
-export { LeftoverRow } from "connections.slint";
+export { UnfinishedRow, MachineGroup } from "machines.slint";
+export { HostLine, LeftoverRow } from "connections.slint";
 export { Look, Machines, PanelWindow, New, Nav, StepRow, ShareChoice }
 
 export struct IconTile { name: string, image: image }
@@ -51,9 +51,9 @@ component KeyPage inherits Page {
     callback use-own-key();
     callback copy-key();
     callback copy-private-key();
-    of: "Standard Setup";
+    of: "Machine Defaults";
     title: root.key-title;
-    back => { root.passphrase = ""; root.cancel-import(); Servers.opened = "setup"; }
+    back => { root.passphrase = ""; root.cancel-import(); Servers.opened = ""; }
     dirty: root.locked && root.passphrase != "";
     message: root.import-bad ? root.import-message : root.about;
     if root.has-key: RowCard {
@@ -226,9 +226,10 @@ export component MainWindow inherits Window {
     preferred-width: 1040px;
     preferred-height: 760px;
     min-width: 780px;
-    min-height: 480px;
+    min-height: 520px;
     background: Look.page;
-    // 10 overview, 0 machines, 11 apps, 2 connections, 3 general, 4 appearance, 5 about, 7 shares, 8 users and groups, 9 updates
+    // in the menu: 10 overview, 0 machines, 11 apps, 7 shares, 12 backups, 8 users and groups, 13 settings
+    // opened from Settings: 2 connections, 14 machine defaults, 15 warnings, 3 general, 4 appearance, 9 updates, 5 about
     in-out property <int> page <=> Nav.page;
     in property <bool> demo;
     property <int> going <=> Nav.going;
@@ -247,19 +248,34 @@ export component MainWindow inherits Window {
         Servers.opened = "";
         Servers.inside = 0;
         New.open = false;
+        root.came-from = "";
         root.opened = key;
     }
     public function go(to: int) {
+        // (Back leads there, and not always to Settings)
+        if (root.is-setting(to) && to != root.page) { root.from = root.is-setting(root.page) || (root.page == 13) ? 13 : root.page; }
+        root.came-from = "";
         Nav.asking = false;
         Nav.dirty = false;
         Nav.at = 0px;
         root.close-all();
         root.page = to;
     }
+    pure function is-setting(p: int) -> bool { return p == 2 || p == 3 || p == 4 || p == 5 || p == 9 || p == 14 || p == 15; }
+    // the page that a page of the settings was opened from, and its title
+    property <int> from: 13;
+    pure function title-of(p: int) -> string { return p == 10 ? "Overview" : p == 0 ? "Machines" : p == 11 ? "Apps" : p == 7 ? "Shares" : p == 12 ? "Backups" : p == 8 ? "Users and Groups" : "Settings"; }
+    property <string> of: root.title-of(root.from);
+    // the page that the page of a machine was opened from, if that is not the list
+    in-out property <string> came-from;
+    callback went-back();
+    public function press-back() { Nav.key-back += 1; }
+    public function take-keys() { keys.focus(); }
     // back to the list on every page
     public function close-all() {
         Sheets.close();
         root.opened = "";
+        root.addresses = false;
         root.ask = 0;
         New.open = false;
         if (Machines.selecting) { Machines.select(false); }
@@ -294,7 +310,13 @@ export component MainWindow inherits Window {
     in-out property <int> c-form;
     in property <ConnectionRow> c-row;
     in-out property <bool> c-replacing;
-    callback add-connection();
+    in property <bool> c-cluster;
+    in-out property <[HostLine]> c-hosts;
+    in-out property <bool> c-hosts-changed;
+    in property <string> c-nameless;
+    callback add-host();
+    callback drop-host(int);
+    callback add-connection(bool);
     in property <ConnectionRow> unifi;
     in-out property <string> u-address;
     in-out property <string> u-user;
@@ -320,6 +342,9 @@ export component MainWindow inherits Window {
     callback save-connection();
 
     in property <bool> has-key;
+    property <string> key-title: root.key-imported ? "Your Imported Key" : "SSH Key of This PC";
+    // the page First Addresses is open
+    in-out property <bool> addresses;
     in property <string> key-details;
     in property <bool> key-copied;
     in-out property <string> ssh-user;
@@ -369,7 +394,17 @@ export component MainWindow inherits Window {
     callback open-licenses();
     callback open-logs();
 
-    HorizontalLayout {
+    forward-focus: keys;
+    keys := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(e) => {
+            if (e.text == Key.Escape) { Nav.key-back += 1; return accept; }
+            if (e.text == Key.F5) { Nav.key-check += 1; return accept; }
+            if (e.modifiers.control && !e.modifiers.alt && (e.text == "f" || e.text == "F")) { Nav.key-find += 1; return accept; }
+            return reject;
+        }
+        HorizontalLayout {
         Rectangle {
             width: Look.window-width < 900px ? 210px : 250px;
             VerticalLayout {
@@ -392,40 +427,54 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
-                NavItem { icon: Ic.home; text: "Overview"; selected: root.page == 10; clicked => { root.visit(10); } }
-                NavItem { icon: Ic.desktop; text: "Machines"; selected: root.page == 0; clicked => { root.visit(0); } }
-                NavItem { icon: Ic.apps; text: "Apps"; selected: root.page == 11; clicked => { root.visit(11); } }
+                NavItem { icon: Ic.home; text: "Overview"; count: Nav.problems; problem: true; selected: root.page == 10; clicked => { root.visit(10); } }
+                NavItem { icon: Ic.desktop; text: "Machines"; count: Nav.updates; brief: Nav.updates-brief; selected: root.page == 0; clicked => { root.visit(0); } }
+                NavItem { icon: Ic.apps; text: "Apps"; count: Nav.apps; problem: true; selected: root.page == 11; clicked => { root.visit(11); } }
                 NavItem { icon: Ic.share; text: "Shares"; selected: root.page == 7; clicked => { root.visit(7); } }
+                NavItem { icon: Ic.shield; text: "Backups"; count: Nav.backups; brief: ""; selected: root.page == 12; clicked => { root.visit(12); } }
                 NavItem { icon: Ic.person; text: "Users and Groups"; selected: root.page == 8; clicked => { root.visit(8); } }
-                NavItem { icon: Ic.plug; text: "Connections"; selected: root.page == 2; clicked => { root.visit(2); } }
-                NavItem { icon: Ic.gear; text: "General"; selected: root.page == 3; clicked => { root.visit(3); } }
-                NavItem { icon: Ic.color; text: "Appearance"; selected: root.page == 4; clicked => { root.visit(4); } }
-                NavItem { icon: Ic.sync; text: "Updates"; selected: root.page == 9; clicked => { root.visit(9); } }
-                NavItem { icon: Ic.info; text: "About"; selected: root.page == 5; clicked => { root.visit(5); } }
                 Rectangle { vertical-stretch: 1; }
-                HorizontalLayout {
+                if root.demo: HorizontalLayout {
                     padding-left: 8px;
                     padding-right: 8px;
-                    Hint { text: root.demo ? "Demo with made-up servers. Nothing is saved." : "Changes are saved as you make them, or with Save where a page has it."; color: Look.text-faint; }
+                    padding-bottom: 6px;
+                    Hint { text: "Demo with made-up servers. Nothing is saved."; color: Look.text-faint; }
                 }
+                NavItem { icon: Ic.gear; text: "Settings"; selected: root.page == 13 || root.is-setting(root.page); clicked => { root.visit(13); } }
             }
         }
         Rectangle {
             horizontal-stretch: 1;
             clip: true;
-            property <string> key-title: root.key-imported ? "Your Imported Key" : "SSH Key of This PC";
             // (two, so that one page never goes on where another was)
             if Sheets.open && mod(Sheets.number, 2) == 0: SheetView { s: Sheets.now; }
             if Sheets.open && mod(Sheets.number, 2) == 1: SheetView { s: Sheets.now; }
             if root.page == 10 && !Sheets.open && Servers.opened == "": SheetView { s: Sheets.overview; }
-            if root.page == 0 && !Sheets.open && Servers.opened == "": MachinesPage { opened <=> root.opened; ask <=> root.ask; connections => { root.go(2); } }
+            if root.page == 0 && !Sheets.open && Servers.opened == "": MachinesPage { opened <=> root.opened; ask <=> root.ask; came-from: root.came-from; went-back => { root.went-back(); } connections => { root.go(2); } }
             if root.page == 0 && !Sheets.open && Servers.opened == "add": AddServer { }
             if (root.page == 0 || root.page == 10) && !Sheets.open && Servers.opened == "old": OldShares { }
-            if root.page == 0 && !Sheets.open && Servers.opened == "setup": SetupPage {
+            if root.page == 13 && !Sheets.open: SheetView { s: Sheets.settings; }
+            if root.page == 14 && !Sheets.open && Servers.opened != "key" && root.addresses: AddressesPage {
+                hosts: root.first-ips;
+                first-ip(k, t) => { root.first-ip(k, t); }
+                message: root.ip-message;
+                back => { root.addresses = false; }
+            }
+            if root.page == 15 && !Sheets.open: WarningsPage { of: root.of; back => { root.go(root.from); } }
+            if root.page == 14 && !Sheets.open && Servers.opened != "key" && !root.addresses: DefaultsPage {
+                of: root.of;
+                back => { root.go(root.from); }
+                proxmox-pattern <=> root.proxmox-pattern;
+                dns-pattern <=> root.dns-pattern;
+                pattern-hint: root.pattern-hint;
+                pattern-message: root.pattern-message;
+                patterns-edited => { root.patterns-edited(); }
+                any-host: root.first-ips.length > 0;
+                open-addresses => { root.addresses = true; }
                 user <=> root.ssh-user;
                 user-bad: root.ssh-user-bad;
                 has-key: root.has-key;
-                key-title: parent.key-title;
+                key-title: root.key-title;
                 key-details: root.key-details;
                 copied: root.key-copied;
                 time-zone <=> root.time-zone;
@@ -437,9 +486,9 @@ export component MainWindow inherits Window {
                 copy-key => { root.copy-key(); }
                 make-key => { root.make-key(); }
             }
-            if root.page == 0 && !Sheets.open && Servers.opened == "key": KeyPage {
+            if root.page == 14 && !Sheets.open && Servers.opened == "key": KeyPage {
                 has-key: root.has-key;
-                key-title: parent.key-title;
+                key-title: root.key-title;
                 copied: root.key-copied;
                 about: root.ssh-message;
                 private-copied: root.private-copied;
@@ -458,6 +507,8 @@ export component MainWindow inherits Window {
             }
             if root.page == 11 && !Sheets.open: AppsPage { }
             if root.page == 2 && !Sheets.open: ConnectionsPage {
+                of: root.of;
+                leave-page => { root.go(root.from); }
                 rows: root.connections;
                 form <=> root.c-form;
                 unifi: root.unifi;
@@ -475,7 +526,13 @@ export component MainWindow inherits Window {
                 remove-left(mac) => { root.remove-left(mac); }
                 current: root.c-row;
                 replacing <=> root.c-replacing;
-                add => { root.add-connection(); }
+                cluster: root.c-cluster;
+                hosts <=> root.c-hosts;
+                hosts-changed <=> root.c-hosts-changed;
+                nameless: root.c-nameless;
+                add-host => { root.add-host(); }
+                drop-host(i) => { root.drop-host(i); }
+                add(cluster) => { root.add-connection(cluster); }
                 back => { root.edit-connection(""); }
                 name <=> root.c-name;
                 address <=> root.c-address;
@@ -492,20 +549,16 @@ export component MainWindow inherits Window {
             if root.page == 3 && !Sheets.open: GeneralPage {
                 autostart <=> root.autostart;
                 set-autostart(on) => { root.set-autostart(on); }
-                proxmox-pattern <=> root.proxmox-pattern;
-                dns-pattern <=> root.dns-pattern;
-                pattern-hint: root.pattern-hint;
-                pattern-message: root.pattern-message;
-                patterns-edited => { root.patterns-edited(); }
-                hosts: root.first-ips;
-                first-ip(k, t) => { root.first-ip(k, t); }
-                ip-message: root.ip-message;
+                of: root.of;
+                back => { root.go(root.from); }
                 file-message: root.file-message;
                 file-bad: root.file-bad;
                 save-file => { root.save-file(); }
                 load-file => { root.load-file(); }
             }
             if root.page == 4 && !Sheets.open: AppearancePage {
+                of: root.of;
+                back => { root.go(root.from); }
                 theme-index <=> root.theme-index;
                 match-icon <=> root.match-icon;
                 scheme-index <=> root.scheme-index;
@@ -517,9 +570,13 @@ export component MainWindow inherits Window {
                 pick-icon(i) => { root.pick-icon(i); }
             }
             if root.page == 7 && !Sheets.open: SharesPage { connections => { root.go(2); } }
+            if root.page == 12 && !Sheets.open && Copies.of != "": BackUpPage { }
+            if root.page == 12 && !Sheets.open && Copies.opened != "": CopyPage { }
+            if root.page == 12 && !Sheets.open && Copies.of == "" && Copies.opened == "": SheetView { s: Sheets.backups; finds: Sheets.finds; find <=> Sheets.find; found => { Sheets.searched(); } ways: Sheets.ways; way(which, i) => { Sheets.way(which, i); } }
             if root.page == 8 && !Sheets.open: PeoplePage { connections => { root.go(2); } }
-            if root.page == 9 && !Sheets.open: UpdatesPage { version: root.version; }
-            if root.page == 5 && !Sheets.open: AboutPage { version: root.version; open-licenses => { root.open-licenses(); } open-link(to) => { root.open-link(to); } open-logs => { root.open-logs(); } }
+            if root.page == 9 && !Sheets.open: UpdatesPage { of: root.of; back => { root.go(root.from); } version: root.version; }
+            if root.page == 5 && !Sheets.open: AboutPage { of: root.of; back => { root.go(root.from); } version: root.version; open-licenses => { root.open-licenses(); } open-link(to) => { root.open-link(to); } open-logs => { root.open-logs(); } }
+        }
         }
     }
 }

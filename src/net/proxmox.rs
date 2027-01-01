@@ -3,8 +3,8 @@
 
 use crate::core::create::{Network, Place, Storage};
 use crate::core::watch::Space;
-use crate::core::machines::{Action, Guest, Machine, Node, Reading};
-use crate::core::settings::Peer;
+use crate::core::machines::{self, Action, Guest, Machine, Node, Reading};
+use crate::core::settings::{Connection, Peer};
 use crate::net::tls::{pinned_config, PinState};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -77,6 +77,7 @@ struct Resource {
     maxdisk: u64,
     plugintype: String,
     shared: u8,
+    uptime: u64,
 }
 
 /// A machine or a container, and its network cards.
@@ -232,16 +233,26 @@ struct Known {
 }
 
 /// A way to the server: "host" or "host:port" as in the settings, and the start of its API.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Way {
     address: String,
     base: String,
+    /// Its name in the cluster; empty until it is known.
+    node: String,
+    /// The user put it in the list. The others are hosts that the cluster told of.
+    typed: bool,
+    /// It answered for another cluster.
+    foreign: bool,
 }
 
 impl Way {
     fn to(address: &str) -> Way {
         let base = if address.contains(':') { format!("https://{address}/api2/json") } else { format!("https://{address}:8006/api2/json") };
-        Way { address: address.into(), base }
+        Way { address: address.into(), base, ..Default::default() }
+    }
+
+    fn typed(p: &Peer) -> Way {
+        Way { node: p.name.clone(), typed: true, ..Way::to(&p.address) }
     }
 
     fn host(&self) -> &str {
@@ -262,11 +273,15 @@ async fn dns_name(node: &str, like: &str) -> Option<String> {
 }
 
 /// One server, or one cluster: every host of a cluster answers for all of them, so when one is
-/// off the next one is asked.
+/// off the next one is asked, in the order of the user's list. It goes back to one higher up
+/// when that answers again.
 pub struct Client {
-    /// The one from the settings first, then the other hosts of its cluster.
+    /// Those from the settings first, then the other hosts of the cluster.
     ways: Mutex<Vec<Way>>,
     now: AtomicUsize,
+    /// The name of the cluster that was read, and its hosts. None: nothing was read yet.
+    known: Mutex<Option<(String, Vec<String>)>>,
+    looked: Mutex<Option<std::time::Instant>>,
     peers: Mutex<Vec<Peer>>,
     peers_read: Mutex<Option<std::time::Instant>>,
     /// When the token had all rights. They are not asked for again for an hour.
@@ -278,12 +293,29 @@ pub struct Client {
 }
 
 impl Client {
-    /// `address` is host or host:port; `pins` holds the certificate seen before, if any; `peers`
-    /// are the other hosts of the cluster, as known from last time.
-    pub fn new(address: &str, peers: &[Peer], token_id: &str, secret: &str, pins: Arc<Mutex<PinState>>) -> Client {
-        let c = Client::with_ways(vec![Way::to(address)], token_id, secret, pins);
-        c.use_peers(peers.to_vec());
+    /// `pins` gets the certificates seen before, by host.
+    pub fn new(to: &Connection, secret: &str, pins: Arc<Mutex<PinState>>) -> Client {
+        let hosts = to.order();
+        for h in hosts.iter().filter(|h| !h.fingerprint.is_empty()) {
+            pins.lock().unwrap().pinned.insert(h.host().into(), h.fingerprint.clone());
+        }
+        let c = Client::with_ways(hosts.iter().map(Way::typed).collect(), &to.token_id, secret, pins);
+        if !to.cluster.is_empty() {
+            *c.known.lock().unwrap() = Some((to.cluster.clone(), to.peers.iter().map(|p| p.name.clone()).collect()));
+        } else if hosts.len() > 1 && hosts.iter().any(|h| !h.name.is_empty()) {
+            // (one of them was read, and it is in no cluster)
+            *c.known.lock().unwrap() = Some(Default::default());
+        }
+        c.use_peers(to.peers.clone());
         c
+    }
+
+    /// The user's list with what is known of each by now.
+    pub fn hosts(&self) -> Vec<Peer> {
+        let ways = self.ways.lock().unwrap();
+        let pins = self.pins.lock().unwrap();
+        let of = |w: &Way| Peer { name: w.node.clone(), address: w.address.clone(), fingerprint: pins.pinned.get(w.host()).filter(|_| !w.foreign).cloned().unwrap_or_default() };
+        ways.iter().filter(|w| w.typed).map(of).collect()
     }
 
     fn with_ways(ways: Vec<Way>, token_id: &str, secret: &str, pins: Arc<Mutex<PinState>>) -> Client {
@@ -299,6 +331,8 @@ impl Client {
         Client {
             ways: Mutex::new(ways),
             now: AtomicUsize::new(0),
+            known: Mutex::default(),
+            looked: Mutex::default(),
             peers: Mutex::default(),
             peers_read: Mutex::default(),
             rights_read: Mutex::default(),
@@ -328,19 +362,25 @@ impl Client {
     fn use_peers(&self, peers: Vec<Peer>) {
         let now = self.way();
         let mut ways = self.ways.lock().unwrap();
-        ways.truncate(1);
+        let before: Vec<Way> = ways.iter().filter(|w| !w.typed).cloned().collect();
+        ways.retain(|w| w.typed);
         let mut pins = self.pins.lock().unwrap();
         for p in &peers {
             // (the one in use proves itself: its certificate is the pinned one already)
-            if p.address != now.host() {
+            if p.address != now.host() && !p.fingerprint.is_empty() {
                 pins.pinned.insert(p.address.clone(), p.fingerprint.clone());
             }
-            if p.address != ways[0].host() {
-                ways.push(Way::to(&p.address));
+            match ways.iter_mut().find(|w| w.host() == p.address || w.node == p.name) {
+                Some(w) => w.node = p.name.clone(),
+                None => {
+                    let foreign = before.iter().any(|w| w.address == p.address && w.foreign);
+                    ways.push(Way { node: p.name.clone(), foreign, ..Way::to(&p.address) });
+                }
             }
         }
         // the list can have another order than before
-        self.now.store(ways.iter().position(|w| w.address == now.address).unwrap_or(0), Ordering::Relaxed);
+        let place = ways.iter().position(|w| w.address == now.address).or(ways.iter().position(|w| !now.node.is_empty() && w.node == now.node));
+        self.now.store(place.unwrap_or(0), Ordering::Relaxed);
         *self.peers.lock().unwrap() = peers;
     }
 
@@ -358,7 +398,8 @@ impl Client {
         for n in nodes {
             let before = known.iter().find(|p| p.name == n.name).cloned();
             // (a host that DNS does not know can't be asked in place of this one)
-            let Some(address) = dns_name(&n.name, self.first().host()).await else {
+            let typed = || self.ways.lock().unwrap().iter().find(|w| w.typed && w.node == n.name && !crate::core::settings::is_ip(&w.address)).map(|w| w.host().to_string());
+            let Some(address) = dns_name(&n.name, self.first().host()).await.or_else(typed) else {
                 log::info!("DNS does not know the host {}", n.name);
                 peers.extend(before);
                 continue;
@@ -406,26 +447,79 @@ impl Client {
     }
 
     pub(crate) async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
-        self.send(self.http.get(format!("{}{path}", self.way().base))).await
+        self.get_at(&self.way(), path).await
     }
 
-    /// Reads everything the windows show. When the server does not answer, another host of its
-    /// cluster is asked.
+    async fn get_at<T: DeserializeOwned>(&self, way: &Way, path: &str) -> Result<T, Error> {
+        self.send(self.http.get(format!("{}{path}", way.base))).await
+    }
+
+    /// Asks a host who it is, and keeps that. True: it leads to the same cluster as the others, so
+    /// it can be used. The numbers of machines would mean other machines anywhere else. `whole`:
+    /// its cluster must have a majority too, which a host that has just started may not see yet.
+    async fn try_way(&self, way: &Way, whole: bool) -> bool {
+        let Ok(members) = self.get_at::<Vec<Member>>(way, "/cluster/status").await else { return false };
+        let cluster = members.iter().find(|m| m.r#type == "cluster");
+        let ours = match &*self.known.lock().unwrap() {
+            None => true,
+            Some((name, nodes)) => cluster.is_some_and(|c| &c.name == name) && (nodes.is_empty() || members.iter().any(|m| m.r#type == "node" && nodes.contains(&m.name))),
+        };
+        let here = members.iter().find(|m| m.local == Some(1)).map(|m| m.name.clone()).unwrap_or_default();
+        let mut ways = self.ways.lock().unwrap();
+        if let Some(w) = ways.iter_mut().find(|w| w.address == way.address) {
+            if w.foreign == ours {
+                log::info!("{} {}", way.address, if ours { "is of this cluster" } else { "is not of this cluster, so it is not used" });
+            }
+            w.foreign = !ours;
+            w.node = if ours { here } else { String::new() };
+        }
+        ours && (!whole || cluster.is_none_or(|c| c.quorate != Some(0)))
+    }
+
+    fn take(&self, way: &Way) {
+        let ways = self.ways.lock().unwrap();
+        if let Some(i) = ways.iter().position(|w| w.address == way.address) {
+            self.now.store(i, Ordering::Relaxed);
+        }
+    }
+
+    /// Goes back to a host higher up in the list once it answers again, and finds out which hosts
+    /// the typed names lead to. Asks at most every half minute, and can be dropped at any time.
+    pub async fn look_around(&self) {
+        let ways = self.ways.lock().unwrap().clone();
+        let now = self.now.load(Ordering::Relaxed);
+        // (only a cluster that was read can tell a host of it from another)
+        if self.known.lock().unwrap().is_none() || self.looked.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+            return;
+        }
+        *self.looked.lock().unwrap() = Some(std::time::Instant::now());
+        let asked = ways.iter().enumerate().filter(|(i, w)| *i < now || *i > now && w.typed && w.node.is_empty());
+        futures_util::future::join_all(asked.map(|(i, w)| async move {
+            // (of several, the one highest up stays)
+            if self.try_way(w, true).await && i < self.now.load(Ordering::Relaxed) {
+                log::info!("back to {}", w.address);
+                self.take(w);
+            }
+        }))
+        .await;
+    }
+
+    /// Reads everything the windows show. When the server does not answer, the other hosts of its
+    /// cluster are asked, from the top of the list.
     pub async fn read(&self) -> Result<Reading, Error> {
         let r = self.read_here().await;
-        let count = self.ways.lock().unwrap().len();
-        if r != Err(Error::NoAnswer) || count < 2 {
+        if r != Err(Error::NoAnswer) {
             return r;
         }
-        let was = self.now.load(Ordering::Relaxed);
-        for i in (1..count).map(|i| (was + i) % count) {
-            self.now.store(i, Ordering::Relaxed);
-            if self.get::<Version>("/version").await.is_ok() {
+        let was = self.way().address;
+        let ways = self.ways.lock().unwrap().clone();
+        for w in ways.iter().filter(|w| w.address != was) {
+            if self.try_way(w, false).await {
                 log::info!("another host of the cluster answers");
+                self.take(w);
                 return self.read_here().await;
             }
         }
-        self.now.store(was, Ordering::Relaxed);
         r
     }
 
@@ -445,6 +539,7 @@ impl Client {
     }
 
     async fn read_here(&self) -> Result<Reading, Error> {
+        let way = self.way();
         let version: Version = self.get("/version").await?;
         let members: Vec<Member> = self.get("/cluster/status").await?;
         let all: Vec<Resource> = self.get("/cluster/resources").await?;
@@ -466,7 +561,7 @@ impl Client {
             let mut n = Node { name: m.name.clone(), address: m.ip.clone(), online: m.online != Some(0), ..Default::default() };
             for x in all.iter().filter(|x| x.node == m.name) {
                 match x.r#type.as_str() {
-                    "node" => (n.memory_used, n.memory, n.cpu, n.cpus) = (x.mem, x.maxmem, x.cpu, x.maxcpu as u32),
+                    "node" => (n.memory_used, n.memory, n.cpu, n.cpus, n.uptime) = (x.mem, x.maxmem, x.cpu, x.maxcpu as u32, x.uptime),
                     "storage" => {
                         n.storage_used += x.disk;
                         n.storage += x.maxdisk;
@@ -524,11 +619,21 @@ impl Client {
                 });
             }
         }
+        *self.known.lock().unwrap() = Some((r.cluster.clone(), r.nodes.iter().map(|n| n.name.clone()).collect()));
+        let here = members.iter().find(|m| m.local == Some(1)).map(|m| m.name.clone()).unwrap_or_default();
+        {
+            let mut ways = self.ways.lock().unwrap();
+            if let Some(w) = ways.iter_mut().find(|w| w.address == way.address) {
+                (w.node, w.foreign) = (here.clone(), false);
+            }
+        }
         // (Proxmox gives them in any order, and names can repeat)
         r.machines.sort_by_cached_key(|m| (m.name.to_lowercase(), m.vmid));
         self.read_peers(&r.nodes).await;
         r.peers = self.peers.lock().unwrap().clone();
-        let here = members.iter().find(|m| m.local == Some(1)).map(|m| m.name.clone()).unwrap_or_default();
+        // (a host that got its name is there only once)
+        self.use_peers(r.peers.clone());
+        r.ways = self.ways.lock().unwrap().iter().map(|w| machines::Way { address: w.address.clone(), node: w.node.clone(), used: w.address == way.address, foreign: w.foreign }).collect();
         r.instead = if self.now.load(Ordering::Relaxed) == 0 { String::new() } else { here };
         Ok(r)
     }
@@ -821,7 +926,7 @@ pub(crate) mod tests {
     /// A made-up Proxmox: answers each request with what `answer` returns for "GET /path".
     pub async fn server(answer: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static) -> Client {
         let base = serve(answer).await + "/api2/json";
-        Client::with_ways(vec![Way { address: "test".into(), base }], "crawlspace@pve!app", "secret", Arc::default())
+        Client::with_ways(vec![Way { address: "test".into(), base, typed: true, ..Default::default() }], "crawlspace@pve!app", "secret", Arc::default())
     }
 
     /// The same for any server. Returns the start of its URLs.
@@ -922,8 +1027,8 @@ pub(crate) mod tests {
         let a = &r.nodes[0];
         assert_eq!((a.name.as_str(), a.online, a.memory_used, a.memory, a.storage_used, a.storage), ("a", true, 10, 100, 6, 57));
         assert!(!r.nodes[1].online);
-        // DNS does not know the hosts of this cluster
-        assert_eq!(r.peers, []);
+        // DNS does not know the hosts of this cluster, only the name that was typed for one
+        assert_eq!(r.peers.iter().map(|p| (p.name.as_str(), p.address.as_str())).collect::<Vec<_>>(), [("a", "test")]);
         assert_eq!(r.machines.iter().map(|m| (m.name.as_str(), m.away)).collect::<Vec<_>>(), [("desk", false), ("dns", false), ("Files", false), ("old", true), ("web", false)]);
         assert_eq!(r.machines[0].guest, Guest { system: Some("Windows".into()), windows: true, ..Default::default() });
         let m = &r.machines[1];
@@ -1026,9 +1131,62 @@ pub(crate) mod tests {
         })
         .await;
         // the first way leads nowhere
-        c.ways.lock().unwrap().insert(0, Way { address: "gone".into(), base: "http://127.0.0.1:1/api2/json".into() });
+        c.ways.lock().unwrap().insert(0, Way { address: "gone".into(), base: "http://127.0.0.1:1/api2/json".into(), typed: true, ..Default::default() });
         let r = c.read().await.unwrap();
         assert_eq!((r.instead.as_str(), c.address().as_str()), ("b", "test"));
+    }
+
+    /// A host of a cluster, and whether it answers.
+    async fn member(name: &'static str, cluster: &'static str, up: Arc<std::sync::atomic::AtomicBool>, quorate: u8) -> Way {
+        let c = server(move |line, _| {
+            let body = match line {
+                "GET /version" => r#"{"version":"9.3.1"}"#.to_string(),
+                "GET /cluster/status" => format!(r#"[{{"type":"cluster","name":"{cluster}","quorate":{quorate}}},{{"type":"node","name":"no-dns-a","online":1,"local":{}}},{{"type":"node","name":"no-dns-b","online":1,"local":{}}}]"#, (name == "no-dns-a") as u8, (name == "no-dns-b") as u8),
+                _ => "[]".into(),
+            };
+            (if up.load(Ordering::Relaxed) { 200 } else { 595 }, format!(r#"{{"data":{body}}}"#))
+        })
+        .await;
+        let base = c.way().base;
+        Way { address: format!("{name}-{cluster}"), base, typed: true, ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn the_order_of_the_hosts_counts() {
+        let on = |b| Arc::new(std::sync::atomic::AtomicBool::new(b));
+        let (one, two) = (on(true), on(true));
+        let ways = vec![member("no-dns-a", "home", one.clone(), 1).await, member("no-dns-a", "other", on(true), 1).await, member("no-dns-b", "home", two.clone(), 1).await];
+        let c = Client::with_ways(ways, "x", "y", Arc::default());
+        assert_eq!(c.read().await.unwrap().instead, "");
+        // the first one is off: the second is of another cluster, though its hosts have the same names
+        one.store(false, Ordering::Relaxed);
+        let r = c.read().await.unwrap();
+        assert_eq!((r.instead.as_str(), c.address().as_str()), ("no-dns-b", "no-dns-b-home"));
+        assert_eq!(r.ways.iter().map(|w| (w.node.as_str(), w.used, w.foreign)).collect::<Vec<_>>(), [("no-dns-a", false, false), ("", false, true), ("no-dns-b", true, false)]);
+        // it is still off, and then it is back
+        c.look_around().await;
+        assert_eq!(c.address(), "no-dns-b-home");
+        one.store(true, Ordering::Relaxed);
+        c.look_around().await;
+        assert_eq!(c.address(), "no-dns-b-home", "not asked again so soon");
+        *c.looked.lock().unwrap() = None;
+        c.look_around().await;
+        assert_eq!(c.address(), "no-dns-a-home");
+        // with all of them off it says so, and stays
+        one.store(false, Ordering::Relaxed);
+        two.store(false, Ordering::Relaxed);
+        assert_eq!(c.read().await, Err(Error::NoAnswer));
+        assert_eq!(c.address(), "no-dns-a-home");
+    }
+
+    #[tokio::test]
+    async fn a_host_that_is_not_ready_waits() {
+        let on = || Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let c = Client::with_ways(vec![member("no-dns-a", "home", on(), 0).await, member("no-dns-b", "home", on(), 1).await], "x", "y", Arc::default());
+        c.now.store(1, Ordering::Relaxed);
+        c.read().await.unwrap();
+        c.look_around().await;
+        assert_eq!(c.address(), "no-dns-b-home");
     }
 
     #[tokio::test]
@@ -1042,7 +1200,8 @@ pub(crate) mod tests {
         let pins: Arc<Mutex<PinState>> = Arc::default();
         pins.lock().unwrap().pinned.insert("10.0.0.1".into(), "mine".into());
         let peer = |n: &str, f: &str| Peer { name: n.into(), address: format!("10.0.0.{n}"), fingerprint: f.into() };
-        let c = Client::new("10.0.0.1", &[peer("1", "other"), peer("2", "two")], "x", "y", pins.clone());
+        let to = Connection { address: "10.0.0.1".into(), peers: vec![peer("1", "other"), peer("2", "two")], ..Default::default() };
+        let c = Client::new(&to, "y", pins.clone());
         assert_eq!(c.ways.lock().unwrap().iter().map(|w| w.address.clone()).collect::<Vec<_>>(), ["10.0.0.1", "10.0.0.2"]);
         // nobody changes the pin of the host in use from the side
         assert_eq!(pins.lock().unwrap().pinned["10.0.0.1"], "mine");
@@ -1057,7 +1216,7 @@ pub(crate) mod tests {
         for (code, want) in [(401, Error::TokenRefused), (403, Error::NotAllowed), (595, Error::NoAnswer)] {
             assert_eq!(server(move |_, _| (code, String::new())).await.read().await, Err(want));
         }
-        let c = Client::with_ways(vec![Way { address: "test".into(), base: "http://127.0.0.1:1/api2/json".into() }], "x", "y", Arc::default());
+        let c = Client::with_ways(vec![Way { address: "test".into(), base: "http://127.0.0.1:1/api2/json".into(), typed: true, ..Default::default() }], "x", "y", Arc::default());
         assert_eq!(c.read().await, Err(Error::NoAnswer));
     }
 
@@ -1090,7 +1249,7 @@ pub(crate) mod tests {
     async fn another_certificate_is_refused_until_it_is_trusted() {
         let pins: Arc<Mutex<PinState>> = Arc::default();
         let ask = |port| {
-            let c = Client::new(&format!("127.0.0.1:{port}"), &[], "crawlspace@pve!app", "secret", pins.clone());
+            let c = Client::new(&Connection { address: format!("127.0.0.1:{port}"), ..Default::default() }, "secret", pins.clone());
             async move { c.get::<Version>("/version").await.map(|v| v.version) }
         };
         let first = tls_server().await;

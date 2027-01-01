@@ -49,6 +49,33 @@ pub struct Task {
     pub why: String,
     /// There is a whole copy.
     pub whole: bool,
+    /// How far it is while it runs.
+    pub moved: Moved,
+}
+
+/// How much of a copy went over, as far as the TrueNAS says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Moved {
+    pub percent: Option<u8>,
+    /// In bytes. 0: not known.
+    pub sent: u64,
+    pub total: u64,
+}
+
+impl Moved {
+    /// From the state of a replication task, or from the job that runs it.
+    fn read(state: &Value, job: &Value) -> Moved {
+        let p = &state["progress"];
+        let n = |new: &str, old: &str| p[new].as_u64().or(p[old].as_u64()).unwrap_or(0);
+        let (sent, total) = (n("bytes_sent", "current"), n("bytes_total", "total"));
+        let percent = if total > 0 { Some(sent as f64 * 100.0 / total as f64) } else { job["progress"]["percent"].as_f64().filter(|p| *p > 0.0) };
+        Moved { percent: percent.map(|p| p.clamp(0.0, 100.0) as u8), sent, total }
+    }
+
+    /// "12 GB of 38 GB", or "".
+    pub fn text(&self) -> String {
+        if self.total == 0 { String::new() } else { super::pages::of(self.sent.min(self.total), self.total) }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -58,6 +85,8 @@ pub enum Went {
     Running,
     Good,
     Bad,
+    /// The user stopped it. The next night it goes on.
+    Stopped,
     Off,
 }
 
@@ -91,6 +120,7 @@ pub fn task(v: &Value) -> Option<(String, Task)> {
         at: s["datetime"]["$date"].as_i64(),
         why: s["error"].as_str().or(s["reason"].as_str()).unwrap_or_default().trim().into(),
         whole: s["last_snapshot"].is_string(),
+        moved: if went == Went::Running { Moved::read(s, &v["job"]) } else { Moved::default() },
     };
     Some((v["target_dataset"].as_str()?.into(), task))
 }
@@ -145,7 +175,22 @@ pub fn is_free(id: &str, taken: &[String]) -> bool {
     !taken.iter().any(|t| t.eq_ignore_ascii_case(id))
 }
 
+/// How a stop is remembered: TrueNAS itself only says that the copy failed then.
+pub fn stop_mark(on: &str, id: &str, at: i64) -> String {
+    format!("copy {on}/{id} {at}")
+}
+
 impl Copy {
+    /// A failure that was a stop by the user is none.
+    pub fn mark_stopped(&mut self, on: &str, marks: &[String], stopping: bool) {
+        let id = self.id.clone();
+        if let Some(t) = self.task.as_mut().filter(|t| t.went == Went::Bad) {
+            if stopping || t.at.is_some_and(|at| marks.contains(&stop_mark(on, &id, at))) {
+                t.went = Went::Stopped;
+            }
+        }
+    }
+
     /// The dataset with this name in the pool of the copy.
     pub fn at(&self, name: &str) -> String {
         format!("{}/{name}", self.id.split('/').next().unwrap_or_default())
@@ -161,10 +206,12 @@ impl Copy {
         let of = format!("Copy of {} on {}", t.source, t.host);
         let when = t.at.map(|at| when(at, now)).unwrap_or_default();
         match t.went {
+            Went::Running if t.moved.total > 0 => (Went::Running, "Copying…", format!("{of}. {} copied", t.moved.text())),
             Went::Running => (Went::Running, "Copying…", if !self.path.is_empty() { format!("{of}, {}", size(self.used)) } else { format!("{of}. The first time takes a while, as everything is copied") }),
             Went::Good if t.whole => (Went::Good, "Up to date", format!("{of}, {}. Last copied {when}", size(self.used))),
             Went::Good => (Went::Good, "Nothing new", format!("{of}. Last looked {when}")),
             Went::Bad => (Went::Bad, "Failed", format!("{of}. It failed {when}. {}", sentence(&t.why))),
+            Went::Stopped => (Went::Stopped, "Stopped", format!("{of}. You stopped it {when}. The next time is at {:02}:15", t.hour)),
             Went::Waiting => (Went::Waiting, "Waiting", format!("{of}. The next time is at {:02}:15", t.hour)),
             Went::Off => (Went::Off, "Turned off", format!("{of}. Somebody turned it off on the web page of the TrueNAS")),
         }
@@ -175,13 +222,14 @@ impl Copy {
         let t = self.task.as_ref().filter(|t| w.backups && t.went != Went::Off)?;
         let old = t.at.map_or(0, |at| (now - at) / DAY);
         let name = t.source.rsplit('/').next().unwrap_or(&t.source);
+        let what = if t.went == Went::Bad { "failed" } else { "old" };
         let (state, title, text) = match t.went {
             Went::Bad => (Is::Bad, format!("The Backup of {name} Failed"), format!("{} on {} was not copied to {on}. {}", t.source, t.host, sentence(&t.why))),
-            Went::Good | Went::Waiting if old >= 3 => (Is::Bad, format!("The Backup of {name} Is {old} Days Old"), format!("{on} did not copy {} from {} since then. Open it on the Shares page and press Back Up Now.", t.source, t.host)),
+            Went::Good | Went::Waiting if old >= 3 => (Is::Bad, format!("The Backup of {name} Is {old} Days Old"), format!("{on} did not copy {} from {} since then. Open it on the Backups page and press Back Up Now.", t.source, t.host)),
             Went::Good => (Is::Fine, String::new(), String::new()),
             _ => (Is::Near, String::new(), String::new()),
         };
-        Some(Item { key: format!("copy {on} {}", self.id), state, title, text, place: Default::default(), action: "" })
+        Some(Item { key: format!("copy {on} {}", self.id), state, title, text, place: Default::default(), action: "", marks: super::watch::mark(what) })
     }
 }
 
@@ -275,7 +323,26 @@ mod tests {
         assert_eq!((told.state, told.title.as_str(), told.text.as_str()), (Is::Bad, "The Backup of photos Failed", "tank/photos on nas.lan was not copied to nas-2. Connection refused."));
         assert_eq!(bad.watch("nas-2", 0, &Warn { backups: false, ..w }), None);
         let mut waits = row(json!({ "state": "PENDING" }));
-        waits["job"] = json!({ "state": "RUNNING" });
-        assert_eq!(task(&waits).unwrap().1.went, Went::Running);
+        waits["job"] = json!({ "state": "RUNNING", "progress": { "percent": 41.7 } });
+        let t = task(&waits).unwrap().1;
+        assert_eq!((t.went, t.moved.percent, t.moved.text().as_str()), (Went::Running, Some(41), ""));
+        let half = of(json!({ "state": "RUNNING", "progress": { "bytes_sent": 12u64 << 30, "bytes_total": 48u64 << 30 } }));
+        assert_eq!(half.task.as_ref().unwrap().moved.percent, Some(25));
+        assert!(half.about(now).2.ends_with("12 of 48 GB copied"), "{}", half.about(now).2);
+    }
+
+    #[test]
+    fn a_stop_is_no_failure() {
+        let of = || Copy { id: "pool/backups/nas-photos".into(), task: task(&row(json!({ "state": "ERROR", "datetime": { "$date": 7 }, "error": "x" }))).map(|t| t.1), ..Default::default() };
+        let went = |c: Copy| c.task.unwrap().went;
+        let marks = [stop_mark("nas-2", "pool/backups/nas-photos", 7), stop_mark("nas-2", "pool/backups/nas-music", 8)];
+        let (mut a, mut b, mut c) = (of(), of(), of());
+        a.mark_stopped("nas-2", &marks, false);
+        assert_eq!(a.watch("nas-2", 8, &Warn::default()).unwrap().state, Is::Near);
+        assert_eq!(a.about(Local::now()).1, "Stopped");
+        // (one that failed at another time did fail)
+        b.mark_stopped("nas-2", &marks[1..], false);
+        c.mark_stopped("nas-2", &[], true);
+        assert_eq!((went(b), went(c)), (Went::Bad, Went::Stopped));
     }
 }

@@ -25,6 +25,12 @@ pub mod ic {
     pub const WARNING: &str = "\u{E7BA}";
     pub const CHIP: &str = "\u{E950}";
     pub const PULSE: &str = "\u{E9D9}";
+    pub const APPS: &str = "\u{E71D}";
+    /// A container.
+    pub const BOX: &str = "\u{E7B8}";
+    pub const PLUG: &str = "\u{E968}";
+    pub const GEAR: &str = "\u{E713}";
+    pub const COLOR: &str = "\u{E790}";
     pub const CLOCK: &str = "\u{E823}";
 }
 
@@ -97,6 +103,12 @@ impl Line {
 
     pub fn row(key: &str, icon: &'static str, title: impl Into<String>, sub: impl Into<String>) -> Line {
         Line::of(Show::Row, key, icon, title, sub)
+    }
+
+    /// A row with a bar at its bottom, for something that is going on. `part`: how much is done,
+    /// from 0 to 1. None: nobody knows, so there is no bar.
+    pub fn progress(key: &str, icon: &'static str, title: impl Into<String>, sub: impl Into<String>, part: Option<f32>) -> Line {
+        Line { meters: part.map(|part| Meter { part, ..Default::default() }).into_iter().collect(), ..Line::row(key, icon, title, sub) }
     }
 
     pub fn heading(key: &str, title: impl Into<String>, hint: impl Into<String>) -> Line {

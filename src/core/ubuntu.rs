@@ -296,7 +296,7 @@ impl Report {
             parts.push(format!("{} gave nothing. If it is a source that you no longer need, take it out of /etc/apt", self.dead.join(" and ")));
         }
         if let Some(d) = self.drives.iter().max_by_key(|d| d.percent()).filter(|d| d.percent() >= 70) {
-            parts.push(format!("The drive at {} is {}% full", d.name, d.percent()));
+            parts.push(format!("The disk at {} is {}% full", d.name, d.percent()));
         }
         if self.restart {
             parts.push("A restart finishes the last update".into());
@@ -1109,6 +1109,30 @@ pub fn why(code: Option<i32>) -> &'static str {
         Some(47) => "The server does not let go of the share, because something there still waits for it. A restart of the machine ends that: press Force Restart.",
         Some(38) => "This server may not look into the new share.",
         _ => "It did not work. Logs on the About page say why.",
+    }
+}
+
+/// The shares of a server in a line, with a state and a word for it.
+pub fn shares_summary(all: &[Mount]) -> (String, i32, String) {
+    if all.is_empty() {
+        return ("None yet".into(), 3, String::new());
+    }
+    let text = |t: &str| t.replace(r"\040", " ");
+    let mut names: Vec<String> = all.iter().map(|m| text(m.target.trim_end_matches('/').rsplit('/').next().unwrap_or_default())).collect();
+    let more = names.len().saturating_sub(3);
+    names.truncate(3);
+    let list = match (names.split_last(), more) {
+        (Some((last, rest)), 0) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        (_, 0) => names.concat(),
+        _ => format!("{} and {more} more", names.join(", ")),
+    };
+    let mut from: Vec<&str> = all.iter().filter_map(|m| m.source.trim_start_matches('/').split([':', '/']).next()).map(|s| if s.parse::<std::net::Ipv4Addr>().is_ok() { s } else { s.split('.').next().unwrap_or(s) }).collect();
+    from.sort_unstable();
+    from.dedup();
+    let about = format!("{list}, from {}", from.join(" and "));
+    match all.iter().filter(|m| m.state != MountState::Mounted).count() {
+        0 => (about, 0, "All mounted".into()),
+        n => (about, 2, format!("{n} not mounted")),
     }
 }
 

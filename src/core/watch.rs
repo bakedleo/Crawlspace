@@ -4,6 +4,7 @@
 use super::machines::size;
 use super::ubuntu::{Mount, MountState};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// A pool of a TrueNAS, a drive of a server or a storage of Proxmox.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -83,6 +84,79 @@ pub struct Item {
     pub place: Place,
     /// A button that solves it, or "".
     pub action: &'static str,
+    /// How bad it is, to know whether it got worse since somebody dismissed it.
+    pub marks: Marks,
+}
+
+/// What is wrong, each with a number that is higher the worse it is.
+pub type Marks = BTreeMap<String, u64>;
+
+pub fn mark(what: &str) -> Marks {
+    [(what.to_string(), 1)].into()
+}
+
+/// A warning that the user wants to hear no more of, as it was then.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Dismissed {
+    /// That of the item.
+    pub key: String,
+    /// In seconds.
+    pub at: i64,
+    pub marks: Marks,
+}
+
+/// Whether more is wrong now. A pool counts each percent only near its end.
+fn worse(key: &str, now: &Marks, was: &Marks) -> bool {
+    let space = key.starts_with("space ");
+    now.iter().any(|(k, n)| {
+        let old = was.get(k).copied().unwrap_or(0);
+        if space && *n < 95 { *n >= old + 5 } else { *n > old }
+    })
+}
+
+/// Takes those off the list that are over or got worse, and gives the keys of the worse ones: they
+/// are to be told again.
+pub fn stay_dismissed(all: &mut Vec<Dismissed>, now: &[Item]) -> Vec<String> {
+    let mut back = vec![];
+    all.retain_mut(|d| {
+        let Some(i) = now.iter().find(|i| i.key == d.key) else { return true };
+        match i.state {
+            State::Fine => false,
+            State::Near => true,
+            State::Bad if worse(&d.key, &i.marks, &d.marks) => {
+                back.push(d.key.clone());
+                false
+            }
+            State::Bad => {
+                // (better for now: what comes on top of that is new. A pool goes up and down a little)
+                let little = |k: &str, n: u64| d.key.starts_with("space ") && d.marks.get(k).is_some_and(|old| n + 3 > *old);
+                if !i.marks.iter().any(|(k, n)| little(k, *n)) {
+                    d.marks = i.marks.clone();
+                }
+                true
+            }
+        }
+    });
+    back
+}
+
+/// What was dismissed as an alert of a TrueNAS is dismissed here, too, once for each alert. `taken`
+/// are those that were looked at before, as "TrueNAS id".
+pub fn take_dismissed(all: &mut Vec<Dismissed>, taken: &mut Vec<String>, on: &str, h: &super::health::Health, now: &[Item], at: i64) {
+    let alerts: Vec<(String, Vec<String>)> = h.dismissed_as(on).into_iter().map(|(id, keys)| (format!("{on} {id}"), keys)).collect();
+    taken.retain(|t| t.split(' ').next() != Some(on) || alerts.iter().any(|a| a.0 == *t));
+    for (id, keys) in alerts {
+        if taken.contains(&id) {
+            continue;
+        }
+        for i in now.iter().filter(|i| i.state == State::Bad && keys.contains(&i.key)) {
+            if !all.iter().any(|d| d.key == i.key) {
+                all.push(Dismissed { key: i.key.clone(), at, marks: i.marks.clone() });
+            }
+        }
+        taken.push(id);
+    }
 }
 
 impl Item {
@@ -110,11 +184,11 @@ pub fn space(kind: Kind, on: &str, s: &Space, w: &Warn) -> Option<Item> {
     let left = format!("{} of {} are free", s.free(), size(s.total));
     let (title, text) = match kind {
         Kind::Pool => (format!("{} on {on} Is {p}% Full", s.name), format!("{left}. Delete files or old snapshots, or make the pool larger on the web page of the TrueNAS.")),
-        Kind::Drive => (format!("{on} Has a Drive That Is {p}% Full"), format!("At {}, {left}. Delete files there, or make the disk larger.", s.name)),
+        Kind::Drive => (format!("The Disk of {on} Is {p}% Full"), format!("At {}, {left}. Delete files there, or make the disk larger.", s.name)),
         Kind::Storage => (format!("{} on {on} Is {p}% Full", s.name), format!("{left}. When it is full, its virtual machines stop. Move or delete disks in Proxmox.")),
     };
     let action = if kind == Kind::Drive && s.name == "/" { "Make Larger" } else { "" };
-    Some(Item { key: format!("space {on} {}", s.name), state, title, text, place: Place::Nowhere, action })
+    Some(Item { key: format!("space {on} {}", s.name), state, title, text, place: Place::Nowhere, action, marks: [("percent".to_string(), p as u64)].into() })
 }
 
 /// The shares of a server.
@@ -129,7 +203,7 @@ pub fn share(on: &str, m: &Mount, w: &Warn) -> Option<Item> {
         MountState::NotMounted => (State::Bad, format!("{at} should show {from}. Open {on} under Machines and press Mount.")),
         MountState::NoAnswer => (State::Bad, format!("{at} shows {from}, which does not answer. Check that the NAS is on and still lets this server in.")),
     };
-    Some(Item { key: format!("share {on} {at}"), state, title: format!("{on} Lost a Share"), text, place: Place::Nowhere, action: if m.state == MountState::NotMounted { "Mount" } else { "" } })
+    Some(Item { key: format!("share {on} {at}"), state, title: format!("{on} Lost a Share"), text, place: Place::Nowhere, action: if m.state == MountState::NotMounted { "Mount" } else { "" }, marks: mark(if m.state == MountState::NoAnswer { "no answer" } else { "not mounted" }) })
 }
 
 /// What a TrueNAS says about its drives and pools. One item for each kind of problem that it could
@@ -138,7 +212,7 @@ pub fn health(on: &str, h: &super::health::Health, told: &[String], w: &Warn) ->
     if !w.health {
         return vec![];
     }
-    let mut all: Vec<Item> = h.problems(on).into_iter().map(|(key, title, text)| Item { key, state: State::Bad, title, text: full(&text), place: Place::Nowhere, action: "" }).collect();
+    let mut all: Vec<Item> = h.problems(on).into_iter().map(|(key, title, text, marks)| Item { key, state: State::Bad, title, text: full(&text), place: Place::Nowhere, action: "", marks }).collect();
     let ours = |k: &&String| ["drive ", "pool ", "files ", "alert "].iter().any(|p| k.strip_prefix(p).is_some_and(|r| r.strip_prefix(on).is_some_and(|r| r.starts_with(' '))));
     let over: Vec<Item> = told.iter().filter(ours).filter(|k| !all.iter().any(|i| i.key == **k)).map(|k| fine(k)).collect();
     all.extend(over);
@@ -146,7 +220,7 @@ pub fn health(on: &str, h: &super::health::Health, told: &[String], w: &Warn) ->
 }
 
 fn fine(key: &str) -> Item {
-    Item { key: key.into(), state: State::Fine, title: String::new(), text: String::new(), place: Place::Nowhere, action: "" }
+    Item { key: key.into(), state: State::Fine, title: String::new(), text: String::new(), place: Place::Nowhere, action: "", marks: mark("bad") }
 }
 
 fn full(t: &str) -> String {
@@ -171,7 +245,7 @@ pub fn apps(on: &str, all: &[super::apps::App], told: &[String], w: &Warn) -> Ve
             if a.state == Now::Lost {
                 let taken = a.why.starts_with("An upgrade");
                 let action = if a.vanishes { "" } else { "Install Again" };
-                return Item { state: if taken { State::Bad } else { State::Fine }, title: format!("{} on {on} Is Gone", a.name()), text: full(&a.why), action, ..fine(&format!("app {on} {}", a.id)) };
+                return Item { state: if taken { State::Bad } else { State::Fine }, title: format!("{} on {on} Is Gone", a.name()), text: full(&a.why), action, marks: mark("gone"), ..fine(&format!("app {on} {}", a.id)) };
             }
             let failed = a.state == Now::Failed || a.sick && a.state == Now::On;
             let why = match a.why.trim() {
@@ -179,7 +253,7 @@ pub fn apps(on: &str, all: &[super::apps::App], told: &[String], w: &Warn) -> Ve
                 "" => "It ended with an error.".into(),
                 why => format!("It ended with: {}", full(why)),
             };
-            Item { state: if failed { State::Bad } else { State::Fine }, title: format!("{} on {on} {}", a.name(), if a.state == Now::Failed { "Has Stopped" } else { "Is Unhealthy" }), text: why, action: "Restart", ..fine(&format!("app {on} {}", a.id)) }
+            Item { state: if failed { State::Bad } else { State::Fine }, title: format!("{} on {on} {}", a.name(), if a.state == Now::Failed { "Has Stopped" } else { "Is Unhealthy" }), text: why, action: "Restart", marks: mark(if a.state == Now::Failed { "failed" } else { "sick" }), ..fine(&format!("app {on} {}", a.id)) }
         })
         .collect();
     // (one that was removed fails no more)
@@ -289,6 +363,60 @@ mod tests {
         assert!(all.len() == 1 && news(&mut told, &mut missing, &all).is_empty() && told.is_empty());
         let off: Vec<Item> = host("attic", Some("It is off"), &w).into_iter().collect();
         assert_eq!((news(&mut told, &mut missing, &off).len(), news(&mut told, &mut missing, &off).len()), (0, 1));
+    }
+
+    #[test]
+    fn a_dismissed_one_comes_back_when_it_is_worse() {
+        let w = Warn::default();
+        let pool = |used: u64| vec![space(Kind::Pool, "nas", &Space { name: "tank".into(), used: used << 30, total: 100 << 30 }, &w).unwrap()];
+        let of = |i: &Item| Dismissed { key: i.key.clone(), at: 1, marks: i.marks.clone() };
+        // what came back after each look, and whether it is still dismissed at the end
+        let run = |from: u64, then: &[u64]| {
+            let mut all = vec![of(&pool(from)[0])];
+            let back: Vec<bool> = then.iter().map(|n| !stay_dismissed(&mut all, &pool(*n)).is_empty()).collect();
+            (back, all.len())
+        };
+        assert_eq!(run(98, &[98, 97, 98]), (vec![false; 3], 1));
+        assert_eq!(run(98, &[99]), (vec![true], 0));
+        assert_eq!(run(82, &[84, 78, 86]), (vec![false; 3], 1));
+        assert_eq!(run(82, &[87]), (vec![true], 0));
+        // (much was deleted, and then it filled up again)
+        assert_eq!(run(98, &[90, 96]), (vec![false, true], 0));
+        assert_eq!(run(98, &[50]), (vec![false], 0));
+
+        let h = crate::core::health::demo();
+        let was = health("nas", &h, &[], &w);
+        let after = |change: fn(&mut crate::core::health::Health)| {
+            let (mut h, mut all) = (h.clone(), vec![of(&was[0])]);
+            change(&mut h);
+            let now = health("nas", &h, &[was[0].key.clone()], &w);
+            (stay_dismissed(&mut all, &now).len(), all.len())
+        };
+        assert_eq!(after(|_| {}), (0, 1));
+        assert_eq!(after(|h| h.drives[3].errors += 1), (1, 0));
+        assert_eq!(after(|h| h.drives[0].errors = 1), (1, 0));
+        assert_eq!(after(|h| h.drives[3].status = "FAULTED".into()), (1, 0));
+        assert_eq!(after(|h| h.pools[0].status = "DEGRADED".into()), (1, 0));
+        assert_eq!(after(|h| h.drives[3].name = "sde".into()), (0, 1));
+        assert_eq!(after(|h| h.drives[3].errors = 0), (0, 0));
+        // (a TrueNAS that is not reached says nothing about it)
+        assert!(stay_dismissed(&mut vec![of(&was[0])], &[]).is_empty());
+    }
+
+    #[test]
+    fn an_alert_dismissed_on_the_truenas_counts_once() {
+        let mut h = crate::core::health::demo();
+        h.dismissed = vec![h.alerts.remove(0)];
+        let now = health("nas", &h, &[], &Warn::default());
+        let (mut all, mut taken) = (vec![], vec![]);
+        take_dismissed(&mut all, &mut taken, "nas", &h, &now, 7);
+        assert_eq!((all.len(), all[0].key.as_str(), &taken[..]), (1, "drive nas tank", &["nas 1".to_string()][..]));
+        // it came back, as it is worse or as the user wants to see it: the same alert hides it no more
+        all.clear();
+        take_dismissed(&mut all, &mut taken, "nas", &h, &now, 8);
+        assert!(all.is_empty());
+        take_dismissed(&mut all, &mut taken, "nas", &Default::default(), &[], 9);
+        assert!(taken.is_empty());
     }
 
     #[test]

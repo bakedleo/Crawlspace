@@ -31,6 +31,11 @@ pub struct State {
 }
 
 impl State {
+    /// The TrueNAS servers are read at the next tick.
+    pub fn soon(&mut self) {
+        self.nas_at = Some(Instant::now());
+    }
+
     pub fn drives(&self, target: &str) -> Option<&Vec<Space>> {
         self.seen.get(target).map(|s| &s.1)
     }
@@ -131,6 +136,7 @@ impl App {
                 if !self.nas.heard(&address, *was, r) {
                     return;
                 }
+                self.mark_stopped();
                 if self.main.is_some() && self.nas.readings().any(|(_, r)| copying(r)) {
                     self.watch.nas_at = Some(Instant::now() + Duration::from_secs(15));
                 }
@@ -217,6 +223,7 @@ impl App {
     /// Tells what is new, and shows what is wrong in the panel. `looked`: the server that was just
     /// looked at, or HOSTS, or "". What has to be away twice counts only then.
     pub fn warn(&mut self, looked: &str) {
+        self.mark_stopped();
         let now = self.items();
         let name = self.servers().into_iter().find(|s| s.target == looked).map(|s| s.name);
         let mine = |k: &str| name.as_ref().is_some_and(|n| ["share", "app"].iter().any(|w| k.starts_with(&format!("{w} {n} ")))) || looked == HOSTS && k.starts_with("host ");
@@ -224,7 +231,15 @@ impl App {
         let away = self.watch.missing.len();
         let mut told = std::mem::take(&mut self.settings.warned);
         let before = told.clone();
-        let news = eye::news(&mut told, &mut self.watch.missing, &count);
+        let (mut quiet, mut taken) = (self.settings.dismissed.clone(), self.settings.taken_alerts.clone());
+        for (address, r) in self.nas.readings() {
+            eye::take_dismissed(&mut quiet, &mut taken, short(address), &r.health, &now, chrono::Utc::now().timestamp());
+        }
+        // (a dismissed one that got worse is news again)
+        let back = eye::stay_dismissed(&mut quiet, &now);
+        told.retain(|k| !back.contains(k));
+        let mut news = eye::news(&mut told, &mut self.watch.missing, &count);
+        news.retain(|i| !quiet.iter().any(|d| d.key == i.key));
         if self.watch.missing.len() > away && looked != HOSTS {
             // (to know soon whether it stays away)
             self.watch.servers_at = Some(Instant::now() + SOON * 3);
@@ -233,7 +248,9 @@ impl App {
         let extra = told.len().saturating_sub(300);
         told.drain(..extra);
         self.settings.warned = told;
-        if self.settings.warned != before {
+        let changed = (&quiet, &taken) != (&self.settings.dismissed, &self.settings.taken_alerts);
+        (self.settings.dismissed, self.settings.taken_alerts) = (quiet, taken);
+        if self.settings.warned != before || changed {
             self.save();
         }
         if let Some((title, text)) = eye::message(&news).filter(|_| !self.demo) {
@@ -253,7 +270,7 @@ impl App {
         }
         // (a pool that is full is red in its own line already)
         let pools: Vec<String> = self.nas.readings().flat_map(|(a, r)| r.space.iter().map(move |s| format!("space {} {}", short(a), s.name))).collect();
-        let told = |i: &&Item| i.state == Is::Bad && !pools.contains(&i.key) && (self.demo || self.settings.warned.contains(&i.key));
+        let told = |i: &&Item| i.state == Is::Bad && !pools.contains(&i.key) && (self.demo || self.settings.warned.contains(&i.key)) && !self.is_dismissed(&i.key);
         let mut rows: Vec<WarnRow> = now.iter().filter(told).map(|i| WarnRow { title: i.title.as_str().into(), text: i.text.as_str().into(), key: i.key.as_str().into(), opens: i.place != Place::Nowhere }).collect();
         // (the machines are what the panel is for: the overview has room for all of them)
         if rows.len() > 3 {
@@ -288,6 +305,7 @@ impl App {
         for ((on, was), key) in [((new.space, was.space), "space "), ((new.shares, was.shares), "share "), ((new.backups, was.backups), "copy "), (health, "drive "), (health, "pool "), (health, "files "), (health, "alert "), ((new.hosts, was.hosts), "host "), ((new.apps, was.apps), "app ")] {
             if on && !was {
                 self.settings.warned.retain(|k| !k.starts_with(key));
+                self.settings.dismissed.retain(|d| !d.key.starts_with(key));
             }
         }
         self.settings.warn = new;

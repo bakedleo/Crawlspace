@@ -98,6 +98,7 @@ pub enum Click {
     /// Lets a number be given again.
     Free(i32),
     CloseNotice,
+    Check,
 }
 
 pub fn wire(w: &MainWindow) {
@@ -115,6 +116,7 @@ pub fn wire(w: &MainWindow) {
     g.on_drop_member(move |name| send(Click::DropMember(name.into())));
     g.on_drop_group(move |name| send(Click::DropGroup(name.into())));
     g.on_close_notice(move || send(Click::CloseNotice));
+    g.on_check(move || send(Click::Check));
 }
 
 impl App {
@@ -173,7 +175,7 @@ impl App {
         let problems: Vec<String> = p.problems.iter().map(|(a, why)| format!("{a}: {why} What you change here is not changed there until it answers.")).collect();
         g.set_problem(problems.join("\n").into());
         g.set_ready(!p.all.is_empty());
-        view::people(&g, &p.all);
+        view::people(&g, &p.all, &mut self.orders.borrow_mut().people);
         let gone = accounts::gone(&p.all, self.given());
         g.set_gone(gone.len() as i32);
         if g.get_form() == NUMBERS {
@@ -459,6 +461,7 @@ impl App {
                     self.do_deeds(all, format!("The group {name} is deleted."), vec![]);
                 }
             }
+            Click::Check => self.open_people(),
             Click::CloseNotice => {
                 if let Some(w) = &self.main {
                     w.global::<People>().set_notice(SharedString::new());
