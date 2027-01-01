@@ -43,6 +43,9 @@ export global Copies {
     in property <float> part: -1;
     in property <bool> stopping;
     callback halt();
+    // turned off for a while
+    in property <bool> off;
+    callback turn(bool);
     callback save();
     callback share(bool);
     callback stop();
@@ -100,7 +103,8 @@ export component CopyPage inherits Page {
         ready: !Copies.stopping;
         act => { Copies.halt(); }
     }
-    if !Copies.running: AskRow { icon: Ic.storage; name: Copies.row.state-text; about: Copies.row.details; action: Copies.renewed ? "Back Up Now" : ""; label: "Back Up Now"; ready: !Copies.busy && !Copies.running; act => { Copies.now(); } }
+    if !Copies.running: AskRow { icon: Ic.storage; name: Copies.row.state-text; about: Copies.row.details; action: Copies.renewed && !Copies.off ? "Back Up Now" : ""; label: "Back Up Now"; ready: !Copies.busy && !Copies.running; act => { Copies.now(); } }
+    if Copies.renewed: SettingCard { icon: Ic.restart; title: "Back Up Each Night"; description: Copies.off ? "Off. The copy and its older versions stay, and it goes on from there when you turn it on" : Copies.running ? "Stop the backup that runs now first, then you can turn it off" : "Turn it off to skip it for a while. Everything stays set up"; control-width: 80px; Follow { label: "Back Up Each Night"; enabled: !Copies.busy && !Copies.running; on: !Copies.off; switched(on) => { Copies.turn(on); } } }
     if Copies.renewed: Times { }
     Gap { }
     Heading { text: "Get Files Back"; hint: "The copy itself stays as it is"; }

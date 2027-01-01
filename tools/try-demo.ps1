@@ -310,6 +310,11 @@ try {
     Press "Stop This Backup"
     Press "Stop"
     [void](Find "Back Up Now" 40)
+    Press "Back Up Each Night"
+    Gone "Back Up Now"
+    Shot "12-backups-off"
+    Press "Back Up Each Night"
+    [void](Find "Back Up Now" 40)
     Press "Back"
     Press "OK"
     Press "Open media-server"

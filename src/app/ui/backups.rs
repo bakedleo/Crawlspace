@@ -29,6 +29,8 @@ pub struct State {
     pub starting: Option<String>,
     /// What is being stopped, by its key on the page.
     stopping: BTreeSet<String>,
+    /// The copies that went on after a stop.
+    unstopped: Vec<String>,
     /// Machines whose backup the user stopped while Crawlspace waits for the end of it.
     halted: BTreeSet<Who>,
 }
@@ -205,7 +207,10 @@ impl App {
         for (id, t) in all {
             let Some(c) = r.copies.iter_mut().find(|c| c.id == id) else { continue };
             let Some(was) = c.task.as_mut().filter(|o| o.id == t.id) else { continue };
-            ended |= was.went == Went::Running && t.went != Went::Running;
+            if was.went == Went::Running && t.went != Went::Running {
+                ended = true;
+                self.backups.unstopped.retain(|k| *k != copy_key(address, &id));
+            }
             *was = t;
         }
         self.mark_stopped();
@@ -276,6 +281,7 @@ impl App {
             more: self.nas.list.len() > 1,
             starting: &starting,
             stopping: &stopping,
+            unstopped: &self.backups.unstopped,
             stopped: &self.settings.stopped,
             now: chrono::Local::now(),
         })
@@ -467,7 +473,12 @@ impl App {
                 (t.went, t.at, t.moved) = (Went::Stopped, Some(at), Moved::default());
             }
         }
-        self.backups.stopping.remove(&copy_key(&on, &c.id));
+        let key = copy_key(&on, &c.id);
+        self.backups.stopping.remove(&key);
+        self.backups.unstopped.retain(|k| *k != key);
+        if how.is_err() {
+            self.backups.unstopped.push(key);
+        }
         self.backups.quiet_at = None;
         self.watch.soon();
         let name = c.task.as_ref().map_or(c.name(), |t| t.source.rsplit('/').next().unwrap_or_default()).to_string();
@@ -480,6 +491,17 @@ impl App {
     }
 
     // ------------------------------------------------------------ the demo
+
+    pub(super) fn demo_turn(&mut self, on: &str, id: &str, go: bool) {
+        let c = self.nas.list.get_mut(on).and_then(|o| o.reading.as_mut()).and_then(|r| r.copies.iter_mut().find(|c| c.id == id));
+        if let Some(t) = c.and_then(|c| c.task.as_mut()) {
+            t.off = !go;
+            if t.went != Went::Running {
+                t.went = if go { Went::Good } else { Went::Off };
+            }
+        }
+        self.show_backups();
+    }
 
     pub(super) fn demo_copy(&mut self, on: &str, id: &str) {
         let c = self.nas.list.get_mut(on).and_then(|o| o.reading.as_mut()).and_then(|r| r.copies.iter_mut().find(|c| c.id == id));

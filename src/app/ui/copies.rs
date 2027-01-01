@@ -21,6 +21,8 @@ pub enum Click {
     Halt,
     Save,
     Share(bool),
+    /// On or off for a while.
+    Turn(bool),
     Stop,
     Use,
     Close,
@@ -35,6 +37,7 @@ pub fn wire(w: &MainWindow) {
     g.on_now(move || send(Click::Now));
     g.on_halt(move || send(Click::Halt));
     g.on_save(move || send(Click::Save));
+    g.on_turn(move |on| send(Click::Turn(on)));
     g.on_share(move |on| send(Click::Share(on)));
     g.on_stop(move || send(Click::Stop));
     g.on_use(move || send(Click::Use));
@@ -145,6 +148,7 @@ impl App {
         if let Some(t) = &c.task {
             g.set_host(t.host.as_str().into());
             g.set_running(t.went == Went::Running);
+            g.set_off(t.off);
             g.set_part(t.moved.percent.map_or(-1.0, |p| p as f32 / 100.0));
             g.set_stopping(self.is_stopping(&on, &c.id));
             let (hour, days) = hour_and_days(&g);
@@ -270,7 +274,12 @@ impl App {
                     self.copy_now(on, copy);
                 }
             }
-            Click::Save | Click::Share(_) | Click::Stop | Click::Use => {
+            Click::Turn(on) if self.demo => {
+                if let Some((nas, c)) = self.opened() {
+                    self.demo_turn(&nas, &c.id, on);
+                }
+            }
+            Click::Save | Click::Share(_) | Click::Turn(_) | Click::Stop | Click::Use => {
                 let Some((on, copy)) = self.opened() else { return };
                 let from = copy.task.as_ref().and_then(|t| self.origin(t)).map(|(a, _)| a.clone());
                 let away = copy.task.as_ref().map(|t| format!("{} is not connected.", t.host)).unwrap_or_default();
@@ -278,6 +287,7 @@ impl App {
                 let name = copy.name().to_string();
                 match c {
                     Click::Save => self.two(from, on, String::new(), false, move |a, b| Box::pin(async move { work::change(a.as_ref().ok_or(away)?, &b, &copy, days, hour).await.map(|()| String::new()) })),
+                    Click::Turn(go) => self.two(from, on, String::new(), false, move |a, b| Box::pin(async move { work::turn(a.as_deref(), &b, &copy, shared, go).await })),
                     Click::Share(open) => self.two(None, on, String::new(), false, move |_, b| Box::pin(async move { work::share(&b, &copy, open).await.map(|()| String::new()) })),
                     Click::Stop => self.two(from, on, format!("{name} is not renewed any more. It stays as it is."), true, move |a, b| Box::pin(async move { work::stop(a.as_deref(), &b, &copy, shared).await })),
                     _ => {

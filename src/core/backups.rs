@@ -238,6 +238,8 @@ pub struct Page<'a> {
     /// The keys of what is being started or stopped.
     pub starting: &'a [String],
     pub stopping: &'a [String],
+    /// Those that went on after a stop.
+    pub unstopped: &'a [String],
     /// Backups that the user stopped (Settings::stopped).
     pub stopped: &'a [String],
     pub now: DateTime<Local>,
@@ -268,12 +270,13 @@ pub fn run_line(host: &str, r: &Run, name: Option<&str>, stopping: bool) -> Line
     running(Line::progress(&key, ic::DESKTOP, title, sub, n.percent.map(|p| p as f32 / 100.0)), n.percent, n.waits, question, stopping)
 }
 
-fn copy_line(key: &str, on: &str, c: &Copy, stopping: bool) -> Option<Line> {
+fn copy_line(key: &str, on: &str, c: &Copy, stopping: bool, unstopped: bool) -> Option<Line> {
     let t = c.task.as_ref().filter(|t| t.went == Went::Running)?;
     let amount = if t.moved.total > 0 { format!("{}. ", t.moved.text()) } else { String::new() };
     let sub = format!("{amount}From {} on {} to {on}", t.source, t.host);
+    let sub = if unstopped && !stopping { format!("It could not be stopped and goes on. {sub}") } else { sub };
     let l = Line::progress(&format!("stop {key}"), ic::SHARE, last(&t.source), sub, t.moved.percent.map(|p| p as f32 / 100.0));
-    Some(running(l, t.moved.percent, false, "Stop copying now? The next backup copies what is missing then. Older versions stay", stopping))
+    Some(running(l, t.moved.percent, false, "Stop copying now? The next backup copies what is missing then. Older versions stay", stopping)).map(|l| l.bad(unstopped && !stopping))
 }
 
 fn running(l: Line, percent: Option<u8>, waits: bool, question: &str, stopping: bool) -> Line {
@@ -352,14 +355,14 @@ fn dataset(p: &Page, address: &str, on: &str, c: &Copy) -> Line {
     let about = if c.task.is_some() { format!("To {on}. {about}") } else { format!("On {on}. {about}") };
     let word = if p.starting.contains(&key) { "Starting…" } else if went == Went::Running { "Running" } else { word };
     let l = Line::row(&key, ic::SHARE, c.task.as_ref().map_or(c.name(), |t| last(&t.source)), about.trim_end_matches('.')).state(dot, word).bad(dot == BAD).opens();
-    if c.task.is_some() && went != Went::Running { l.act("Back Up Now").off(p.starting.contains(&key)) } else { l }
+    if c.task.as_ref().is_some_and(|t| !t.off) && went != Went::Running { l.act("Back Up Now").off(p.starting.contains(&key)) } else { l }
 }
 
 /// What runs now, each with its Stop.
 pub fn runs(p: &Page) -> Vec<Line> {
     let mut runs: Vec<Line> = p.copies.iter().filter_map(|(a, on, c)| {
         let key = format!("copy {a}/{}", c.id);
-        copy_line(&key, on, c, p.stopping.contains(&format!("stop {key}")))
+        copy_line(&key, on, c, p.stopping.contains(&format!("stop {key}")), p.unstopped.contains(&format!("stop {key}")))
     }).collect();
     for h in p.hosts {
         let Some(Ok(b)) = h.board else { continue };
@@ -582,7 +585,7 @@ mod tests {
     }
 
     fn shown<'a>(board: &'a Board, machines: &'a [Machine], copies: &'a [(&'a str, &'a str, &'a Copy)], stopping: &'a [String], stopped: &'a [String]) -> Sheet {
-        page(&Page { hosts: &[Host { id: "attic", name: "Attic", machines, board: Some(Ok(board)) }], nas: 2, reading: false, copies, more: true, starting: &[], stopping, stopped, now: Local::now() }, "", &mut Order::new(&super::super::arrange::BACKUPS))
+        page(&Page { hosts: &[Host { id: "attic", name: "Attic", machines, board: Some(Ok(board)) }], nas: 2, reading: false, copies, more: true, starting: &[], stopping, unstopped: &[], stopped, now: Local::now() }, "", &mut Order::new(&super::super::arrange::BACKUPS))
     }
 
     #[test]

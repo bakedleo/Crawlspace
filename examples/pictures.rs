@@ -157,7 +157,7 @@ fn sheets(w: &MainWindow, hosts: &[crawlspace::core::machines::Host], name: &str
             let other = b::demo("basement", chrono::Utc::now().timestamp());
             let all = [Host { id: "attic", name: "Attic", machines: &hosts[0].reading.machines, board: Some(Ok(&board)) }, Host { id: "basement", name: "Basement", machines: &hosts[1].reading.machines, board: Some(Ok(&other)) }];
             let mut o = Order::new(&arrange::BACKUPS);
-            let s = b::page(&b::Page { hosts: &all, nas: 2, reading: false, copies: &[("truenas-2.home.arpa", "truenas-2", &one), ("truenas-2.home.arpa", "truenas-2", &two)], more: true, starting: &[], stopping: &[], stopped: &[], now: chrono::Local::now() }, "", &mut o);
+            let s = b::page(&b::Page { hosts: &all, nas: 2, reading: false, copies: &[("truenas-2.home.arpa", "truenas-2", &one), ("truenas-2.home.arpa", "truenas-2", &two)], more: true, starting: &[], stopping: &[], unstopped: &[], stopped: &[], now: chrono::Local::now() }, "", &mut o);
             g.set_finds(true);
             g.set_ways(view::ways(&o));
             return g.set_backups(view::sheet(&g.get_backups(), &s, ""));
