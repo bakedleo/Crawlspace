@@ -141,6 +141,8 @@ pub struct Plan {
     pub storage: String,
     /// As Proxmox writes it, such as "03:00" or "sat 18:15".
     pub when: String,
+    /// For how long it keeps them, if it says so.
+    pub days: Option<u32>,
     all: bool,
     vmids: Vec<u32>,
     but: Vec<u32>,
@@ -154,7 +156,7 @@ impl Plan {
             return None;
         }
         let list = |k: &str| v[k].as_str().unwrap_or_default().split([',', ' ']).filter_map(|n| n.trim().parse().ok()).collect();
-        let p = Plan { ours: v["id"].as_str().is_some_and(|i| i.starts_with("crawlspace-")), storage: v["storage"].as_str().unwrap_or_default().into(), when: v["schedule"].as_str().unwrap_or_default().into(), all: on("all"), vmids: list("vmid"), but: list("exclude") };
+        let p = Plan { ours: v["id"].as_str().is_some_and(|i| i.starts_with("crawlspace-")), storage: v["storage"].as_str().unwrap_or_default().into(), when: v["schedule"].as_str().unwrap_or_default().into(), days: super::hardware::kept_days(v), all: on("all"), vmids: list("vmid"), but: list("exclude") };
         (p.all || !p.vmids.is_empty()).then_some(p)
     }
 
@@ -504,7 +506,7 @@ pub fn running(rows: Vec<Row>) -> Line {
 pub fn demo(host: &str, now: i64) -> Board {
     let night = now - now.rem_euclid(DAY) - DAY + 2 * 3600 + 240;
     let b = |at: i64, gb: u64| Backup { id: format!("backup-server:backup/{at}"), at, size: gb << 30, protected: false };
-    let plan = |vmid| Plan { ours: true, storage: "backup-server".into(), when: "03:00".into(), vmids: vec![vmid], ..Default::default() };
+    let plan = |vmid| Plan { ours: true, storage: "backup-server".into(), when: "02:30".into(), days: Some(30), vmids: vec![vmid], ..Default::default() };
     let mut out = Board { stores: vec!["backup-server".into()], last: [(101, b(night, 21))].into(), plans: vec![plan(101), plan(102)], ..Default::default() };
     if host == "attic" {
         out.last.insert(102, b(night + 400, 6));

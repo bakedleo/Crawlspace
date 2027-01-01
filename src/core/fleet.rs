@@ -732,7 +732,7 @@ mod tests {
         let h = &hosts[0];
         let m = h.reading.machines.iter().find(|m| m.running).unwrap();
         let look = crate::net::hardware::demo(m, "pve2");
-        let item = Item { key: "app x".into(), state: super::super::watch::State::Bad, title: "x has stopped".into(), text: "Port in use.".into(), place: Default::default(), action: "Restart", marks: Default::default() };
+        let item = Item { key: "app x".into(), state: super::super::watch::State::Bad, title: "x has stopped".into(), on: "a".into(), text: "Port in use.".into(), place: Default::default(), action: "Restart", marks: Default::default() };
         let o = One { on: Some((h, m)), node: "Attic", name: &m.name, address: "a.lan", known: known("101"), report: None, look: Some(&look), items: &[item], weekly: String::new(), limit: 80, working: None };
         assert_eq!(o.tabs().iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), [SUMMARY, ITS_UPDATES, KEPT, HARDWARE, MANAGE]);
         assert_eq!(o.buttons().iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["Open SSH", "Console", "Restart", "Shut Down"]);

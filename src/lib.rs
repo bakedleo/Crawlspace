@@ -22,6 +22,7 @@ pub mod core {
     pub mod rights;
     pub mod settings;
     pub mod ssh;
+    pub mod board;
     pub mod fleet;
     pub mod storage;
     pub mod starter;

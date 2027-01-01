@@ -4,7 +4,7 @@
 
 use super::machines::size;
 use super::nas::{Dataset, Reading};
-use super::watch::{Item, State as Is, Warn};
+use super::watch::{Item, State as Is};
 use chrono::{DateTime, Local, TimeZone};
 use serde_json::Value;
 
@@ -243,18 +243,18 @@ impl Copy {
     }
 
     /// What to warn about. A copy that is days old is as bad as one that failed.
-    pub fn watch(&self, on: &str, now: i64, w: &Warn) -> Option<Item> {
-        let t = self.task.as_ref().filter(|t| w.backups && t.went != Went::Off)?;
+    pub fn watch(&self, on: &str, now: i64) -> Option<Item> {
+        let t = self.task.as_ref().filter(|t| t.went != Went::Off)?;
         let old = t.at.map_or(0, |at| (now - at) / DAY);
         let name = t.source.rsplit('/').next().unwrap_or(&t.source);
         let what = if t.went == Went::Bad { "failed" } else { "old" };
         let (state, title, text) = match t.went {
-            Went::Bad => (Is::Bad, format!("The Backup of {name} Failed"), format!("{} on {} was not copied to {on}. {}", t.source, t.host, sentence(&t.why))),
-            Went::Good | Went::Waiting if old >= 3 => (Is::Bad, format!("The Backup of {name} Is {old} Days Old"), format!("{on} did not copy {} from {} since then. Open it on the Backups page and press Back Up Now.", t.source, t.host)),
+            Went::Bad => (Is::Bad, format!("The backup of {name} from {} failed", t.host), sentence(&t.why)),
+            Went::Good | Went::Waiting if old >= 3 => (Is::Bad, format!("The backup of {name} from {} is {old} days old", t.host), "No newer one ran since then.".into()),
             Went::Good => (Is::Fine, String::new(), String::new()),
             _ => (Is::Near, String::new(), String::new()),
         };
-        Some(Item { key: format!("copy {on} {}", self.id), state, title, text, place: Default::default(), action: "", marks: super::watch::mark(what) })
+        Some(Item { key: format!("copy {on} {}", self.id), state, title, on: on.into(), text, place: Default::default(), action: "", marks: super::watch::mark(what) })
     }
 }
 
@@ -364,14 +364,12 @@ mod tests {
         let of = |state: Value| Copy { id: "pool/backups/nas-photos".into(), used: 5 << 30, task: task(&row(state)).map(|t| t.1), ..Default::default() };
         let good = of(json!({ "state": "FINISHED", "datetime": { "$date": at }, "last_snapshot": "tank/photos@x" }));
         assert_eq!(good.about(now), (Went::Good, "Up to date", "Copy of tank/photos on nas.lan, 5 GB. Last copied today at 06:00".into()));
-        let w = Warn::default();
-        assert_eq!(good.watch("nas-2", now.timestamp_millis(), &w).unwrap().state, Is::Fine);
-        assert_eq!(good.watch("nas-2", now.timestamp_millis() + 3 * DAY, &w).unwrap().title, "The Backup of photos Is 3 Days Old");
+        assert_eq!(good.watch("nas-2", now.timestamp_millis()).unwrap().state, Is::Fine);
+        assert_eq!(good.watch("nas-2", now.timestamp_millis() + 3 * DAY).unwrap().title, "The backup of photos from nas.lan is 3 days old");
         let bad = of(json!({ "state": "ERROR", "datetime": { "$date": at }, "error": "Connection refused\nmore" }));
         assert!(bad.about(now).2.ends_with("It failed today at 06:00. Connection refused."));
-        let told = bad.watch("nas-2", 0, &w).unwrap();
-        assert_eq!((told.state, told.title.as_str(), told.text.as_str()), (Is::Bad, "The Backup of photos Failed", "tank/photos on nas.lan was not copied to nas-2. Connection refused."));
-        assert_eq!(bad.watch("nas-2", 0, &Warn { backups: false, ..w }), None);
+        let told = bad.watch("nas-2", 0).unwrap();
+        assert_eq!((told.state, told.title.as_str(), told.text.as_str()), (Is::Bad, "The backup of photos from nas.lan failed", "Connection refused."));
         let mut waits = row(json!({ "state": "PENDING" }));
         waits["job"] = json!({ "state": "RUNNING", "progress": { "percent": 41.7 } });
         let t = task(&waits).unwrap().1;
@@ -388,7 +386,7 @@ mod tests {
         let marks = [stop_mark("nas-2", "pool/backups/nas-photos", 7), stop_mark("nas-2", "pool/backups/nas-music", 8)];
         let (mut a, mut b, mut c) = (of(), of(), of());
         a.mark_stopped("nas-2", &marks, false);
-        assert_eq!(a.watch("nas-2", 8, &Warn::default()).unwrap().state, Is::Near);
+        assert_eq!(a.watch("nas-2", 8).unwrap().state, Is::Near);
         assert_eq!(a.about(Local::now()).1, "Stopped");
         // (one that failed at another time did fail)
         b.mark_stopped("nas-2", &marks[1..], false);

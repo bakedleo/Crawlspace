@@ -66,6 +66,8 @@ pub struct Cell {
     pub choices: Vec<String>,
     pub choice: usize,
     pub switch: Option<bool>,
+    /// It can't be chosen or switched now.
+    pub off: bool,
     pub by: Option<By>,
 }
 

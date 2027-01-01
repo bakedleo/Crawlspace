@@ -270,6 +270,13 @@ pub fn nightly_id(vmid: u32) -> String {
 /// How many nights are kept.
 pub const NIGHTS: u32 = 30;
 
+/// For how many days a job of Proxmox keeps its backups: it is written as a text or as an object.
+pub fn kept_days(job: &Value) -> Option<u32> {
+    let p = &job["prune-backups"];
+    let of = |v: &Value| v.as_u64().map(|n| n as u32).or_else(|| v.as_str()?.parse().ok());
+    of(&p["keep-daily"]).or_else(|| p.as_str()?.split(',').find_map(|k| k.trim().strip_prefix("keep-daily=")?.parse().ok()))
+}
+
 // ---------------------------------------------------------------- another number
 
 /// Another number for a machine: what the new one is made with, and what is handed over to it.

@@ -139,6 +139,29 @@ pub struct NasShare {
     pub name: String,
 }
 
+/// The one schedule of all snapshots and backups: snapshots on the hour, backups of datasets 15
+/// minutes later, and those of machines 30 minutes later.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Night {
+    pub hour: u32,
+    /// For how long they are kept.
+    pub days: u32,
+    /// A new dataset gets nightly snapshots.
+    pub datasets: bool,
+    /// A new machine gets a nightly backup, if there is a storage for it.
+    pub machines: bool,
+    /// The day of the month on which all pools are scrubbed at 06:00. 0: never. None: as it is set
+    /// on each TrueNAS.
+    pub scrub: Option<u32>,
+}
+
+impl Default for Night {
+    fn default() -> Night {
+        Night { hour: 2, days: 30, datasets: true, machines: true, scrub: None }
+    }
+}
+
 /// A new machine that did not get through all steps. Something of it may be there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -205,6 +228,9 @@ pub struct Settings {
     /// 0: for good.
     pub keep_versions: Option<u32>,
     pub weekly: crate::core::weekly::Weekly,
+    pub night: Night,
+    /// After how many days the activity is cleared, 90 if the user did not pick. 0: never.
+    pub clear_after: Option<u32>,
     /// What was told already, by Item::key.
     pub warned: Vec<String>,
     /// What of it the user wants to hear no more of until it gets worse.
@@ -228,8 +254,8 @@ pub struct Settings {
     /// What every new Ubuntu server gets.
     pub setup: Setup,
     pub appearance: Appearance,
-    /// How each list is sorted and grouped, by Ways::name.
-    pub lists: std::collections::BTreeMap<String, crate::core::arrange::Saved>,
+    /// How each list is sorted and grouped, by the key of the list.
+    pub lists: std::collections::BTreeMap<String, crate::core::table::Saved>,
     pub updates: Updates,
 }
 
@@ -486,11 +512,12 @@ if [[ "$ask" =~ ^affinity\ ([1-9][0-9]{2,8})\ ([0-9][0-9,-]{0,199}|all)$ ]]; the
   exec pvesh set "/nodes/$node/qemu/$id/config" "$@"
 elif [[ "$ask" =~ ^backup\ ([1-9][0-9]{2,8})\ off$ ]]; then
   exec pvesh delete "/cluster/backup/crawlspace-${BASH_REMATCH[1]}"
-elif [[ "$ask" =~ ^backup\ ([1-9][0-9]{2,8})\ on\ ([A-Za-z][A-Za-z0-9_.-]{0,99})$ ]]; then
-  id=${BASH_REMATCH[1]}; store=${BASH_REMATCH[2]}
+elif [[ "$ask" =~ ^backup\ ([1-9][0-9]{2,8})\ on\ ([A-Za-z][A-Za-z0-9_.-]{0,99})(\ ([01][0-9]|2[0-3]):([0-5][0-9])\ ([1-9][0-9]{0,3}))?$ ]]; then
+  id=${BASH_REMATCH[1]}; store=${BASH_REMATCH[2]}; at=03:00; days=30
+  [ -n "${BASH_REMATCH[3]}" ] && at=${BASH_REMATCH[4]}:${BASH_REMATCH[5]} && days=${BASH_REMATCH[6]}
   machine
   pvesh get "/cluster/backup/crawlspace-$id" >/dev/null 2>&1 && pvesh delete "/cluster/backup/crawlspace-$id"
-  exec pvesh create /cluster/backup --id "crawlspace-$id" --vmid "$id" --storage "$store" --schedule 03:00 --mode snapshot --compress zstd --prune-backups keep-daily=30 --enabled 1 --comment "Made by Crawlspace"
+  exec pvesh create /cluster/backup --id "crawlspace-$id" --vmid "$id" --storage "$store" --schedule "$at" --mode snapshot --compress zstd --prune-backups "keep-daily=$days" --enabled 1 --comment "Made by Crawlspace"
 elif [[ "$ask" =~ ^stop\ (UPID:([A-Za-z0-9-]{1,63}):[0-9A-F]{8}:[0-9A-F]{8,16}:[0-9A-F]{8}:vzdump:[0-9]{0,9}:[A-Za-z0-9@!._-]{3,128}:)$ ]]; then
   exec pvesh delete "/nodes/${BASH_REMATCH[2]}/tasks/${BASH_REMATCH[1]}"
 elif [[ "$ask" =~ ^unlock\ ([1-9][0-9]{2,8})$ ]]; then
@@ -502,7 +529,7 @@ elif [[ "$ask" =~ ^unlock\ ([1-9][0-9]{2,8})$ ]]; then
   pgrep -f "^(task UPID:.*:vzdump:|.*/vzdump )" >/dev/null && no 3 "a backup is running"
   exec qm unlock "$id"
 elif [ "$ask" = version ]; then
-  echo crawlspace=3 >&2
+  echo crawlspace=4 >&2
 elif [ "$ask" = updates ]; then
   apt-get update -q >/dev/null 2>&1
   apt-get -s dist-upgrade 2>/dev/null | sed -nE "s/^Inst ([^ ]+) .*\(([^ ]+) .*/new=\1 \2/p"
@@ -678,6 +705,8 @@ mod tests {
         assert_eq!(ask("backup 104 off").1, "pvesh delete /cluster/backup/crawlspace-104\n");
         let on = ask("backup 104 on backup-server");
         assert!(on.0 == 0 && on.1.ends_with("pvesh create /cluster/backup --id crawlspace-104 --vmid 104 --storage backup-server --schedule 03:00 --mode snapshot --compress zstd --prune-backups keep-daily=30 --enabled 1 --comment Made by Crawlspace\n"), "{on:?}");
+        let on = ask("backup 104 on backup-server 02:30 14");
+        assert!(on.0 == 0 && on.1.contains("--schedule 02:30 ") && on.1.contains("keep-daily=14 "), "{on:?}");
         assert_eq!(ask("backup 999 on x"), (3, String::new()));
         let task = "UPID:pve2:0012AB34:0A1B2C3D:6776F0A0:vzdump:104:root@pam:";
         assert_eq!(ask(&format!("stop {task}")), (0, format!("pvesh delete /nodes/pve2/tasks/{task}\n")));
@@ -700,7 +729,7 @@ mod tests {
         assert_eq!(ask("version"), (0, String::new()));
         assert_eq!(ask("updates").1, "apt-get update -q\napt-get -s dist-upgrade\n");
         assert!(ask("upgrade").1.ends_with("DPkg::Lock::Timeout=300 dist-upgrade\n"));
-        for bad in ["stop UPID:pve2:0012AB34:0A1B2C3D:6776F0A0:qmigrate:104:root@pam:", "stop UPID:../x:0012AB34:0A1B2C3D:6776F0A0:vzdump:104:root@pam:", "stop 104", "unlock x", "unlock 104;reboot", "backup 104 on x --all 1", "backup 104 on -x", "backup 104", "upgrade now", "updates;reboot", "version\nreboot", "", "reboot", "affinity 104 1; reboot", "affinity 104 $(reboot)", "affinity 104 1\nreboot", "affinity ../1 1", " affinity 104 1"] {
+        for bad in ["stop UPID:pve2:0012AB34:0A1B2C3D:6776F0A0:qmigrate:104:root@pam:", "stop UPID:../x:0012AB34:0A1B2C3D:6776F0A0:vzdump:104:root@pam:", "stop 104", "unlock x", "unlock 104;reboot", "backup 104 on x --all 1", "backup 104 on -x", "backup 104 on x 24:00 30", "backup 104 on x 02:30", "backup 104 on x 02:30 0", "backup 104", "upgrade now", "updates;reboot", "version\nreboot", "", "reboot", "affinity 104 1; reboot", "affinity 104 $(reboot)", "affinity 104 1\nreboot", "affinity ../1 1", " affinity 104 1"] {
             assert_eq!(ask(bad), (2, String::new()), "{bad}");
         }
         std::fs::remove_dir_all(dir).unwrap();

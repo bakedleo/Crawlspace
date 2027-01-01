@@ -1,7 +1,7 @@
 //! Changes what a virtual machine is made of, by the API of Proxmox: processors, memory, disks, its
 //! number, its host, its snapshots and its backups.
 
-use crate::core::hardware::{backups, nightly_id, same_options, snapshots, Backup, Certificates, Hardware, Snapshot};
+use crate::core::hardware::{backups, kept_days, nightly_id, same_options, snapshots, Backup, Certificates, Hardware, Snapshot};
 use crate::core::machines::Action;
 use crate::net::proxmox::{Client, Error};
 use reqwest::Method;
@@ -35,6 +35,8 @@ pub struct Look {
     pub backups: Vec<Backup>,
     /// The storage and the time of the nightly backup.
     pub nightly: Option<(String, String)>,
+    /// For how many days it is kept.
+    pub nightly_days: Option<u32>,
 }
 
 type Done = Result<(), String>;
@@ -141,7 +143,9 @@ impl Machine {
         }
         look.backups = backups(&seen, self.vmid);
         let jobs: Vec<Value> = c.get("/cluster/backup").await.unwrap_or_default();
-        look.nightly = jobs.iter().find(|j| j["id"] == nightly_id(self.vmid).as_str()).map(|j| (j["storage"].as_str().unwrap_or_default().into(), j["schedule"].as_str().unwrap_or_default().into()));
+        let job = jobs.iter().find(|j| j["id"] == nightly_id(self.vmid).as_str());
+        look.nightly_days = job.and_then(kept_days);
+        look.nightly = job.map(|j| (j["storage"].as_str().unwrap_or_default().into(), j["schedule"].as_str().unwrap_or_default().into()));
         Ok(look)
     }
 
@@ -386,7 +390,8 @@ pub fn demo(m: &crate::core::machines::Machine, other: &str) -> Look {
         snapshots: vec![Snapshot { name: "crawlspace-20270101-151800".into(), at: now - 6 * 3600, text: String::new() }, Snapshot { name: "before-new-database".into(), at: now - 20 * 86_400, text: String::new() }],
         backup_stores: vec!["backup-server".into()],
         backups: vec![Backup { id: "backup-server:backup/2".into(), at: night, size: 21 << 30, protected: false }, Backup { id: "backup-server:backup/1".into(), at: night - 86_400, size: 21 << 30, protected: false }],
-        nightly: Some(("backup-server".into(), "03:00".into())),
+        nightly: Some(("backup-server".into(), "02:30".into())),
+        nightly_days: Some(30),
     }
 }
 
