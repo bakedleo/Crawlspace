@@ -36,6 +36,7 @@ pub enum At {
     Group(String, String, Made),
     Weekly,
     History,
+    Dismissed,
     Node(String, String),
 }
 
@@ -451,6 +452,7 @@ impl App {
             At::Older(..) | At::Group(..) => "Older Versions",
             At::Weekly => "Weekly Updates",
             At::History => "What Crawlspace Did",
+            At::Dismissed => "Dismissed Warnings",
             At::Node(..) => "Updates",
         }
     }
@@ -602,7 +604,8 @@ impl App {
                 let busy: Vec<String> = s.pressed.iter().filter(|p| p.0 == *address).map(|p| p.1.clone()).collect();
                 match &one.reading {
                     Some(r) => {
-                        let mut page = pages::nas(address, r, s.temps.get(address).unwrap_or(&none), pages::limit(&self.settings.warn), r.on.iter().any(|s| s == "ssh"), &busy);
+                        let quiet: Vec<_> = self.dismissed_items().into_iter().filter(|(i, _)| i.place == Spot::Nas(address.clone())).collect();
+                        let mut page = pages::nas(address, r, s.temps.get(address).unwrap_or(&none), pages::limit(&self.settings.warn), r.on.iter().any(|s| s == "ssh"), &busy, &quiet);
                         if one.is_reading() {
                             page.note = "Asking the TrueNAS…".into();
                         } else if !one.answers() {
@@ -636,6 +639,7 @@ impl App {
                 pages::weekly(&self.settings.weekly, &all, !self.settings.no_snapshots, &next)
             }
             At::History => pages::history(&s.history),
+            At::Dismissed => pages::dismissed(&self.dismissed_items()),
             At::Node(conn, node) => {
                 let none = Node::default();
                 let n = s.nodes.get(&(conn.clone(), node.clone())).unwrap_or(&none);
@@ -669,6 +673,7 @@ impl App {
         let nas: Vec<(String, String, Vec<Space>, String)> = self.nas.spaces().map(|(a, s, why)| (a.clone(), short(a), s.to_vec(), why.to_string())).collect();
         pages::overview(&pages::Overview {
             items: &items,
+            dismissed: &self.dismissed_items(),
             busy: &busy,
             certificates: &old(false),
             windows: &old(true),
@@ -774,7 +779,14 @@ impl App {
             _ => self.opened_machine(),
         };
         match (what, at, who) {
-            ("item", ..) => self.open_item(rest),
+            ("item", at, _) => {
+                // (the page of a machine, a copy or a connection is one of the menu)
+                if at.is_some() && self.items().iter().any(|i| i.key == rest && !matches!(i.place, Spot::Nas(_) | Spot::App(..))) {
+                    self.close_sheets();
+                }
+                self.open_item(rest);
+            }
+            ("dismissed", None, _) => self.open_sheet(At::Dismissed),
             ("old", ..) => self.open_old(),
             ("weekly", ..) => self.open_sheet(At::Weekly),
             ("nas", None | Some(At::Nas(_)), _) => self.open_sheet(At::Nas(rest.into())),
@@ -826,6 +838,8 @@ impl App {
                 self.renew_next();
             }
             ("head", None) => self.open_sheet(At::History),
+            ("item", _) if word == "Dismiss" => self.dismiss(&rest),
+            ("item", _) if word == "Show Again" => self.show_again(&rest),
             ("item", None) => self.solve(&rest),
             ("certificates", Some(At::Hardware(who))) => self.start_task(&who, Task::Certificates),
             ("head", Some(At::Kept(who))) if rest == "Snapshots" => {
@@ -1372,7 +1386,9 @@ impl App {
         let Some((what, name)) = key.split_once(' ').map(|(a, b)| (a.to_string(), b.to_string())) else { return };
         if self.demo {
             let mut r = one.reading.clone().unwrap_or_default();
-            r.health.alerts.retain(|a| what != "alert" || a.id != name);
+            let (gone, left) = std::mem::take(&mut r.health.alerts).into_iter().partition(|a| what == "alert" && a.id == name);
+            r.health.alerts = left;
+            r.health.dismissed.extend::<Vec<_>>(gone);
             let p = pressed.clone();
             slint::Timer::single_shot(Duration::from_millis(800), move || done(Done::Nas(p.0, p.1, Ok(Box::new(r)))));
         } else {
@@ -1904,7 +1920,31 @@ impl App {
 
     /// The warnings that count, as they were told.
     pub fn told_items(&self) -> Vec<Item> {
-        self.items().into_iter().filter(|i| i.state == Is::Bad && (self.demo || self.settings.warned.contains(&i.key))).collect()
+        self.items().into_iter().filter(|i| i.state == Is::Bad && (self.demo || self.settings.warned.contains(&i.key)) && !self.is_dismissed(&i.key)).collect()
+    }
+
+    pub fn is_dismissed(&self, key: &str) -> bool {
+        self.settings.dismissed.iter().any(|d| d.key == key)
+    }
+
+    /// Those that the user dismissed and that are still true, and when that was.
+    fn dismissed_items(&self) -> Vec<(Item, i64)> {
+        self.items().into_iter().filter(|i| i.state == Is::Bad).filter_map(|i| Some((self.settings.dismissed.iter().find(|d| d.key == i.key)?.at, i))).map(|(at, i)| (i, at)).collect()
+    }
+
+    /// Nothing is heard of this warning until it gets worse.
+    fn dismiss(&mut self, key: &str) {
+        let Some(i) = self.items().into_iter().find(|i| i.key == key && i.state == Is::Bad) else { return };
+        self.settings.dismissed.retain(|d| d.key != key);
+        self.settings.dismissed.push(crawlspace::core::watch::Dismissed { key: i.key, at: chrono::Utc::now().timestamp(), marks: i.marks });
+        self.save();
+        self.warn("");
+    }
+
+    fn show_again(&mut self, key: &str) {
+        self.settings.dismissed.retain(|d| d.key != key);
+        self.save();
+        self.warn("");
     }
 
     /// The state of an app as the list shows it.
