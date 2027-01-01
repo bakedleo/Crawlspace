@@ -569,6 +569,46 @@ pub async fn take(from: Option<&Nas>, to: &Nas, c: &Copy, shared: bool, id: &str
     })
 }
 
+/// Deletes a copy that is not renewed any more, with its share and its snapshots.
+pub async fn erase(to: &Nas, c: &Copy) -> Said<()> {
+    let mut b = open(to).await?;
+    if now(&mut b, c).await?.is_some() {
+        return Err("This backup has not ended, so its copy stays.".into());
+    }
+    if !crate::core::copies::is_inside(&c.id) {
+        return Err(format!("{} is no copy of Crawlspace, so it stays.", c.id));
+    }
+    let all = b.rows::<Value>("pool.dataset.query", json!([[], { "extra": { "flat": true, "properties": [] } }])).await?;
+    if let Some(inside) = all.iter().filter_map(|d| d["id"].as_str()).find(|d| d.starts_with(&format!("{}/", c.id))) {
+        return Err(format!("There is another dataset in it, {inside}. Delete that first."));
+    }
+    if !c.path.is_empty() {
+        share(to, c, false).await?;
+    }
+    // (its snapshots go with it)
+    b.call("pool.dataset.delete", json!([c.id, { "recursive": true, "force": false }])).await.map(|_| ())
+}
+
+/// The snapshots on a TrueNAS that were made for backups and that none needs any more. `backed`: the
+/// datasets that have a backup now. `ended`: the other copies, with the dataset that each is of.
+pub async fn leftovers(from: &Nas, backed: &[String], ended: &[(String, std::sync::Arc<Nas>, String)]) -> Said<Vec<crate::core::health::Version>> {
+    let mut each: std::collections::BTreeMap<String, Vec<crate::core::health::Version>> = Default::default();
+    for v in from.versions_named("crawlspace-").await? {
+        if !backed.iter().any(|b| b == v.dataset()) {
+            each.entry(v.dataset().into()).or_default().push(v);
+        }
+    }
+    let mut out = vec![];
+    for (source, first) in each {
+        let mut copies = vec![];
+        for (_, on, id) in ended.iter().filter(|e| e.0 == source) {
+            copies.push(on.versions(id).await?);
+        }
+        out.extend(crate::core::health::leftover(&first, &copies));
+    }
+    Ok(out)
+}
+
 /// Lets people look into the copy by SMB, without changing anything.
 pub async fn share(to: &Nas, c: &Copy, on: bool) -> Said<()> {
     let mut b = open(to).await?;
@@ -598,6 +638,29 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     type Log = Arc<Mutex<Vec<(String, Value)>>>;
+
+    #[tokio::test]
+    async fn deletes_only_a_copy_that_has_ended() {
+        let did: Log = Arc::default();
+        let seen = did.clone();
+        let to = server(move |method, p| {
+            Ok(match method {
+                "pool.dataset.query" => json!([{ "id": "store/backups/nas-a" }, { "id": "store/backups/nas-b" }, { "id": "store/backups/nas-b/in" }]),
+                "pool.dataset.delete" => {
+                    seen.lock().unwrap().push((method.into(), p[0].clone()));
+                    json!(true)
+                }
+                "auth.login_ex" => json!({ "response_type": "SUCCESS" }),
+                _ => json!([]),
+            })
+        })
+        .await;
+        let copy = |id: &str| Copy { id: id.into(), ..Default::default() };
+        assert!(erase(&to, &copy("store/mine")).await.is_err());
+        assert!(erase(&to, &copy("store/backups/nas-b")).await.is_err());
+        assert_eq!(erase(&to, &copy("store/backups/nas-a")).await, Ok(()));
+        assert_eq!(*did.lock().unwrap(), [("pool.dataset.delete".to_string(), json!("store/backups/nas-a"))]);
+    }
 
     /// The TrueNAS with the files (`first`) or the one for the copy. It writes down what it is told to
     /// change, and refuses `fails`.

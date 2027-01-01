@@ -292,15 +292,59 @@ impl Nas {
     /// The older versions of a dataset, or of all of them when it is "": then only those that
     /// Crawlspace made before it changed something.
     pub async fn versions(&self, dataset: &str) -> Said<Vec<Version>> {
+        if dataset.is_empty() { self.versions_named(health::BEFORE).await } else { self.find_versions(json!([["dataset", "=", dataset]]), |v| v.dataset() == dataset).await }
+    }
+
+    /// The snapshots of all datasets whose names begin like this.
+    pub async fn versions_named(&self, begin: &str) -> Said<Vec<Version>> {
+        self.find_versions(json!([["snapshot_name", "^", begin]]), |v| v.name().starts_with(begin)).await
+    }
+
+    async fn find_versions(&self, filter: Value, is: impl Fn(&Version) -> bool) -> Said<Vec<Version>> {
         let mut s = self.open().await?;
-        let filter = if dataset.is_empty() { json!([["snapshot_name", "^", health::BEFORE]]) } else { json!([["dataset", "=", dataset]]) };
         let form = json!([filter, { "extra": { "properties": ["used", "creation"], "holds": true } }]);
         // (25.04 still has the older name for it)
         let all = match s.rows::<Value>("pool.snapshot.query", form.clone()).await {
             Err(why) => s.rows::<Value>("zfs.snapshot.query", form).await.map_err(|_| why)?,
             Ok(all) => all,
         };
-        Ok(all.iter().filter_map(Version::read).filter(|v| if dataset.is_empty() { v.name().starts_with(health::BEFORE) } else { v.dataset() == dataset }).collect())
+        Ok(all.iter().filter_map(Version::read).filter(is).collect())
+    }
+
+    /// A snapshot of a dataset now, which stays until somebody deletes it.
+    pub async fn take_snapshot(&self, dataset: &str) -> Said<()> {
+        let mut s = self.open().await?;
+        let form = json!([{ "dataset": dataset, "name": format!("manual-{}", chrono::Local::now().format("%Y-%m-%d_%H-%M-%S")) }]);
+        // (25.04 has the older name)
+        match s.call("pool.snapshot.create", form.clone()).await {
+            Err(why) => s.call("zfs.snapshot.create", form).await.map(|_| ()).map_err(|_| why),
+            Ok(_) => Ok(()),
+        }
+    }
+
+    /// All pools are scrubbed on this day of the month, or not by themselves. 0: never.
+    pub async fn plan_scrubs(&self, day: u32) -> Said<()> {
+        let mut s = self.open().await?;
+        let tasks = s.rows::<Value>("pool.scrub.query", json!([])).await?;
+        // (TrueNAS leaves one out if the last was fewer days ago than the threshold, 35 by itself)
+        let form = json!({ "threshold": 20, "enabled": true, "schedule": { "minute": "0", "hour": "6", "dom": day.to_string(), "month": "*", "dow": "*" } });
+        for p in s.rows::<Value>("pool.query", json!([])).await? {
+            let mut there = tasks.iter().filter(|t| t["pool"] == p["id"]);
+            let first = there.next();
+            for t in there.chain(first.filter(|_| day == 0)).filter(|t| t["enabled"] != false) {
+                s.call("pool.scrub.update", json!([t["id"], { "enabled": false }])).await?;
+            }
+            match first {
+                _ if day == 0 => {}
+                Some(t) => _ = s.call("pool.scrub.update", json!([t["id"], form])).await?,
+                None => {
+                    let mut new = form.clone();
+                    new["pool"] = p["id"].clone();
+                    s.call("pool.scrub.create", json!([new])).await?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Deletes older versions. The files as they are now stay. Says how many went, and why the
@@ -365,7 +409,8 @@ impl Nas {
             for share in s.rows::<Nfs>("sharing.nfs.query", json!([])).await?.into_iter().filter(|s| below(&s.path)) {
                 s.call("sharing.nfs.delete", json!([share.id])).await?;
             }
-            s.call("pool.dataset.delete", json!([id, { "recursive": false, "force": false }])).await?;
+            // (ZFS keeps one that has snapshots otherwise. No other dataset is in it: see above)
+            s.call("pool.dataset.delete", json!([id, { "recursive": true, "force": false }])).await?;
             // (the dataset is gone, so a plan for it only fails)
             for t in s.rows::<Value>("pool.snapshottask.query", json!([])).await.unwrap_or_default().iter().filter(|t| t["dataset"] == id && t["naming_schema"] == health::NIGHT) {
                 let _ = s.call("pool.snapshottask.delete", json!([t["id"]])).await;
@@ -1603,6 +1648,31 @@ pub(super) mod tests {
         assert!(nas.delete_dataset("tank").await.0.is_err() && nas.delete_dataset("tank/gone").await.0.is_err());
         assert_eq!(nas.delete_dataset("tank/music").await.0, Ok(()));
         assert_eq!(*did.lock().unwrap(), [("sharing.smb.delete".to_string(), json!(1)), ("pool.dataset.delete".into(), json!("tank/music"))]);
+    }
+
+    #[tokio::test]
+    async fn plans_one_scrub_a_month_for_every_pool() {
+        let did: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+        let seen = did.clone();
+        let nas = server(move |method, p| {
+            Ok(match method {
+                "pool.query" => json!([{ "id": 1, "name": "tank" }, { "id": 2, "name": "store" }]),
+                "pool.scrub.query" => json!([{ "id": 7, "pool": 1, "enabled": true }, { "id": 8, "pool": 1, "enabled": true }]),
+                m if m.starts_with("pool.scrub.") => {
+                    seen.lock().unwrap().push((m.into(), p.clone()));
+                    json!({})
+                }
+                m => there(m),
+            })
+        })
+        .await;
+        nas.plan_scrubs(15).await.unwrap();
+        let first = std::mem::take(&mut *did.lock().unwrap());
+        assert_eq!(first[0], ("pool.scrub.update".into(), json!([8, { "enabled": false }])));
+        assert_eq!((&first[1].1[0], &first[1].1[1]["schedule"]["dom"]), (&json!(7), &json!("15")));
+        assert_eq!((first[2].0.as_str(), &first[2].1[0]["pool"], first.len()), ("pool.scrub.create", &json!(2), 3));
+        nas.plan_scrubs(0).await.unwrap();
+        assert!(did.lock().unwrap().iter().all(|d| d.1[1] == json!({ "enabled": false })) && did.lock().unwrap().len() == 2);
     }
 
     #[tokio::test]

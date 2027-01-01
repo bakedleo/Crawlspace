@@ -601,8 +601,32 @@ pub fn left_behind(first: &[Version], copies: &[Vec<Version>], days: u32, now: i
     first.iter().filter(nightly).filter(|v| days > 0 && !v.held && v.at < needed && v.at + (days as i64 + 1) * 86_400 < now).map(|v| v.id.clone()).collect()
 }
 
+/// Snapshots for backups of a dataset that has none any more. `copies`: what each ended copy has. It
+/// keeps the newest that both have, to resume from. One that was never complete needs all of them.
+pub fn leftover(first: &[Version], copies: &[Vec<Version>]) -> Vec<Version> {
+    let mut needed = vec![];
+    for c in copies {
+        let common = first.iter().filter(|v| c.iter().any(|o| o.name() == v.name())).max_by_key(|v| v.at);
+        let Some(v) = common else { return vec![] };
+        needed.push(&v.id);
+    }
+    first.iter().filter(|v| v.made() == Made::Nightly && !v.held && !needed.contains(&&v.id)).cloned().collect()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn leftover_snapshots_are_those_that_no_ended_copy_needs() {
+        let v = |d: &str, n: &str, at: i64| Version { id: format!("{d}@{n}"), used: 1, at, held: false };
+        let n = |i: i64| format!("crawlspace-2027-01-{i:02}_02-00");
+        let first = [v("tank/a", &n(1), 1), v("tank/a", &n(2), 2), v("tank/a", &n(3), 3), v("tank/a", "mine", 4)];
+        let names = |copies: &[Vec<Version>]| leftover(&first, copies).iter().map(|v| v.at).collect::<Vec<_>>();
+        assert_eq!(names(&[]), [1, 2, 3]);
+        assert_eq!(names(&[vec![v("b/a", &n(1), 1), v("b/a", &n(2), 2)]]), [1, 3]);
+        // the first copy was stopped, and goes on from the snapshot that it began with
+        assert!(names(&[vec![]]).is_empty());
+    }
+
     #[test]
     fn old_snapshots_of_a_backup_go_but_never_one_that_it_needs() {
         let day = 86_400;

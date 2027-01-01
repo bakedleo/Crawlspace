@@ -384,7 +384,8 @@ pub fn kept(k: &Kept) -> Vec<Line> {
     if k.wish == Keep::Backup && k.now != Keep::Backup {
         let none = k.places.is_empty();
         let room = k.places.get(k.place).filter(|p| p.into.is_none()).and_then(|p| no_room(k.used, p.free));
-        l.push(Line::choice("place", ic::STORAGE, "Back Up To", if none { "Connect a second TrueNAS for this".into() } else { room.unwrap_or_default() }, if none { vec!["No Other TrueNAS".into()] } else { k.places.iter().map(place_text).collect() }, k.place).off(off || none));
+        l.push(Line::choice("place", ic::STORAGE, "Back Up To", if none { "Connect a second TrueNAS for this".into() } else { room.clone().unwrap_or_default() }, if none { vec!["No Other TrueNAS".into()] } else { k.places.iter().map(place_text).collect() }, k.place).off(off || none));
+        l.push(Line::row("start", ic::SYNC, "Start the Backup", "").act("Start").first().other("Cancel").off(off || none || room.is_some()));
     }
     let facts = vec![col("", 200), col("", 0), col("", 250).right()];
     let mut rows = vec![];
