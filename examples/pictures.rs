@@ -160,7 +160,7 @@ fn sheets(w: &MainWindow, hosts: &[crawlspace::core::machines::Host], name: &str
         "sheet-number" => ("Hardware", pages::number(&look, 101, "110", Some(true), None)),
         "sheet-host" => ("Hardware", pages::move_to(&look, "attic", (0, 0), None)),
         "sheet-snapshots" => ("media-server", pages::kept(&Kept { look: &look, naming: Some("before-cleanup"), storage: 0, can_plan: true, busy: None })),
-        "sheet-app" => ("media-server", pages::app(&OneApp { app: photos, details: Some(&apps::demo_details(photos)), host: "media-server.home.arpa", shares: &[("/mnt/videos".into(), "truenas.home.arpa:/mnt/tank/videos".into(), true)], group: &[list.iter().find(|a| a.id == "photos-database").unwrap()], follow: false, copied: false, busy: None })),
+        "sheet-app" => ("media-server", pages::app(&OneApp { app: photos, details: Some(&apps::demo_details(photos)), host: "media-server.home.arpa", server: "media-server", shares: &[("/mnt/videos".into(), "truenas.home.arpa:/mnt/tank/videos".into(), true)], group: &[list.iter().find(|a| a.id == "photos-database").unwrap()], follow: false, copied: false, busy: None })),
         "sheet-truenas" => ("Shares", pages::nas("truenas.home.arpa", &nas, &[("sda", 34), ("sdb", 35), ("sdc", 34), ("sdd", 41)].into_iter().map(|(n, t)| (n.to_string(), t)).collect(), 80, true, &[], &quiet)),
         "sheet-older" => ("photos", pages::older(678 << 30, 38 << 30, Some(&health::demo_versions("tank/photos")), true, 30, false, &pages::Nights { days: Some(14), backup: None, busy: false })),
         "sheet-weekly" => ("Overview", pages::weekly(&weekly, &[("alex@web".into(), "web".into(), true), ("alex@garage-pi".into(), "garage-pi".into(), false)], true, "The next time is Sunday at 04:00")),
@@ -220,9 +220,17 @@ fn servers(w: &MainWindow, name: &str) {
         let g = w.global::<Apps>();
         let mut all: Vec<AppRow> = apps.iter().cloned().map(|a| AppRow { about: match a.name.as_str() { "sonarr" => "On media-server. It ended with: The port 8989 is in use", "speedtest" => "On media-server. Stays off when the server restarts", _ => "On media-server" }.into(), ..a }).collect();
         all[2] = AppRow { state: 1, state_text: "Restarting…".into(), ready: false, ..all[2].clone() };
+        if name == "apps-select" {
+            (all[0].picked, all[1].picked) = (true, true);
+        }
         all.push(AppRow { on: "web".into(), at: "web".into(), web: true, ..app(true, "uptime-kuma", "On web", 0, "Running") });
         g.set_all(ModelRc::new(VecModel::from(all)));
         g.set_any(true);
+        if name == "apps-select" {
+            g.set_selecting(true);
+            g.set_selected("2 selected".into());
+            g.set_bulk(ModelRc::new(VecModel::from(["Restart", "Stop"].map(|t| BulkRow { text: t.into(), ..Default::default() }).to_vec())));
+        }
         (g.set_state(2), g.set_state_text("1 problem".into()));
         g.set_away(ModelRc::new(VecModel::from(vec![AwayRow { key: "k".into(), name: "files".into(), about: "The key of this PC is not on it yet. Its page puts it there".into(), bad: false }])));
     }
@@ -584,6 +592,7 @@ fn main() {
             ("standard-setup", 0, &hosts, "", 0, 1040, 760),
             ("ssh-key", 0, &hosts, "", 0, 1040, 760),
             ("apps", 11, &hosts, "", 0, 1040, 760),
+            ("apps-select", 11, &hosts, "", 0, 1040, 760),
             ("apps-small", 11, &hosts, "", 0, 780, 480),
             ("connections", 2, &cluster, "", 0, 1040, 760),
             ("connections-problem", 2, &broken, "", 0, 1040, 760),

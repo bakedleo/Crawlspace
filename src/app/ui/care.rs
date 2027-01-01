@@ -213,6 +213,62 @@ impl App {
         self.target(id, vmid).and_then(|t| self.care.get(&t)).is_some_and(|c| !c.is_busy() && c.report.as_ref().is_some_and(|r| r.updates > Some(0)))
     }
 
+    /// The picked apps that can do this.
+    fn picked_apps(&self, can: Option<Power>) -> Vec<(Which, String)> {
+        let Some(p) = &self.picked_apps else { return vec![] };
+        let of = |(at, container, id): &Which| self.apps_of(at)?.iter().find(|a| (a.kind == Kind::Container) == *container && a.id == *id);
+        p.iter().filter_map(|w| of(w).filter(|a| can.is_none_or(|c| a.powers().contains(&c))).map(|a| (w.clone(), a.name().to_string()))).collect()
+    }
+
+    fn show_picked_apps(&self, g: &Apps) {
+        if self.picked_apps.is_none() {
+            return g.set_selecting(false);
+        }
+        let n = self.picked_apps(None).len();
+        g.set_selected(if n == 0 { "Pick the apps that you want to do something with.".into() } else { format!("{n} selected") }.into());
+        let mut bulk = vec![];
+        for power in [Power::Start, Power::Restart, Power::Stop] {
+            let names = self.picked_apps(Some(power)).into_iter().map(|a| a.1).collect::<Vec<_>>();
+            if let Some(q) = ask(power.word(), &names.iter().map(String::as_str).collect::<Vec<_>>(), "apps") {
+                bulk.push(BulkRow { text: power.word().into(), question: if power == Power::Start { String::new() } else { q }.into() });
+            }
+        }
+        if let Some(all) = view::bulk(&g.get_bulk(), bulk) {
+            g.set_bulk(all);
+        }
+        g.set_selecting(true);
+    }
+
+    fn bulk_apps(&mut self, what: &str) {
+        let Some(power) = Power::of(what) else { return };
+        let all = self.picked_apps(Some(power));
+        self.picked_apps = None;
+        self.notice("", false);
+        self.app_failed.clear();
+        for (which, _) in all {
+            self.app_queue.retain(|(w, _)| *w != which);
+            self.app_queue.push((which, power));
+        }
+        self.next_apps();
+        self.show_servers();
+    }
+
+    /// Starts what waits on each server that has nothing else to do.
+    fn next_apps(&mut self) {
+        let servers = if self.app_queue.is_empty() { vec![] } else { self.servers() };
+        // (a server that is off or gone by now does none of it)
+        self.app_queue.retain(|(w, _)| servers.iter().any(|s| s.target == w.0));
+        for s in servers {
+            if self.is_waiting(&s.id, s.vmid) || self.care.get(&s.target).is_some_and(|c| !c.lets_apps()) {
+                continue;
+            }
+            if let Some(i) = self.app_queue.iter().position(|(w, _)| w.0 == s.target) {
+                let ((_, container, id), power) = self.app_queue.remove(i);
+                self.start_job(&s.id, s.vmid, Job::App(if container { Kind::Container } else { Kind::Service }, id, power));
+            }
+        }
+    }
+
     /// How many are picked, and what can be done with them.
     fn show_picked_machines(&self, g: &Machines) {
         if self.picked.is_none() {
@@ -220,13 +276,6 @@ impl App {
         }
         let all = self.picked_machines();
         g.set_selected(if all.is_empty() { "Pick the machines that you want to do something with.".into() } else { format!("{} selected", all.len()) }.into());
-        // (asked with their names, as long as those can be read at a glance)
-        let ask = |what: &str, which: Vec<&str>, more: &str| match which[..] {
-            [] => None,
-            [one] => Some(format!("{what} {one}?{more}")),
-            [ref first @ .., last] if which.len() < 5 => Some(format!("{what} {} and {last}?{more}", first.join(", "))),
-            _ => Some(format!("{what} {} machines?{more}", which.len())),
-        };
         let names = |f: &dyn Fn(Option<bool>) -> bool| all.iter().filter(|m| f(m.3)).map(|m| m.2.as_str()).collect::<Vec<_>>();
         let mut bulk = vec![];
         if all.iter().any(|m| self.has_updates(&m.0, m.1) && m.3 != Some(false)) {
@@ -235,10 +284,10 @@ impl App {
         if all.iter().any(|m| m.3 == Some(false)) {
             bulk.push(BulkRow { text: "Start".into(), ..Default::default() });
         }
-        if let Some(q) = ask("Restart", names(&|on| on != Some(false)), "") {
+        if let Some(q) = ask("Restart", &names(&|on| on != Some(false)), "machines") {
             bulk.push(BulkRow { text: "Restart".into(), question: q.into() });
         }
-        if let Some(q) = ask("Shut down", names(&|on| on == Some(true)), "") {
+        if let Some(q) = ask("Shut down", &names(&|on| on == Some(true)), "machines") {
             bulk.push(BulkRow { text: "Shut Down".into(), question: q.into() });
         }
         if let Some(all) = view::bulk(&g.get_bulk(), bulk) {
@@ -445,6 +494,8 @@ impl App {
             Job::AppUpdate(id) if a.kind == Kind::Container && *id == a.id => Some("Updating\u{2026}"),
             _ => None,
         });
+        let which = (s.target.clone(), a.kind == Kind::Container, a.id.clone());
+        let now = now.or(self.app_queue.iter().any(|(w, _)| *w == which).then_some("Waiting\u{2026}"));
         let (state, text) = match a.state {
             _ if now.is_some() => (1, now.unwrap_or_default()),
             _ if c.is_some_and(|c| c.silent) => (3, "No answer"),
@@ -463,6 +514,7 @@ impl App {
             web: self.has_web(&s.target, a),
             first: word(0),
             second: word(1),
+            picked: self.picked_apps.as_ref().is_some_and(|p| p.contains(&which)),
             ready: !self.is_waiting(&s.id, s.vmid) && c.is_none_or(Care::lets_apps),
             at: s.target.as_str().into(),
             on: s.name.as_str().into(),
@@ -475,6 +527,7 @@ impl App {
     pub fn show_apps(&self) {
         let Some(w) = self.main.as_ref().filter(|w| w.get_page() == 11) else { return };
         let g = w.global::<Apps>();
+        self.show_picked_apps(&g);
         let (mut rows, mut away, mut counts) = (vec![], vec![], (0, 0));
         for s in self.servers() {
             let Some(apps) = self.apps_of(&s.target) else {
@@ -697,7 +750,8 @@ impl App {
                 self.record_job(&target, &job, &done);
                 if let (Err(why), Job::App(kind, id, _), true) = (&done, &job, self.main.as_ref().is_some_and(|w| w.get_page() == 11)) {
                     let on = self.servers().into_iter().find(|s| s.target == target).map_or(target.clone(), |s| s.name);
-                    self.notice(&format!("{} on {on}: {why}", crawlspace::core::apps::name(id, *kind)), true);
+                    self.app_failed.push(format!("{} on {on}: {why}", crawlspace::core::apps::name(id, *kind)));
+                    self.notice(&self.app_failed.join("\n"), true);
                 }
                 self.warn(&target);
                 self.app_done(&target);
@@ -789,6 +843,7 @@ impl App {
                 }
             }
         }
+        self.next_apps();
         self.renew_old();
         self.show_servers();
         self.show_sheets();
@@ -972,6 +1027,7 @@ impl App {
                 if let Some(power) = Power::of(&action).filter(|_| !self.is_waiting(&id, vmid)) {
                     if self.main.as_ref().is_some_and(|w| w.get_page() == 11) {
                         self.notice("", false);
+                        self.app_failed.clear();
                     }
                     self.start_job(&id, vmid, Job::App(if container { Kind::Container } else { Kind::Service }, app, power));
                 }
@@ -984,6 +1040,24 @@ impl App {
             }
             ServerClick::LookAtAllApps => self.look_at_all_apps(),
             ServerClick::SearchedApps => self.show_apps(),
+            ServerClick::SelectApps(on) => {
+                self.picked_apps = on.then(BTreeSet::new);
+                self.show_apps();
+            }
+            ServerClick::SelectAllApps => {
+                // (those that the search shows)
+                let rows = self.main.as_ref().map(|w| w.global::<Apps>().get_all()).unwrap_or_default();
+                let can = |r: &AppRow| [Power::Start.word(), Power::Restart.word()].contains(&r.first.as_str());
+                self.picked_apps = Some(slint::Model::iter(&rows).filter(can).map(|r| (r.at.into(), r.container, r.id.into())).collect());
+                self.show_apps();
+            }
+            ServerClick::PickApp(which, on) => {
+                if let Some(p) = &mut self.picked_apps {
+                    if on { p.insert(which) } else { p.remove(&which) };
+                }
+                self.show_apps();
+            }
+            ServerClick::BulkApps(what) => self.bulk_apps(&what),
             ServerClick::OpenChange(id, vmid, at) => self.open_change(&id, vmid, &at),
             ServerClick::OpenMount(id, vmid) => self.open_mount(&id, vmid),
             ServerClick::PickedShare(id, vmid) => self.picked_share(&id, vmid),
@@ -1124,6 +1198,16 @@ pub fn wire_machines(m: &Machines) {
     m.on_put_key(|id, vmid| click(Click::PutKey(id.into(), vmid as u32)));
 }
 
+/// Asked with their names, as long as those can be read at a glance.
+fn ask(what: &str, which: &[&str], things: &str) -> Option<String> {
+    Some(match which {
+        [] => return None,
+        [one] => format!("{what} {one}?"),
+        [first @ .., last] if which.len() < 5 => format!("{what} {} and {last}?", first.join(", ")),
+        _ => format!("{what} {} {things}?", which.len()),
+    })
+}
+
 fn checked(t: chrono::DateTime<chrono::Local>) -> String {
     format!("Checked {}", when(t.timestamp()).trim_start_matches("Today "))
 }
@@ -1174,6 +1258,9 @@ pub fn wire_new(main: &MainWindow) {
     });
 }
 
+/// An app: user@host, whether it is a container, and its id.
+pub type Which = (String, bool, String);
+
 pub enum ServerClick {
     Check(String, u32),
     UpdateAll,
@@ -1191,6 +1278,10 @@ pub enum ServerClick {
     LookAtApps(String, u32),
     LookAtAllApps,
     SearchedApps,
+    SelectApps(bool),
+    SelectAllApps,
+    PickApp(Which, bool),
+    BulkApps(String),
     Mount(String, u32),
     AddAgain(String, u32, String),
     ForgetShare(String, u32, String),
@@ -1211,6 +1302,10 @@ pub fn wire(w: &MainWindow) {
     let apps = w.global::<Apps>();
     apps.on_act(move |id, vmid, container, app, action| send(ServerClick::App(id.into(), vmid as u32, container, app.into(), action.into())));
     apps.on_look_all(move || send(ServerClick::LookAtAllApps));
+    apps.on_select(move |on| send(ServerClick::SelectApps(on)));
+    apps.on_select_all(move || send(ServerClick::SelectAllApps));
+    apps.on_pick(move |at, container, id, on| send(ServerClick::PickApp((at.into(), container, id.into()), on)));
+    apps.on_start_bulk(move |what| send(ServerClick::BulkApps(what.into())));
     apps.on_searched(move || send(ServerClick::SearchedApps));
     apps.on_machine(|key| click(Click::ShowMachine(key.into())));
     apps.on_look(move |id, vmid| send(ServerClick::LookAtApps(id.into(), vmid as u32)));
