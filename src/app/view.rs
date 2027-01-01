@@ -645,6 +645,7 @@ pub fn appearance(w: &MainWindow, a: &Appearance) {
 
 /// Offers what the picked server has. (Its place in the list is `w.get_place()`.)
 pub fn place(w: &New, p: &Place, user: &str, storage: Option<&String>) {
+    w.set_apps(strings(["None".to_string()].into_iter().chain(crawlspace::core::starter::STARTERS.iter().map(|s| s.name.to_string()))));
     w.set_systems(strings(p.systems().iter().map(|s| s.label())));
     w.set_system(0);
     w.set_storages(strings(p.storages.iter().map(|s| format!("{}, {} free", s.name, size(s.free)))));
@@ -670,6 +671,7 @@ pub fn place_details(w: &New, p: &Place, user: &str) {
     w.set_system_hint(match (ubuntu, user) {
         (true, "") => "With the standard setup".into(),
         (true, u) => format!("With the standard setup, user {u}").into(),
+        _ if p.systems().get(w.get_system().max(0) as usize).is_some_and(|s| s.windows().is_some()) => "With Secure Boot and a TPM. You install it in the console".into(),
         _ => "You install it yourself, in the console".into(),
     });
 }
@@ -699,6 +701,7 @@ pub fn plan(w: &New, p: &Place, user: &str, key: &str, setup: &Setup) -> Plan {
         key: key.into(),
         setup: setup.clone(),
         shares: vec![],
+        app: crawlspace::core::starter::STARTERS.get((w.get_app() - 1) as usize),
     }
 }
 
@@ -714,6 +717,7 @@ pub fn making(w: &New, m: &Making, server: &str) {
         (Some(_), _) if m.vmid.is_some() => format!("The machine stays on {server} as it is."),
         (Some(_), _) => "Nothing was made yet.".into(),
         (_, true) if m.plan.is_ubuntu() => format!("It is at {}. If its updates need a restart, it is back in a minute.", m.plan.dns),
+        (_, true) if m.plan.system.windows().is_some() => "Its installer is waiting for you in the console. If it asks to press a key and the time is over, restart the machine and press one.".into(),
         (_, true) => "Its installer is waiting for you in the console.".into(),
         _ => "You can leave this page, but leave Crawlspace running until this is done.".into(),
     }.into());
@@ -729,12 +733,16 @@ pub fn making(w: &New, m: &Making, server: &str) {
         let (dot, text) = if s == Step::Reserve && i < m.done && m.by_hand.is_some() { (Dot::Problem, "By hand") } else { (dot, text) };
         let (dot, text) = if s == Step::Affinity && i < m.done && m.no_affinity.is_some() { (Dot::Problem, "Not set") } else { (dot, text) };
         let (dot, text) = if s == Step::Shares && i < m.done && !m.no_shares.is_empty() { (Dot::Problem, "Not mounted") } else { (dot, text) };
+        let (dot, text) = if s == Step::App && i < m.done && m.no_app.is_some() { (Dot::Problem, "Not installed") } else { (dot, text) };
         StepRow { title: s.title(&m.plan).into(), hint: if now && m.failed.is_none() { s.hint() } else { "" }.into(), state: dot as i32, state_text: text.into() }
     });
     w.set_steps(ModelRc::new(VecModel::from(rows.collect::<Vec<_>>())));
     w.set_failed(m.failed.as_deref().unwrap_or_default().into());
     w.set_by_hand(m.by_hand.as_deref().unwrap_or_default().into());
     w.set_no_shares(m.no_shares.join("\n").into());
+    w.set_no_app(m.no_app.as_deref().unwrap_or_default().into());
+    w.set_app_name(m.plan.app.map_or("", |a| a.title()).into());
+    w.set_app_web(m.plan.app.filter(|_| m.no_app.is_none()).and_then(|a| a.web(&m.plan.dns)).unwrap_or_default().into());
     w.set_no_affinity(m.no_affinity.as_deref().unwrap_or_default().into());
     w.set_finished(m.finished());
     w.set_can_ssh(m.plan.is_ubuntu());

@@ -152,6 +152,8 @@ pub enum Click {
     Create,
     CloseNew,
     Again,
+    AppAgain,
+    OpenMadeApp,
     StartOver,
     OpenMade,
 }
@@ -785,6 +787,7 @@ impl App {
         w.set_affinity(false);
         w.set_setting_affinity(false);
         w.set_cleaning(0);
+        w.set_app(0);
         self.show_shares(&w);
         w.set_mac(create::mac_of(random()).into());
         w.set_waiting("Asking your servers what they offer…".into());
@@ -954,6 +957,8 @@ impl App {
         let names: Vec<String> = self.hosts.iter().filter(|h| h.id == p.host).flat_map(|h| h.reading.machines.iter().map(|m| m.name.clone())).collect();
         if plan.is_ubuntu() {
             plan.shares = care::picked(&w);
+        } else {
+            plan.app = None;
         }
         let mut problem = plan.problem(p, &names);
         if w.get_vmid_bad() {
@@ -979,7 +984,7 @@ impl App {
         // (any host of a cluster can set the affinity for all: the one that answers)
         let server = self.runs.get(&p.host).map(|r| r.client.address()).unwrap_or_default();
         let storage = (p.key(), plan.storage.clone());
-        let m = Making { image_storage: p.image_storage(&plan.storage).into(), plan, server, affinity_key, by_hand: None, no_affinity: None, no_shares: vec![], vmid: None, done: 0, failed: None };
+        let m = Making { image_storage: p.image_storage(&plan.storage).into(), plan, server, affinity_key, by_hand: None, no_affinity: None, no_shares: vec![], no_app: None, vmid: None, done: 0, failed: None };
         self.making_on = p.host.clone();
         self.settings.storages.insert(storage.0, storage.1);
         self.save();
@@ -1030,7 +1035,11 @@ impl App {
             }
         }
         if m.finished() {
-            self.record(crawlspace::core::history::About::Machine, format!("Created {}", m.plan.name), if m.no_shares.is_empty() { "" } else { "Not all of its shares are mounted" }, false);
+            self.record(crawlspace::core::history::About::Machine, format!("Created {}", m.plan.name), match (&m.no_app, m.no_shares.is_empty()) {
+                (Some(_), _) => "Its app is not installed",
+                (_, false) => "Not all of its shares are mounted",
+                _ => "",
+            }, false);
         } else if let Some(why) = &m.failed {
             self.record(crawlspace::core::history::About::Machine, format!("Creating {}", m.plan.name), why.to_string(), true);
         }
@@ -1959,6 +1968,19 @@ impl App {
                     w.set_open(false);
                 }
             }
+            Click::AppAgain => {
+                // (it is the last step)
+                if let Some(mut m) = self.making.clone().filter(|m| m.finished() && m.no_app.is_some()) {
+                    m.no_app = None;
+                    m.done -= 1;
+                    self.go_on(m);
+                }
+            }
+            Click::OpenMadeApp => {
+                if let Some(to) = self.making.as_ref().and_then(|m| m.plan.app?.web(&m.plan.dns)).filter(|_| !self.demo) {
+                    sys::open_url(&to);
+                }
+            }
             Click::Again => {
                 if let Some(m) = self.making.clone().filter(|m| m.failed.is_some() && !self.is_cleaning()) {
                     self.go_on(m);
@@ -2021,6 +2043,8 @@ fn wire_new(main: &MainWindow) {
     w.on_set_affinity_again(|| click(Click::SetAffinity));
     w.on_cancel(|| click(Click::CloseNew));
     w.on_again(|| click(Click::Again));
+    w.on_app_again(|| click(Click::AppAgain));
+    w.on_open_app(|| click(Click::OpenMadeApp));
     w.on_start_over(|| click(Click::StartOver));
     w.on_open_it(|| click(Click::OpenMade));
     tidy::wire_new(&w);

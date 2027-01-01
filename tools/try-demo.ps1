@@ -114,9 +114,137 @@ function Reach($name) {
   }
   throw "not found: $name"
 }
+$failed = @()
+function Part($name, $steps) {
+  try { & $steps; "fine: $name" }
+  catch {
+    "FAILED: $name, $_, at $($_.InvocationInfo.ScriptLineNumber)"
+    Shot "failed-$name"
+    Names
+    $script:failed += $name
+    # (a page with something not saved asks)
+    try { Press "Overview"; Press "Leave" } catch { }
+  }
+}
+function Names {
+  foreach ($w in $auto::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)) {
+    if ($w.Current.ProcessId -ne $p.Id) { continue }
+    "window: $($w.Current.Name)"
+    foreach ($e in $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)) { "  $($e.Current.ControlType.ProgrammaticName) $($e.Current.Name)" }
+  }
+}
 try {
   Start-Sleep 3
   Shot "1-start"
+  # the pages of 0.9.0, each from the menu, so that one that fails does not hide the others
+  Part "overview" {
+    Press "Overview"
+    [void](Find "Needs a Look" 60)
+    [void](Find "Open truenas Has a Drive with Errors" 40)
+    Press "Open truenas Has a Drive with Errors"
+    [void](Find "Drives")
+    Shot "10-truenas"
+    Press "Dismiss News"
+    Gone "Dismiss News"
+    Press "Start Now Check of All Files"
+    Press "Back"
+    [void](Find "Your Servers")
+    Press "Show All What Crawlspace Did"
+    Shot "10-history"
+    Press "Back"
+  }
+  Part "weekly" {
+    Press "Overview"
+    Reach "Open Weekly Updates"
+    Press "Open Weekly Updates"
+    Press "Update Servers Each Week"
+    Choose "Day" "{DOWN}{ENTER}"
+    Shot "10-weekly"
+    Press "Back"
+    [void](Find "Your Servers")
+  }
+  Part "hardware" {
+    Press "Machines"
+    Press "Open media-server"
+    Reach "Open Hardware"
+    Shot "10-machine-more"
+    Press "Open Hardware"
+    Choose "Memory" "{DOWN}{ENTER}"
+    Shot "10-hardware"
+    Press "Save and Restart"
+    [void](Find "Open Disk 1" 40)
+    Press "Open Disk 1"
+    Choose "Size" "{DOWN}{ENTER}"
+    Shot "10-disk"
+    Press "Save"
+    Gone "Where It Is"
+    Reach "Open Number"
+    Press "Open Number"
+    Fill "Number" "110"
+    [void](Find "101 now. 110 is free" 40)
+    Shot "10-number"
+    Press "Cancel"
+    [void](Find "Open Disk 1")
+    Press "Back"
+  }
+  Part "snapshots" {
+    Press "Machines"
+    Press "Open media-server"
+    Reach "Open Snapshots and Backups"
+    Press "Open Snapshots and Backups"
+    Press "Take One Snapshots"
+    Fill "Name of the New Snapshot" "before-cleanup"
+    Press "Take Take It Now"
+    [void](Find "before-cleanup" 40)
+    Shot "10-snapshots"
+    Press "Back"
+  }
+  Part "app" {
+    Press "Machines"
+    Press "Open media-server"
+    Reach "Open photos-web"
+    Press "Open photos-web"
+    [void](Find "Update A New Version Is There" 40)
+    Press "Follow Log"
+    Shot "10-app"
+    Press "Stop Following Log"
+    Press "Update A New Version Is There"
+    Press "Update"
+    [void](Find "Up to Date" 60)
+    Press "Back"
+  }
+  Part "older" {
+    Press "Shares"
+    Press "Open photos"
+    Reach "Open Older Versions"
+    Press "Open Older Versions"
+    [void](Find "Open Each Night for the Backup" 40)
+    Shot "10-older"
+    Press "Open Each Night for the Backup"
+    Shot "10-older-nightly"
+    Press "Back"
+    Press "Back"
+    Press "Cancel"
+  }
+  Part "search" {
+    Press "Machines"
+    Fill "Search" "desk"
+    Gone "Open media-server"
+    Shot "10-search"
+    Fill "Search" ""
+    [void](Find "Open media-server")
+  }
+  Part "delete-dataset" {
+    Press "Shares"
+    Press "Open videos"
+    Reach "Delete videos"
+    Press "Delete videos"
+    [void](Find "Name to Confirm" 40)
+    Scroll "Crawlspace" -40 264
+    Shot "10-delete-dataset"
+    Press "Cancel"
+  }
+  Press "Machines"
   Press "media-server"          # its power button: asks first
   Shot "2-question"
   Press "Shut Down"
@@ -430,6 +558,8 @@ try {
   Press "Processor 5"
   Shot "8-new-machine-filled"
   Scroll "Crawlspace" -40 264
+  Choose "App" "{DOWN 2}{ENTER}"
+  Scroll "Crawlspace" -40 264
   Fill "NAS" "truenas.home.arpa"
   Fill "Path on the NAS" "/mnt/tank/videos"
   Fill "Name on the Server" "videos"
@@ -439,7 +569,8 @@ try {
   Press "Add the Machine"
   Start-Sleep 1
   Shot "9-making"
-  [void](Find "vm-photos-1 Is Ready" 80)
+  [void](Find "vm-photos-1 Is Ready" 90)
+  [void](Find "Open Jellyfin")
   Shot "9-made"
   Press "Close"
   Reach "Open vm-photos-1"      # in the list
@@ -474,6 +605,7 @@ try {
   if ($p.HasExited) { throw "Crawlspace ended by itself" }
   Press "Quit Crawlspace"
   if (-not $p.WaitForExit(5000)) { throw "Crawlspace did not quit" }
+  if ($failed) { throw "failed: $failed" }
   "The demo works."
 } catch {
   Shot "failed"

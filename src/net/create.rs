@@ -3,7 +3,7 @@
 
 use crate::core::create::{image_file, image_url, ranges, setup_script, Plan, Step, System, NO_PACKAGES, RESTART, WRONG_MACHINE};
 use crate::core::ubuntu::{add, fstab_script, why, Change, Share};
-use crate::core::ssh;
+use crate::core::{ssh, starter};
 use crate::net::nas::Nas;
 use crate::net::proxmox::{Client, Error};
 use crate::net::unifi::{Fault, How, Reservation, Unifi};
@@ -50,6 +50,8 @@ pub struct Making {
     pub no_affinity: Option<String>,
     /// The shares that are not mounted, and why. It is finished without them.
     pub no_shares: Vec<String>,
+    /// Why the app is not installed. It is finished without it.
+    pub no_app: Option<String>,
     /// Its number, once it exists.
     pub vmid: Option<u32>,
     /// How many of its steps are done.
@@ -232,9 +234,23 @@ async fn run(m: &mut Making, step: Step, client: &Client, shell: &Arc<dyn Ssh>, 
                     m.no_shares.push(format!("{}: {why}", s.name));
                 }
             }
-            if let Err(e) = talk(shell, ssh::run_args(&target, "sudo -n bash -s"), format!("{RESTART}exit 0\n")).await {
-                log::warn!("restart after the shares: {e}");
+            if plan.app.is_none() {
+                if let Err(e) = talk(shell, ssh::run_args(&target, "sudo -n bash -s"), format!("{RESTART}exit 0\n")).await {
+                    log::warn!("restart after the shares: {e}");
+                }
             }
+            Ok(())
+        }
+        Step::App => {
+            let Some(app) = plan.app else { return Ok(()) };
+            m.no_app = match talk(shell, ssh::run_args(&target(&plan)?, "sudo -n bash -s"), starter::script(&plan, app)).await {
+                Ok(said) if said.code == Some(0) => None,
+                Ok(said) => {
+                    log::warn!("{}: {:?} {}", app.name, said.code, said.messages.chars().take(4000).collect::<String>());
+                    Some(starter::why(said.code).into())
+                }
+                Err(why) => Some(why),
+            };
             Ok(())
         }
         Step::SetUp => {
@@ -345,7 +361,7 @@ mod tests {
     }
 
     fn making() -> Making {
-        Making { plan: plan(), image_storage: "local".into(), server: "pve1.home.arpa:8006".into(), affinity_key: "key".into(), by_hand: None, no_affinity: None, no_shares: vec![], vmid: None, done: 0, failed: None }
+        Making { plan: plan(), image_storage: "local".into(), server: "pve1.home.arpa:8006".into(), affinity_key: "key".into(), by_hand: None, no_affinity: None, no_shares: vec![], no_app: None, vmid: None, done: 0, failed: None }
     }
 
     type Asked = Arc<Mutex<Vec<String>>>;
@@ -438,6 +454,19 @@ mod tests {
         let again: Arc<dyn Ssh> = shell.clone();
         assert_eq!(set_affinity(&m, &again).await, Ok(()));
         assert_eq!(shell.asked.lock().unwrap().last().unwrap(), "root@pve1.home.arpa affinity 104 4-7 <0");
+    }
+
+    #[tokio::test]
+    async fn an_app_that_fails_does_not_stop_it_and_can_be_tried_again() {
+        let c = proxmox(Asked::default(), "[]").await;
+        let shell = Arc::new(Shell::default());
+        let mut m = making();
+        m.plan.app = Some(&starter::STARTERS[1]);
+        *shell.code.lock().unwrap() = starter::NO_IMAGE;
+        assert_eq!(step(&mut m, Step::App, &c, &shell).await, Ok(()));
+        assert!(m.no_app.as_ref().unwrap().contains("download"));
+        *shell.code.lock().unwrap() = 0;
+        assert_eq!((step(&mut m, Step::App, &c, &shell).await, m.no_app), (Ok(()), None));
     }
 
     #[tokio::test]

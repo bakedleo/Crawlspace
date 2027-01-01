@@ -790,7 +790,7 @@ mod tests {
     fn the_overview_counts_and_offers() {
         let item = Item { key: "app web x".into(), state: State::Bad, title: "x on web Has Stopped".into(), text: "It ended.".into(), place: Place::Machine("a/1".into()), action: "Restart" };
         let hosts = super::super::machines::demo();
-        let s = overview(&Overview { items: &[item], busy: &[], certificates: &[("a/2".into(), "desk".into())], updates: ("13 Updates on 2 Servers".into(), String::new(), true), old_shares: Default::default(), weekly: &Weekly::default(), hosts: &hosts, nas: &[], history: &super::super::history::demo(1_800_000_000), limit: 80 });
+        let s = overview(&Overview { items: &[item], busy: &[], windows: &[], certificates: &[("a/2".into(), "desk".into())], updates: ("13 Updates on 2 Servers".into(), String::new(), true), old_shares: Default::default(), weekly: &Weekly::default(), hosts: &hosts, nas: &[], history: &super::super::history::demo(1_800_000_000), limit: 80 });
         assert_eq!((s.state, s.state_text.as_str()), (BAD, "2 need a look"));
         let l = line(&s, "item app web x");
         assert_eq!((l.sub.as_str(), l.action.as_str(), l.opens), ("It ended", "Restart", true));

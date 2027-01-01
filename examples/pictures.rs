@@ -142,7 +142,7 @@ fn sheets(w: &MainWindow, hosts: &[crawlspace::core::machines::Host], name: &str
             let drive = watch::space(watch::Kind::Drive, "web", &watch::Space { name: "/".into(), used: 29 << 30, total: 32 << 30 }, &Default::default()).unwrap().at(place());
             let items: Vec<_> = watch::health("truenas", &nas.health, &[], &Default::default()).into_iter().chain([drive]).chain(watch::apps("media-server", &list, &[], &Default::default())).map(|i| i.at(place())).collect();
             let spaces = [("truenas.home.arpa".to_string(), "truenas".to_string(), nas.space.clone(), String::new())];
-            let s = pages::overview(&Overview { items: &items, busy: &[], certificates: &[("a".into(), "files".into()), ("b".into(), "desk".into())], updates: ("13 Updates on 2 Servers".into(), "3 of them for security. Checked 21:05".into(), true), old_shares: ("Old Shares".into(), "2 do not answer. Replace or remove them on all servers at once".into()), weekly: &weekly, hosts, nas: &spaces, history: &history::demo(chrono::Utc::now().timestamp()), limit: 80 });
+            let s = pages::overview(&Overview { items: &items, busy: &[], windows: &[], certificates: &[("a".into(), "files".into()), ("b".into(), "desk".into())], updates: ("13 Updates on 2 Servers".into(), "3 of them for security. Checked 21:05".into(), true), old_shares: ("Old Shares".into(), "2 do not answer. Replace or remove them on all servers at once".into()), weekly: &weekly, hosts, nas: &spaces, history: &history::demo(chrono::Utc::now().timestamp()), limit: 80 });
             return g.set_overview(view::sheet(&g.get_overview(), &s, ""));
         }
         "sheet-hardware" => ("media-server", pages::hardware(&look, "attic", 101, &wish, Some(5222 << 20), Some(&drive), true, None)),
@@ -486,7 +486,7 @@ fn new_machine(w: &New, name: &str) {
     if name.starts_with("making") {
         let plan = view::plan(w, &place, "alex", "key", &Default::default());
         let done = plan.steps().len();
-        let mut m = Making { plan, image_storage: "local".into(), server: "pve1.home.arpa".into(), affinity_key: String::new(), by_hand: None, no_affinity: None, no_shares: vec![], vmid: Some(104), done, failed: None };
+        let mut m = Making { plan, image_storage: "local".into(), server: "pve1.home.arpa".into(), affinity_key: String::new(), by_hand: None, no_affinity: None, no_shares: vec![], no_app: None, vmid: Some(104), done, failed: None };
         if name == "making-done-no-affinity" {
             m.no_shares = vec!["videos: The NAS did not give this share. Check the path, and that the NAS allows this server.".into()];
             m.no_affinity = Some("Proxmox does not let Crawlspace set it yet. Copy the command and run it on this server, once for a whole cluster.".into());
@@ -718,7 +718,7 @@ fn main() {
                 view::place(&n, &place, "alex", None);
                 n.set_full_name("vm-photos-1".into());
                 let plan = view::plan(&n, &place, "alex", "key", &Default::default());
-                view::making_row(&g, Some(&Making { image_storage: place.storages[0].name.clone(), plan, server: String::new(), affinity_key: String::new(), by_hand: None, no_affinity: None, no_shares: vec![], vmid: None, done: 1, failed: None }));
+                view::making_row(&g, Some(&Making { image_storage: place.storages[0].name.clone(), plan, server: String::new(), affinity_key: String::new(), by_hand: None, no_affinity: None, no_shares: vec![], no_app: None, vmid: None, done: 1, failed: None }));
                 g.set_notice("web, its disks and its entry in UniFi are deleted. Its IP address and DNS name are free again.".into());
                 g.set_unfinished(ModelRc::new(VecModel::from(vec![UnfinishedRow { mac: "BC:24:11:00:00:09".into(), name: "vm-wiki-1".into(), details: "BC:24:11:00:00:09, 192.168.1.29, wiki-1.home.arpa".into(), busy: false }])));
             }

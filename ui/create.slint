@@ -165,6 +165,14 @@ export global New {
     in-out property <bool> finished;
     in-out property <bool> can-ssh;
     callback again();
+    // an app for it: the names, the picked one, why it is not there and where its web page is
+    in-out property <[string]> apps;
+    in-out property <int> app;
+    in-out property <string> app-name;
+    in-out property <string> no-app;
+    in-out property <string> app-web;
+    callback app-again();
+    callback open-app();
     // what was made is deleted: 0 no, 1 the user is asked, 2 now, 3 done, 4 it failed
     in-out property <int> cleaning;
     in-out property <string> clean-text;
@@ -200,8 +208,8 @@ export component NewPage inherits Rectangle {
         message: New.cleaning == 4 ? New.clean-text : New.failed;
         save: self.stuck ? "Try Again" : New.finished ? (New.can-ssh ? "Open SSH" : "Open Console") : "";
         saved => { if (New.finished) { New.open-it(); } else { New.again(); } }
-        also: self.stuck ? "Start Over" : "";
-        also-clicked => { New.start-over(); }
+        also: self.stuck ? "Start Over" : New.finished && New.app-web != "" ? "Open " + New.app-name : "";
+        also-clicked => { if (self.stuck) { New.start-over(); } else { New.open-app(); } }
         cancel: "Close";
         Hint { text: New.made-text; }
         if New.ubuntu && New.ip != "" && !New.finished && (!New.unifi || New.by-hand != ""): VerticalLayout {
@@ -234,6 +242,12 @@ export component NewPage inherits Rectangle {
                 padding-right: 18px;
                 Line { icon: Ic.storage; title: "Not All Shares Are Mounted"; description: New.no-shares + "\nOnce that is solved, mount it on the page of the machine."; }
             }
+        }
+        if New.finished && New.no-app != "": RowCard {
+            icon: Ic.desktop;
+            title: New.app-name + " Is Not Installed";
+            sub: New.no-app;
+            Mid { Button { text: "Try Again"; accessible-label: "Install " + New.app-name + " Again"; clicked => { New.app-again(); } } }
         }
         Gap { }
         for s in New.steps: RowCard { icon: s.state == 0 ? Ic.check : ""; title: s.title; sub: s.hint; state: s.state; state-text: s.state-text; }
@@ -296,6 +310,9 @@ export component NewPage inherits Rectangle {
         CopyLine { icon: Ic.plug; title: "MAC Address"; description: New.mac; copied: New.copied == 1; copy => { New.copy-line(1); } }
         if New.ubuntu && New.ip == "" && !New.unifi: Hint { text: "Without an IP address nothing is reserved. Your network has to give the machine an address and its DNS name by itself."; }
         if New.ubuntu && New.ip != "": Hint { text: New.unifi ? "After Add, Crawlspace reserves this address in UniFi and adds the DNS name." : "Reserve the IP address for this MAC address in your router and give it the DNS name, now or after pressing Add. The machine starts once DNS knows the name."; }
+        if New.ubuntu: Gap { }
+        if New.ubuntu: SectionTitle { text: "App (Optional)"; }
+        if New.ubuntu: SettingCard { icon: Ic.desktop; title: "App"; description: New.app < 2 ? "Installed at the end, in Docker" : "In Docker. It sees the shares of the machine under /mnt"; fill: true; ComboBox { accessible-label: "App"; model: New.apps; current-index <=> New.app; } }
         if New.ubuntu: Gap { }
         if New.ubuntu: SectionTitle { text: "Shares (Optional)"; }
         if New.ubuntu: Hint { text: "NFS shares of your NAS, mounted under /mnt at the end of the setup. The NAS must allow this machine."; }

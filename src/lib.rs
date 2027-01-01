@@ -20,6 +20,7 @@ pub mod core {
     pub mod rights;
     pub mod settings;
     pub mod ssh;
+    pub mod starter;
     pub mod ubuntu;
     pub mod update;
     pub mod watch;

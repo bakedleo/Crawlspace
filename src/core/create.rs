@@ -3,6 +3,7 @@
 
 use crate::core::ubuntu::Share;
 use crate::core::ssh::{valid_host, valid_user};
+use crate::core::starter::Starter;
 
 const GB: u64 = 1024 * 1024 * 1024;
 
@@ -85,6 +86,19 @@ impl System {
             System::Ubuntu(v) => format!("Ubuntu {v} LTS"),
             System::Iso(volume) => volume.rsplit('/').next().unwrap_or(volume).to_string(),
         }
+    }
+
+    /// An installer of Windows, by the name of its file, and what Proxmox calls that one.
+    pub fn windows(&self) -> Option<&'static str> {
+        let System::Iso(_) = self else { return None };
+        let n = self.label().to_lowercase();
+        let other = ["virtio", "winbox"].iter().any(|o| n.contains(o));
+        if other || !n.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w.starts_with("win")) {
+            return None;
+        }
+        let only: String = n.chars().filter(char::is_ascii_alphanumeric).collect();
+        let old = ["win10", "windows10", "2016", "2019"].iter().any(|o| only.contains(o));
+        Some(if old { "win10" } else { "win11" })
     }
 }
 
@@ -187,6 +201,8 @@ pub struct Plan {
     pub setup: Setup,
     /// Mounted at the end.
     pub shares: Vec<Share>,
+    /// Installed after that, for Ubuntu.
+    pub app: Option<&'static Starter>,
 }
 
 impl Plan {
@@ -210,6 +226,9 @@ impl Plan {
         };
         if self.disk_gb as u64 * GB > storage.free {
             return Some(format!("{} has only {} free.", storage.name, crate::core::machines::size(storage.free)));
+        }
+        if self.system.windows().is_some() && (self.memory_gb < 4 || self.disk_gb < 64) {
+            return Some("Windows needs at least 4 GB of memory and a disk of 64 GB.".into());
         }
         if !self.is_ubuntu() {
             return None;
@@ -245,26 +264,31 @@ impl Plan {
 
     pub fn steps(&self) -> Vec<Step> {
         use Step::*;
-        let all = if self.is_ubuntu() { vec![Download, Reserve, Make, Size, Affinity, Name, Start, Wait, SetUp, Shares] } else { vec![Make, Affinity, Start] };
-        all.into_iter().filter(|s| (*s != Affinity || !self.affinity.is_empty()) && (*s != Shares || !self.shares.is_empty()) && (*s != Name || !self.ip.is_empty()) && (*s != Reserve || self.unifi && !self.ip.is_empty())).collect()
+        let all = if self.is_ubuntu() { vec![Download, Reserve, Make, Size, Affinity, Name, Start, Wait, SetUp, Shares, App] } else { vec![Make, Affinity, Start] };
+        all.into_iter().filter(|s| (*s != Affinity || !self.affinity.is_empty()) && (*s != Shares || !self.shares.is_empty()) && (*s != App || self.app.is_some()) && (*s != Name || !self.ip.is_empty()) && (*s != Reserve || self.unifi && !self.ip.is_empty())).collect()
     }
 
     /// The machine as Proxmox takes it. `image` is the volume of the system image, for Ubuntu.
     pub fn config(&self, vmid: u32, image: Option<&str>) -> Vec<(&'static str, String)> {
         let storage = &self.storage;
+        let windows = self.system.windows();
         let mut c = vec![
             ("vmid", vmid.to_string()),
             ("name", self.name.clone()),
-            ("ostype", "l26".into()),
+            ("ostype", windows.unwrap_or("l26").into()),
             ("cores", self.cpus.to_string()),
             ("cpu", "x86-64-v2-AES".into()),
             ("memory", (self.memory_gb * 1024).to_string()),
             ("scsihw", "virtio-scsi-single".into()),
-            ("agent", "enabled=1".into()),
             // a server comes back by itself after a power cut
             ("onboot", "1".into()),
         ];
-        let mut net = format!("virtio={},bridge={}", self.mac, self.network.bridge);
+        // (Windows brings no agent, and Proxmox would wait for it at each shutdown. Nor does it know
+        // the card and the disk that Linux gets: with these its installer finds both)
+        if windows.is_none() {
+            c.push(("agent", "enabled=1".into()));
+        }
+        let mut net = format!("{}={},bridge={}", if windows.is_some() { "e1000e" } else { "virtio" }, self.mac, self.network.bridge);
         if let Some(v) = self.network.vlan {
             net += &format!(",tag={v}");
         }
@@ -281,6 +305,16 @@ impl Plan {
                 ("ciuser", self.user.clone()),
                 // Proxmox wants this one encoded a second time
                 ("sshkeys", encoded(&self.key)),
+            ]),
+            (System::Iso(iso), _) if windows.is_some() => c.extend([
+                // what Windows 11 asks for
+                ("machine", "q35".into()),
+                ("bios", "ovmf".into()),
+                ("efidisk0", format!("{storage}:1,efitype=4m,pre-enrolled-keys=1{format}")),
+                ("tpmstate0", format!("{storage}:1,version=v2.0")),
+                ("sata0", format!("{storage}:{}{format},discard=on,ssd=1", self.disk_gb)),
+                ("ide2", format!("{iso},media=cdrom")),
+                ("boot", "order=sata0;ide2".into()),
             ]),
             (System::Iso(iso), _) => c.extend([
                 ("scsi0", format!("{storage}:{}{format},discard=on,iothread=1", self.disk_gb)),
@@ -337,6 +371,7 @@ pub enum Step {
     Wait,
     SetUp,
     Shares,
+    App,
 }
 
 impl Step {
@@ -352,6 +387,7 @@ impl Step {
             Step::Wait => format!("Wait for {}", p.dns),
             Step::SetUp => "Do the standard setup".into(),
             Step::Shares => format!("Mount {}", p.shares.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")),
+            Step::App => format!("Install {}", p.app.map_or("", |a| a.title())),
         }
     }
 
@@ -362,6 +398,7 @@ impl Step {
             Step::Name => "This can take a moment after the record was made",
             Step::Wait => "Its first start takes a minute or two",
             Step::SetUp => "Ubuntu installs its updates first, which can take several minutes",
+            Step::App => "It downloads it and waits until it runs",
             _ => "",
         }
     }
@@ -381,7 +418,7 @@ pub fn setup_script(p: &Plan) -> String {
     let packages = ["qemu-guest-agent", "nfs-common", "unattended-upgrades"].into_iter().chain(s.packages.split_whitespace()).collect::<Vec<_>>().join(" ");
     let on = s.security_updates as u8;
     // (the shares are mounted first)
-    let restart = if p.shares.is_empty() { RESTART } else { "" };
+    let restart = if p.shares.is_empty() && p.app.is_none() { RESTART } else { "" };
     format!(
         r#"set -u
 {{ # (read whole before it runs, so that no program in it takes the rest as its input)
@@ -413,7 +450,7 @@ pub fn demo_places() -> Vec<Place> {
         networks: vec![Network { bridge: "vmbr0".into(), vlan: None }],
         own: None,
         image_storages: vec!["local".into()],
-        isos: vec!["local:iso/debian-13-netinst.iso".into()],
+        isos: vec!["local:iso/debian-13-netinst.iso".into(), "local:iso/Win11_25H2_English_x64.iso".into()],
     };
     vec![place("attic", "Attic", 16, 64, 18, 1533), place("basement", "Basement", 8, 32, 9, 780)]
 }
@@ -443,7 +480,21 @@ pub(crate) mod tests {
             key: "ssh-ed25519 AAAA+/= crawlspace".into(),
             setup: Setup { time_zone: "Europe/Amsterdam".into(), ..Default::default() },
             shares: vec![],
+            app: None,
         }
+    }
+
+    #[test]
+    fn windows_gets_what_it_asks_for() {
+        let of = |f: &str| System::Iso(format!("local:iso/{f}")).windows();
+        assert_eq!(["Win11_25H2_English_x64.iso", "windows-11.iso", "Windows_10.iso", "SERVER_2025_windows.iso"].map(of), [Some("win11"), Some("win11"), Some("win10"), Some("win11")]);
+        assert_eq!(["virtio-win-0.1.285.iso", "debian-13-netinst.iso", "twins.iso", "darwin.iso"].map(of), [None; 4]);
+        let p = Plan { system: System::Iso("local:iso/Win11.iso".into()), storage: "local-zfs".into(), disk_gb: 64, ..plan() };
+        let c: std::collections::HashMap<_, _> = p.config(105, None).into_iter().collect();
+        assert_eq!((c["bios"].as_str(), c["ostype"].as_str(), c["sata0"].as_str(), c.get("agent")), ("ovmf", "win11", "local-zfs:64,discard=on,ssd=1", None));
+        assert!(c["tpmstate0"].contains("v2.0") && c["net0"].starts_with("e1000e="));
+        let place = &demo_places()[0];
+        assert!(Plan { disk_gb: 32, ..p }.problem(place, &[]).unwrap().contains("64 GB"));
     }
 
     #[test]

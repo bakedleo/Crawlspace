@@ -4,11 +4,21 @@ A Windows tray app that looks after the virtual machines on your Proxmox servers
 
 **Work in progress.** There is no release yet. What works now:
 
+**Overview**
+
+- The first page says what needs a look, and leads to where it is solved: drives with errors, full disks, apps that failed, lost shares, old Secure Boot certificates, updates
+- How busy each Proxmox host is and how full each pool, and a list of what Crawlspace did
+
 **Machines**
 
 - One list of all machines with their state and updates, and one page for each: power, SSH, updates, shares and network. Pick several to update, start, restart or shut down together
 - See the machines of one or more Proxmox servers or clusters, and start, shut down, restart or force them to stop, also from the notification area
-- Create a machine: pick its disk, memory, processors and the ones it runs on. Ubuntu gets your user, your key and the same standard setup every time; other systems start from an installer on the server
+- Create a machine: pick its disk, memory, processors and the ones it runs on. Ubuntu gets your user, your key and the same standard setup every time; other systems start from an installer on the server, and Windows gets the Secure Boot and TPM that version 11 asks for
+- Install an app with a new Ubuntu machine, in Docker: Jellyfin, Sonarr, Radarr, Prowlarr, Lidarr, SABnzbd, Uptime Kuma, or Docker alone
+- Change the processors, memory and disks of a machine, its number, and the host that it runs on
+- Take snapshots and go back to them, and back up a machine now or each night to a storage for backups
+- Renew old Secure Boot certificates
+- Install the updates of a Proxmox host
 - Set the IP address and DNS name of a machine in UniFi, and delete a machine with its entry there
 - Open SSH in PowerShell, or Remote Desktop for Windows machines, with one click
 
@@ -16,8 +26,10 @@ A Windows tray app that looks after the virtual machines on your Proxmox servers
 
 - See what each server lacks of your standard setup, its updates and its mounts, and put that right
 - Start, stop and restart the programs you installed on a server and its Docker containers. The services that come with Ubuntu are left out
+- See the log of an app, open its web page, and update its image, with the old one coming back if the new one does not start
+- Update all servers each week by themselves, one after another
 - Follow updates while they run, and see afterwards what they changed
-- Upgrade to the next LTS release, after a snapshot. Package sources such as Docker's, which Ubuntu turns off for it, are turned on again for the new release
+- Upgrade to the next LTS release, after a snapshot. Package sources such as Docker's, which Ubuntu turns off for it, are turned on again for the new release, and programs that the upgrade removed are installed again
 - Mount, change and remove NFS shares
 - Create or import an SSH key and put it on a server, where your user can then also use sudo without a password
 
@@ -26,12 +38,19 @@ A Windows tray app that looks after the virtual machines on your Proxmox servers
 - Share datasets by SMB and NFS, pick which servers may read or change each one, and mount it on them in the same step. NFS shares that are there already can be taken over
 - Keep people and groups the same on all your TrueNAS servers, and pick what each may do in a dataset
 - See on each page only who or what has access, and add others. Change, back up or reset several datasets at once
+- See the health of pools and drives, and the alerts of the TrueNAS
+- Open older versions of a dataset in File Explorer, and delete them. Snapshots that Crawlspace takes before it changes permissions go after 30 days
+- Make and delete datasets
 - Reset permissions that are a mess, after a snapshot
 - Back up a dataset each night to another TrueNAS, with older versions, and use the copy when the first one is gone
 
 **Warnings**
 
-- The space of each pool in the notification area, and a message when a pool, a drive or a storage gets full, a server loses a share, or a backup fails
+- The space of each pool in the notification area, and a message when a pool, a drive or a storage gets full, a server loses a share, a backup fails, a drive has errors, an app fails or a Proxmox host goes off. Each leads to the page where it is solved
+
+**Settings**
+
+- Save them to a file and load them on another PC. Tokens, passwords and keys are left out
 
 ## Try it
 
@@ -44,7 +63,7 @@ Creating Ubuntu machines also needs a storage that may hold system images: on th
 ## How it keeps secrets
 
 - The token is encrypted for your Windows account, and never written to the log.
-- Processor affinity is the one thing Proxmox lets only root change. The command therefore also adds an SSH key of the app to the server, which can start one small script that sets affinity and nothing else. The key's file is in `%AppData%\Crawlspace`.
+- Processor affinity, a nightly backup and the updates of the host are things that Proxmox lets only root change. The command therefore also adds an SSH key of the app to the server, which can start one small script and nothing else. The script sets affinity, plans the nightly backup of a machine, and lists and installs the updates of the host. The key's file is in `%AppData%\Crawlspace`.
 - Crawlspace connects by DNS name and never by IP address. It makes the DNS name from the machine's name in Proxmox, by the pattern on the General page, and checks that the name leads to the machine. You can type another name for each machine, on its Network page.
 - UniFi is optional. With a local admin of the gateway, Crawlspace reserves the address of a new machine and adds its DNS name. This uses the API of UniFi's own web page, which Ubiquiti does not support for others. The app adds entries, and never changes one that somebody filled in. It deletes one only together with its machine, found by the MAC address, or when you pick it in the list of entries that are left over. On the Network page of a machine you change the entry of a machine that exists. A name that another device has is only moved after you say yes. The password is encrypted for your Windows account.
 - You can import a private key of your own. It is kept in your `.ssh` folder under a new name, readable only by your Windows account, and nothing that is there is overwritten. With a passphrase it is kept without it, because Crawlspace signs in by itself.
