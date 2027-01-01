@@ -84,6 +84,8 @@ pub struct Dataset {
     pub path: String,
     pub used: u64,
     pub locked: bool,
+    /// What only its older versions hold.
+    pub older: u64,
     /// Nothing can be changed in it, its permissions neither.
     pub read_only: bool,
 }
@@ -120,6 +122,7 @@ pub struct Reading {
     pub guests: Vec<(String, Option<String>)>,
     /// The public keys of the user that this signs in as, one on each line.
     pub keys: String,
+    pub health: super::health::Health,
 }
 
 /// What a new dataset is for: its rights and how it tells names apart (share_type of TrueNAS).
@@ -575,7 +578,7 @@ impl Change {
 
 /// Made-up NAS for `--demo` and for pictures.
 pub fn demo() -> Reading {
-    let d = |name: &str, gb: u64| Dataset { id: format!("tank/{name}"), path: format!("/mnt/tank/{name}"), used: gb << 30, locked: false, read_only: false };
+    let d = |name: &str, gb: u64| Dataset { id: format!("tank/{name}"), path: format!("/mnt/tank/{name}"), used: gb << 30, older: if name == "photos" { 38 << 30 } else { 0 }, locked: false, read_only: false };
     let smb = |id, name: &str, purpose: &str| Smb { id, name: name.into(), path: format!("/mnt/tank/{name}"), purpose: purpose.into(), enabled: true };
     let nfs = |id, name: &str| Nfs { id, path: format!("/mnt/tank/{name}"), enabled: true, ro: true, networks: vec!["192.168.1.0/24".into()], mapall_user: Some("media".into()), mapall_group: Some("media".into()), ..Default::default() };
     Reading {
@@ -588,6 +591,7 @@ pub fn demo() -> Reading {
         pools: vec!["tank".into()],
         space: vec![Space { name: "tank".into(), used: 4342 << 30, total: 7450 << 30 }],
         keys: String::new(),
+        health: super::health::demo(),
         guests: vec![("192.168.1.21".into(), None), ("192.168.1.77".into(), None)],
         people: vec![Person { id: 1, name: "alex".into(), group: "alex".into(), uid: 3101 }, Person { id: 2, name: "media".into(), group: "media".into(), uid: 3102 }],
     }

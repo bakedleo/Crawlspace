@@ -71,6 +71,7 @@ struct Resource {
     template: u8,
     mem: u64,
     maxmem: u64,
+    cpu: f64,
     maxcpu: f64,
     disk: u64,
     maxdisk: u64,
@@ -168,7 +169,7 @@ struct Certificate {
     fingerprint: Option<String>,
 }
 
-/// One entry of /nodes/{node}/qemu.
+/// One entry of /nodes/{node}/qemu, or of /nodes/{node}/lxc for a container.
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct Vm {
@@ -176,6 +177,8 @@ struct Vm {
     name: Option<String>,
     status: String,
     cpus: f64,
+    cpu: f64,
+    mem: u64,
     maxmem: u64,
     uptime: u64,
     template: Option<serde_json::Value>,
@@ -402,7 +405,7 @@ impl Client {
         }
     }
 
-    async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
+    pub(crate) async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
         self.send(self.http.get(format!("{}{path}", self.way().base))).await
     }
 
@@ -463,7 +466,7 @@ impl Client {
             let mut n = Node { name: m.name.clone(), address: m.ip.clone(), online: m.online != Some(0), ..Default::default() };
             for x in all.iter().filter(|x| x.node == m.name) {
                 match x.r#type.as_str() {
-                    "node" => (n.memory_used, n.memory) = (x.mem, x.maxmem),
+                    "node" => (n.memory_used, n.memory, n.cpu, n.cpus) = (x.mem, x.maxmem, x.cpu, x.maxcpu as u32),
                     "storage" => {
                         n.storage_used += x.disk;
                         n.storage += x.maxdisk;
@@ -486,16 +489,18 @@ impl Client {
                 // one host that is off takes nothing from the others; the cluster still knows its machines
                 Err(Error::NoAnswer) if members.len() > 1 => {
                     n.online = false;
-                    for x in all.iter().filter(|x| x.r#type == "qemu" && &x.node == node && x.template == 0) {
+                    for x in all.iter().filter(|x| matches!(x.r#type.as_str(), "qemu" | "lxc") && &x.node == node && x.template == 0) {
                         let Some(vmid) = x.vmid else { continue };
                         let name = x.name.clone().unwrap_or_else(|| format!("Machine {vmid}"));
-                        r.machines.push(Machine { vmid, node: node.clone(), name, away: true, cpus: x.maxcpu.max(1.0) as u32, memory: x.maxmem, ..Default::default() });
+                        r.machines.push(Machine { vmid, node: node.clone(), name, away: true, container: x.r#type == "lxc", cpus: x.maxcpu.max(1.0) as u32, memory: x.maxmem, ..Default::default() });
                     }
                     continue;
                 }
                 Err(e) => return Err(e),
             };
-            for vm in vms {
+            // (a token may see none of them, which is no problem)
+            let boxes = self.get::<Vec<Vm>>(&format!("/nodes/{node}/lxc")).await.unwrap_or_default();
+            for (vm, container) in vms.into_iter().map(|v| (v, false)).chain(boxes.into_iter().map(|v| (v, true))) {
                 let is_template = matches!(&vm.template, Some(t) if t.as_u64() == Some(1) || t.as_str() == Some("1"));
                 let Some(vmid) = vm.vmid.as_u64().or_else(|| vm.vmid.as_str()?.parse().ok()) else { continue };
                 if is_template {
@@ -511,7 +516,10 @@ impl Client {
                     away: false,
                     cpus: vm.cpus.max(1.0) as u32,
                     memory: vm.maxmem,
-                    guest: self.guest(node, vmid, running, vm.uptime).await,
+                    used: if running { Some((vm.cpu, vm.mem)) } else { None },
+                    uptime: if running { vm.uptime } else { 0 },
+                    container,
+                    guest: if container { self.container(node, vmid, running, vm.uptime).await } else { self.guest(node, vmid, running, vm.uptime).await },
                     ..Default::default()
                 });
             }
@@ -576,9 +584,32 @@ impl Client {
         guest
     }
 
+    /// What a container is: Proxmox knows its system by itself.
+    async fn container(&self, node: &str, vmid: u32, running: bool, uptime: u64) -> Guest {
+        let key = (node.to_string(), vmid);
+        if let Some(k) = self.guests.lock().unwrap().get(&key) {
+            if k.asked.is_some_and(|t| t.elapsed() < Duration::from_secs(120)) && (uptime >= k.uptime) == running {
+                return k.guest.clone();
+            }
+        }
+        let c: HashMap<String, serde_json::Value> = self.get(&format!("/nodes/{node}/lxc/{vmid}/config")).await.unwrap_or_default();
+        let kind = c.get("ostype").and_then(|t| t.as_str()).unwrap_or_default();
+        let system = kind.chars().next().map(|f| format!("{}{}", f.to_uppercase(), &kind[f.len_utf8()..]));
+        let all: Vec<serde_json::Value> = if running { self.get(&format!("/nodes/{node}/lxc/{vmid}/interfaces")).await.unwrap_or_default() } else { vec![] };
+        let address = all.iter().filter(|i| i["name"] != "lo").find_map(|i| i["inet"].as_str()?.split('/').next().map(String::from));
+        let guest = Guest { address, system, linux: true, windows: false };
+        self.guests.lock().unwrap().insert(key, Known { guest: guest.clone(), uptime: if running { uptime } else { u64::MAX }, asked: Some(std::time::Instant::now()) });
+        guest
+    }
+
     /// Asks for the change and waits until Proxmox is done with it.
     pub async fn act(&self, node: &str, vmid: u32, action: Action) -> Result<(), Error> {
         self.ask(reqwest::Method::POST, node, &format!("qemu/{vmid}/status/{}", action.verb()), &[], 600).await
+    }
+
+    /// The same for a container.
+    pub async fn act_container(&self, node: &str, vmid: u32, action: Action) -> Result<(), Error> {
+        self.ask(reqwest::Method::POST, node, &format!("lxc/{vmid}/status/{}", action.verb()), &[], 600).await
     }
 
     /// All machines and containers of the server or its cluster with their MAC addresses, and
@@ -634,7 +665,9 @@ impl Client {
         if !form.is_empty() {
             req = req.form(form);
         }
-        let task: String = self.send(req).await?;
+        // (settings are made at once, without a task)
+        let task: serde_json::Value = self.send(req).await?;
+        let Some(task) = task.as_str().filter(|t| t.starts_with("UPID:")) else { return Ok(()) };
         let end = tokio::time::Instant::now() + Duration::from_secs(limit);
         // (the id of a task has colons, which are fine in a path)
         while tokio::time::Instant::now() < end {
@@ -866,6 +899,9 @@ pub(crate) mod tests {
                     {"vmid":103,"name":"desk","status":"running","cpus":2,"maxmem":2048,"uptime":9},
                     {"vmid":900,"name":"base","status":"stopped","template":1}]}"#
                 }
+                "GET /nodes/a/lxc" => r#"{"data":[{"vmid":"120","name":"dns","status":"running","cpus":1,"maxmem":512,"uptime":9,"cpu":0.5,"mem":9}]}"#,
+                "GET /nodes/a/lxc/120/config" => r#"{"data":{"ostype":"debian","cores":1}}"#,
+                "GET /nodes/a/lxc/120/interfaces" => r#"{"data":[{"name":"lo","inet":"127.0.0.1/8"},{"name":"eth0","inet":"192.168.1.9/24"}]}"#,
                 "GET /nodes/a/qemu/101/agent/network-get-interfaces" => {
                     r#"{"data":{"result":[
                     {"name":"lo","ip-addresses":[{"ip-address":"127.0.0.1","ip-address-type":"ipv4","prefix":8}]},
@@ -888,12 +924,14 @@ pub(crate) mod tests {
         assert!(!r.nodes[1].online);
         // DNS does not know the hosts of this cluster
         assert_eq!(r.peers, []);
-        assert_eq!(r.machines.iter().map(|m| (m.name.as_str(), m.away)).collect::<Vec<_>>(), [("desk", false), ("Files", false), ("old", true), ("web", false)]);
+        assert_eq!(r.machines.iter().map(|m| (m.name.as_str(), m.away)).collect::<Vec<_>>(), [("desk", false), ("dns", false), ("Files", false), ("old", true), ("web", false)]);
         assert_eq!(r.machines[0].guest, Guest { system: Some("Windows".into()), windows: true, ..Default::default() });
         let m = &r.machines[1];
+        assert_eq!((m.container, m.used, m.guest.system.as_deref(), m.guest.address.as_deref()), (true, Some((0.5, 9)), Some("Debian"), Some("192.168.1.9")));
+        let m = &r.machines[2];
         assert_eq!((m.vmid, m.running, m.cpus), (101, true, 4));
         assert_eq!(m.guest, Guest { address: Some("192.168.1.31".into()), system: Some("Ubuntu 26.04 LTS".into()), linux: true, windows: false });
-        assert!(!r.machines[3].running);
+        assert!(!r.machines[4].running);
     }
 
     #[tokio::test]

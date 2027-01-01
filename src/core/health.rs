@@ -1,0 +1,508 @@
+//! How a TrueNAS is doing: its own alerts, its pools with the last check of all files, and its
+//! drives. And the older versions of its datasets, which ZFS calls snapshots.
+
+use super::machines::size;
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum Level {
+    #[default]
+    Note,
+    Look,
+    Bad,
+}
+
+/// What a TrueNAS reports by itself.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Alert {
+    pub id: String,
+    pub level: Level,
+    /// Its kind, such as "ScrubFinished".
+    pub class: String,
+    pub text: String,
+    /// In milliseconds.
+    pub at: i64,
+}
+
+/// A check of all files in a pool (a scrub), or a drive that is being filled again.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Scrub {
+    pub running: bool,
+    pub resilver: bool,
+    /// It ended before all was read.
+    pub stopped: bool,
+    pub percent: u32,
+    pub start: i64,
+    pub end: i64,
+    pub errors: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Pool {
+    pub name: String,
+    /// ONLINE, DEGRADED, FAULTED and so on.
+    pub status: String,
+    pub healthy: bool,
+    pub detail: String,
+    pub scrub: Option<Scrub>,
+    /// What only older versions hold.
+    pub older: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Drive {
+    pub name: String,
+    pub pool: String,
+    /// ONLINE and so on, from its pool.
+    pub status: String,
+    pub errors: u64,
+    pub size: u64,
+    pub serial: String,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Health {
+    pub alerts: Vec<Alert>,
+    pub pools: Vec<Pool>,
+    pub drives: Vec<Drive>,
+    /// In seconds.
+    pub up: u64,
+}
+
+fn text(v: &Value) -> String {
+    v.as_str().unwrap_or_default().trim().to_string()
+}
+
+/// A time, which TrueNAS writes as {"$date": milliseconds}, or as text in newer versions.
+pub fn date(v: &Value) -> i64 {
+    v["$date"].as_i64().or_else(|| v.as_i64()).or_else(|| Some(chrono::DateTime::parse_from_rfc3339(v.as_str()?).ok()?.timestamp_millis())).unwrap_or(0)
+}
+
+/// TrueNAS writes its alerts as HTML for its web page.
+fn plain(html: &str) -> String {
+    let (mut out, mut tag) = (String::new(), false);
+    for c in html.chars() {
+        match c {
+            '<' => {
+                tag = true;
+                out.push(' ');
+            }
+            '>' if tag => tag = false,
+            c if !tag => out.push(if c.is_whitespace() { ' ' } else { c }),
+            _ => {}
+        }
+    }
+    let out = out.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&#x27;", "'").replace("&amp;", "&");
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Those that nobody dismissed, the worst first.
+pub fn alerts(all: &[Value]) -> Vec<Alert> {
+    let mut out: Vec<Alert> = all
+        .iter()
+        .filter(|a| a["dismissed"] != true)
+        .map(|a| Alert {
+            id: text(&a["uuid"]),
+            level: match a["level"].as_str().unwrap_or_default() {
+                "INFO" | "NOTICE" => Level::Note,
+                "WARNING" => Level::Look,
+                _ => Level::Bad,
+            },
+            class: text(&a["klass"]),
+            text: plain(a["formatted"].as_str().or(a["text"].as_str()).unwrap_or_default()),
+            at: date(&a["datetime"]),
+        })
+        .filter(|a| !a.id.is_empty() && !a.text.is_empty())
+        .collect();
+    out.sort_by_key(|a| std::cmp::Reverse((a.level, a.at)));
+    out
+}
+
+fn scrub(s: &Value) -> Option<Scrub> {
+    let state = s["state"].as_str()?;
+    if state == "NONE" || s["start_time"].is_null() {
+        return None;
+    }
+    Some(Scrub {
+        running: state == "SCANNING",
+        resilver: s["function"] == "RESILVER",
+        stopped: state == "CANCELED",
+        percent: s["percentage"].as_f64().unwrap_or(0.0).clamp(0.0, 100.0) as u32,
+        start: date(&s["start_time"]),
+        end: date(&s["end_time"]),
+        errors: s["errors"].as_u64().unwrap_or(0),
+    })
+}
+
+/// The drives below a part of a pool. A mirror or RAID-Z has them as children.
+fn walk(v: &Value, pool: &str, out: &mut Vec<Drive>) {
+    let kids = v["children"].as_array().filter(|c| !c.is_empty());
+    if let Some(kids) = kids {
+        return kids.iter().for_each(|k| walk(k, pool, out));
+    }
+    let s = &v["stats"];
+    let errors = ["read_errors", "write_errors", "checksum_errors"].iter().filter_map(|k| s[*k].as_u64()).sum();
+    // (one that is gone has no name any more but that of its place)
+    let name = [&v["disk"], &v["device"], &v["name"]].into_iter().map(text).find(|n| !n.is_empty()).unwrap_or_default();
+    if !name.is_empty() {
+        out.push(Drive { name, pool: pool.into(), status: text(&v["status"]), errors, ..Default::default() });
+    }
+}
+
+/// `pools` from pool.query and `disks` from disk.query.
+pub fn read(alert: &[Value], pools: &[Value], disks: &[Value], up: u64) -> Health {
+    let mut drives = vec![];
+    let mut all = vec![];
+    for p in pools {
+        let name = text(&p["name"]);
+        for part in ["data", "special", "dedup", "log", "cache", "spare"] {
+            p["topology"][part].as_array().into_iter().flatten().for_each(|v| walk(v, &name, &mut drives));
+        }
+        all.push(Pool { healthy: p["healthy"] == true, status: text(&p["status"]), detail: text(&p["status_detail"]), scrub: scrub(&p["scan"]), older: 0, name });
+    }
+    for d in disks {
+        let name = text(&d["name"]);
+        let about = |one: &mut Drive| {
+            one.size = d["size"].as_u64().unwrap_or(0);
+            one.serial = text(&d["serial"]);
+            one.model = text(&d["model"]);
+        };
+        match drives.iter_mut().find(|o| o.name == name) {
+            Some(one) => about(one),
+            None if !name.is_empty() => {
+                let mut one = Drive { name, pool: text(&d["pool"]), ..Default::default() };
+                about(&mut one);
+                drives.push(one);
+            }
+            None => {}
+        }
+    }
+    drives.sort_by(|a, b| (a.pool.is_empty(), &a.pool, a.name.len(), &a.name).cmp(&(b.pool.is_empty(), &b.pool, b.name.len(), &b.name)));
+    Health { alerts: alerts(alert), pools: all, drives, up }
+}
+
+/// The answer of disk.temperatures, in whole degrees.
+pub fn temperature(v: &Value, disk: &str) -> Option<i64> {
+    let t = &v[disk];
+    [t, &t["temperature"], &t["temp"], &t["temp_c"]].into_iter().find_map(|t| t.as_f64()).map(|t| t.round() as i64).filter(|t| (1..150).contains(t))
+}
+
+impl Drive {
+    /// 0 good, 2 problem, 3 not in use; and the word for it.
+    pub fn state(&self) -> (i32, String) {
+        if self.pool.is_empty() {
+            return (3, "Not in use".into());
+        }
+        match self.status.as_str() {
+            "" | "ONLINE" | "AVAIL" | "INUSE" if self.errors == 0 => (0, "Good".into()),
+            "" | "ONLINE" | "AVAIL" | "INUSE" => (2, if self.errors == 1 { "1 error".into() } else { format!("{} errors", self.errors) }),
+            "OFFLINE" => (2, "Off".into()),
+            "REMOVED" | "UNAVAIL" => (2, "Gone".into()),
+            _ => (2, "Broken".into()),
+        }
+    }
+
+    pub fn details(&self, temp: Option<i64>) -> String {
+        let mut parts = vec![];
+        if self.size > 0 {
+            parts.push(drive_size(self.size));
+        }
+        if !self.model.is_empty() {
+            parts.push(self.model.clone());
+        }
+        parts.extend(temp.map(|t| format!("{t} °C")));
+        if !self.pool.is_empty() {
+            parts.push(format!("in {}", self.pool));
+        }
+        let mut all = parts.join(", ");
+        if !self.serial.is_empty() {
+            all += &format!("{}Serial number {}", if all.is_empty() { "" } else { ". " }, self.serial);
+        }
+        all
+    }
+}
+
+/// As it is printed on the drive, which counts in thousands.
+fn drive_size(bytes: u64) -> String {
+    let gb = bytes as f64 / 1e9;
+    if gb >= 950.0 {
+        let tb = gb / 1000.0;
+        if (tb - tb.round()).abs() < 0.06 { format!("{:.0} TB", tb) } else { format!("{tb:.1} TB") }
+    } else {
+        format!("{gb:.0} GB")
+    }
+}
+
+impl Health {
+    /// What is wrong, as a title and a line. In the order of how bad it is.
+    pub fn problems(&self, on: &str) -> Vec<(String, String, String)> {
+        let mut all = vec![];
+        for p in &self.pools {
+            let drives: Vec<&Drive> = self.drives.iter().filter(|d| d.pool == p.name && d.state().0 == 2).collect();
+            let names = drives.iter().map(|d| if d.serial.is_empty() { d.name.clone() } else { format!("{} (serial number {})", d.name, d.serial) }).collect::<Vec<_>>().join(", ");
+            let works = match p.status.as_str() {
+                "ONLINE" => "still works",
+                "DEGRADED" => "still works, but another failed drive can mean that files are lost",
+                _ => "does not work",
+            };
+            if !drives.is_empty() {
+                let many = drives.len() > 1;
+                all.push((format!("drive {on} {}", p.name), format!("{on} Has {} with Errors", if many { format!("{} Drives", drives.len()) } else { "a Drive".into() }), format!("{names} in {}. The pool {works}. Replace {} soon", p.name, if many { "them" } else { "it" })));
+            } else if !p.status.is_empty() && p.status != "ONLINE" {
+                all.push((format!("pool {on} {}", p.name), format!("{} on {on} Has a Problem", p.name), format!("The pool {works}. {}", p.detail).trim().trim_end_matches('.').to_string()));
+            }
+            if let Some(s) = p.scrub.as_ref().filter(|s| s.errors > 0) {
+                all.push((format!("files {on} {}", p.name), format!("{} on {on} Has Damaged Files", p.name), format!("The last check found {} that could not be repaired. The web page of the TrueNAS names the files", if s.errors == 1 { "1 error".into() } else { format!("{} errors", s.errors) })));
+            }
+        }
+        // (the drives and pools above have said it already)
+        let same = ["VolumeStatus", "ScrubFinished", "ScrubPaused", "ZpoolCapacity", "ZpoolCapacityWarning", "ZpoolCapacityCritical", "ZpoolCapacityNotice"];
+        for a in self.alerts.iter().filter(|a| a.level > Level::Note && !same.contains(&a.class.as_str())) {
+            all.push((format!("alert {on} {}", a.id), format!("{on} Reports a Problem"), a.text.trim_end_matches('.').to_string()));
+        }
+        all
+    }
+}
+
+impl Scrub {
+    /// Its title, a line about it, a dot and a word.
+    pub fn about(&self, when: impl Fn(i64) -> String) -> (String, i32, &'static str) {
+        let what = if self.errors == 0 { "Nothing was damaged".to_string() } else { format!("{} could not be repaired", if self.errors == 1 { "1 error".into() } else { format!("{} errors", self.errors) }) };
+        if self.running {
+            return (format!("{}% done. Started {}", self.percent, when(self.start)), 1, "Running");
+        }
+        if self.stopped {
+            return (format!("Stopped {} before the end", when(self.end.max(self.start))), 3, "Stopped");
+        }
+        (format!("{}{}. {what}", when(self.end), took((self.end - self.start) / 1000)), if self.errors == 0 { 0 } else { 2 }, if self.errors == 0 { "Good" } else { "Problem" })
+    }
+}
+
+fn took(seconds: i64) -> String {
+    let (h, m) = (seconds / 3600, seconds / 60);
+    match (h, m) {
+        (_, ..1) => String::new(),
+        (0, 1) => ", took a minute".into(),
+        (0, m) => format!(", took {m} minutes"),
+        (1, _) => ", took an hour".into(),
+        (h, _) => format!(", took {h} hours"),
+    }
+}
+
+/// "12 days", "5 hours" or "a few minutes".
+pub fn since(seconds: u64) -> String {
+    match seconds {
+        172_800.. => format!("{} days", seconds / 86_400),
+        86_400.. => "a day".into(),
+        7200.. => format!("{} hours", seconds / 3600),
+        3600.. => "an hour".into(),
+        600.. => format!("{} minutes", seconds / 60),
+        _ => "a few minutes".into(),
+    }
+}
+
+// ---------------------------------------------------------------- older versions
+
+/// What Crawlspace calls the versions from before it changes permissions.
+pub const BEFORE: &str = "crawlspace-before-";
+
+/// How long those are kept, in days. 0: until the user deletes them.
+pub const KEEP: [u32; 5] = [7, 30, 90, 365, 0];
+
+pub fn keep_text(days: u32) -> String {
+    match days {
+        0 => "Until I Delete Them".into(),
+        365 => "One Year".into(),
+        n => format!("{n} Days"),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Version {
+    /// dataset@name
+    pub id: String,
+    /// What only this one holds, in bytes.
+    pub used: u64,
+    /// In seconds.
+    pub at: i64,
+    /// TrueNAS or a backup still needs it, so it can't go.
+    pub held: bool,
+}
+
+/// What made them, which tells how long they stay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Made {
+    Before,
+    Nightly,
+    /// By a task in TrueNAS.
+    Schedule,
+    /// By somebody.
+    Hand,
+}
+
+impl Version {
+    pub fn read(v: &Value) -> Option<Version> {
+        let p = &v["properties"];
+        let raw = |k: &str| p[k]["rawvalue"].as_str().and_then(|r| r.parse::<i64>().ok()).or_else(|| p[k]["parsed"].as_i64());
+        let id = v["id"].as_str().or(v["name"].as_str())?.to_string();
+        id.contains('@').then(|| Version { used: raw("used").unwrap_or(0).max(0) as u64, at: raw("creation").unwrap_or_else(|| date(&p["creation"]["parsed"]) / 1000), held: v["holds"].as_object().is_some_and(|h| !h.is_empty()), id })
+    }
+
+    pub fn name(&self) -> &str {
+        self.id.split_once('@').map_or("", |(_, n)| n)
+    }
+
+    pub fn dataset(&self) -> &str {
+        self.id.split_once('@').map_or("", |(d, _)| d)
+    }
+
+    pub fn made(&self) -> Made {
+        let n = self.name();
+        // (as in copies::SCHEMA)
+        let dated = |rest: &str| rest.len() >= 10 && rest.as_bytes()[..10].iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() });
+        match n {
+            _ if n.starts_with(BEFORE) => Made::Before,
+            _ if n.strip_prefix("crawlspace-").is_some_and(dated) => Made::Nightly,
+            _ if n.strip_prefix("auto-").is_some_and(dated) => Made::Schedule,
+            _ => Made::Hand,
+        }
+    }
+
+    pub fn title(&self) -> String {
+        match self.name().strip_prefix(BEFORE).map(|r| r.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end_matches('-')) {
+            Some("reset") => "Before Permissions Were Reset".into(),
+            Some("take-over") => "Before Shares Were Taken Over".into(),
+            Some(_) => "Before Permissions Changed".into(),
+            None => self.name().into(),
+        }
+    }
+
+    /// When Crawlspace deletes it, in seconds.
+    pub fn goes(&self, days: u32) -> Option<i64> {
+        (self.made() == Made::Before && days > 0).then(|| self.at + days as i64 * 86_400)
+    }
+}
+
+/// Those of Crawlspace that are older than what the user wants to keep.
+pub fn too_old(all: &[Version], days: u32, now: i64) -> Vec<String> {
+    // (a time of 0 was not understood)
+    all.iter().filter(|v| v.at > 0 && !v.held && v.goes(days).is_some_and(|g| g < now)).map(|v| v.id.clone()).collect()
+}
+
+/// In the order of the page: those that somebody decides about one by one, then those that come
+/// and go by themselves together.
+pub fn groups(all: &[Version]) -> Vec<(Made, Vec<&Version>)> {
+    let mut all: Vec<&Version> = all.iter().collect();
+    all.sort_by_key(|v| std::cmp::Reverse(v.at));
+    let mut out: Vec<(Made, Vec<&Version>)> = vec![];
+    for v in all {
+        let m = v.made();
+        match out.iter_mut().find(|(o, _)| *o == m && matches!(m, Made::Nightly | Made::Schedule)) {
+            Some((_, g)) => g.push(v),
+            None => out.push((m, vec![v])),
+        }
+    }
+    out
+}
+
+/// What a version holds alone. Two that hold the same share it, and then neither says so.
+pub fn holds(bytes: u64) -> String {
+    if bytes < 1 << 20 { "Holds almost nothing alone".into() } else { format!("Holds {}", size(bytes)) }
+}
+
+/// Where a folder of an SMB share shows the files as they were: by the folder of ZFS, and by the
+/// name that Windows gives to earlier versions.
+pub fn places(host: &str, share: &str, v: &Version) -> Vec<String> {
+    let when = chrono::DateTime::from_timestamp(v.at, 0).map(|t| t.format("@GMT-%Y.%m.%d-%H.%M.%S").to_string());
+    let base = format!(r"\\{host}\{share}");
+    [Some(format!(r"{base}\.zfs\snapshot\{}", v.name())), when.map(|w| format!(r"{base}\{w}"))].into_iter().flatten().collect()
+}
+
+/// What the demo shows: one drive of four has errors.
+pub fn demo() -> Health {
+    let now = chrono::Utc::now().timestamp_millis();
+    let drive = |name: &str, errors, serial: &str| Drive { name: name.into(), pool: "tank".into(), status: "ONLINE".into(), errors, size: 4_000_787_030_016, serial: serial.into(), model: String::new() };
+    Health {
+        alerts: vec![
+            Alert { id: "1".into(), level: Level::Bad, class: "VolumeStatus".into(), text: "Pool tank: one or more devices has experienced an unrecoverable error.".into(), at: now - 3 * 3_600_000 },
+            Alert { id: "2".into(), level: Level::Note, class: "HasUpdate".into(), text: "A TrueNAS update is available. Go to System Settings, Update to download and apply it.".into(), at: now - 20 * 3_600_000 },
+        ],
+        pools: vec![Pool { name: "tank".into(), status: "ONLINE".into(), healthy: false, scrub: Some(Scrub { start: now - 3 * 86_400_000, end: now - 3 * 86_400_000 + 9 * 3_600_000, percent: 100, ..Default::default() }), older: 310 << 30, ..Default::default() }],
+        drives: vec![drive("sda", 0, "ZX100012"), drive("sdb", 0, "ZX100027"), drive("sdc", 0, "ZX100031"), drive("sdd", 3, "ZX100042")],
+        up: 12 * 86_400,
+    }
+}
+
+/// The older versions of any dataset of the demo.
+pub fn demo_versions(dataset: &str) -> Vec<Version> {
+    let now = chrono::Utc::now().timestamp();
+    let day = 86_400;
+    let v = |name: String, ago: i64, mb: u64| Version { id: format!("{dataset}@{name}"), used: mb << 20, at: now - ago, held: false };
+    let mut all = vec![v(format!("{BEFORE}reset-{}", now - day), day, 22 << 10), v("before-cleanup".into(), 60 * day, 7 << 10)];
+    all.extend((0..30).map(|i| v(chrono::DateTime::from_timestamp(now - i * day, 0).unwrap_or_default().format("crawlspace-%Y-%m-%d_02-00").to_string(), i * day + 3600, 300)));
+    all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn pools() -> Vec<Value> {
+        let disk = |name: &str, status: &str, read: u64| json!({ "type": "DISK", "disk": name, "device": format!("{name}1"), "status": status, "children": [], "stats": { "read_errors": read, "write_errors": 0, "checksum_errors": 0 } });
+        vec![json!({ "name": "tank", "status": "ONLINE", "healthy": false, "status_detail": "One or more devices has experienced an error.",
+            "scan": { "function": "SCRUB", "state": "FINISHED", "start_time": { "$date": 1_000_000 }, "end_time": { "$date": 33_400_000 }, "percentage": 99.9, "errors": 0 },
+            "topology": { "data": [{ "type": "RAIDZ1", "name": "raidz1-0", "children": [disk("sdb", "ONLINE", 0), disk("sdd", "ONLINE", 3)], "stats": {} }], "log": [], "cache": [], "spare": [], "special": [], "dedup": [] } })]
+    }
+
+    #[test]
+    fn reads_drives_pools_and_alerts() {
+        let disks = [json!({ "name": "sdd", "size": 4_000_787_030_016u64, "serial": "ZX1", "model": null }), json!({ "name": "sda", "size": 64_000_000_000u64, "serial": "B" }), json!({ "name": "sdb", "size": 4_000_787_030_016u64 })];
+        let alert = [
+            json!({ "uuid": "1", "klass": "NewVersion", "level": "INFO", "formatted": "A new <b>version</b><br>is there.", "dismissed": false, "datetime": { "$date": 5 } }),
+            json!({ "uuid": "2", "klass": "SMART", "level": "CRITICAL", "formatted": "Device: /dev/sdd, 8 Currently unreadable sectors.", "dismissed": false, "datetime": { "$date": 6 } }),
+            json!({ "uuid": "3", "klass": "X", "level": "CRITICAL", "formatted": "Old", "dismissed": true, "datetime": { "$date": 7 } }),
+        ];
+        let h = read(&alert, &pools(), &disks, 90_000);
+        assert_eq!(h.drives.iter().map(|d| (d.name.as_str(), d.state().1)).collect::<Vec<_>>(), [("sdb", "Good".to_string()), ("sdd", "3 errors".into()), ("sda", "Not in use".into())]);
+        assert_eq!(h.drives[1].details(temperature(&json!({ "sdd": 41.4 }), "sdd")), "4 TB, 41 °C, in tank. Serial number ZX1");
+        assert_eq!(temperature(&json!({ "sdd": null }), "sdd"), None);
+        assert_eq!(h.alerts.iter().map(|a| (a.level, a.text.as_str())).collect::<Vec<_>>(), [(Level::Bad, "Device: /dev/sdd, 8 Currently unreadable sectors."), (Level::Note, "A new version is there.")]);
+        let all = h.problems("nas");
+        assert_eq!(all.iter().map(|p| p.1.as_str()).collect::<Vec<_>>(), ["nas Has a Drive with Errors", "nas Reports a Problem"]);
+        assert_eq!(all[0].2, "sdd (serial number ZX1) in tank. The pool still works. Replace it soon");
+        assert_eq!(h.pools[0].scrub.as_ref().unwrap().about(|_| "Today".into()), ("Today, took 9 hours. Nothing was damaged".into(), 0, "Good"));
+        assert_eq!(since(h.up), "a day");
+    }
+
+    #[test]
+    fn a_degraded_pool_without_a_known_drive_is_told() {
+        let h = read(&[], &[json!({ "name": "tank", "status": "DEGRADED", "status_detail": "Something.", "scan": null, "topology": {} })], &[], 0);
+        assert_eq!(h.problems("nas")[0].1, "tank on nas Has a Problem");
+        assert!(read(&[], &[], &[], 0).problems("nas").is_empty());
+    }
+
+    fn v(name: &str, at: i64, used: u64) -> Version {
+        Version { id: format!("tank/a@{name}"), used, at, held: false }
+    }
+
+    #[test]
+    fn only_those_of_crawlspace_go() {
+        let day = 86_400;
+        let all = [v("crawlspace-before-reset-17", day, 9), v("crawlspace-before-permissions-18", 31 * day, 9), v("crawlspace-2026-12-02_02-00", day, 1), v("auto-2026-12-02_02-00", day, 1), v("before-cleanup", day, 1), Version { held: true, ..v("crawlspace-before-reset-19", day, 9) }, v("crawlspace-before-reset-x", 0, 1)];
+        assert_eq!(too_old(&all, 30, 32 * day), ["tank/a@crawlspace-before-reset-17"]);
+        assert!(too_old(&all, 0, 900 * day).is_empty() && too_old(&all, 30, 31 * day).is_empty());
+        assert_eq!(all.iter().map(Version::made).collect::<Vec<_>>()[..5], [Made::Before, Made::Before, Made::Nightly, Made::Schedule, Made::Hand]);
+        assert_eq!((all[0].title().as_str(), all[1].title().as_str(), all[4].title().as_str()), ("Before Permissions Were Reset", "Before Permissions Changed", "before-cleanup"));
+        let read = Version::read(&json!({ "id": "tank/a@x", "properties": { "used": { "rawvalue": "2048", "parsed": 2048 }, "creation": { "rawvalue": "77", "parsed": { "$date": 77000 } } }, "holds": {} })).unwrap();
+        assert_eq!(read, v("x", 77, 2048));
+    }
+
+    #[test]
+    fn nightly_ones_are_together() {
+        let all = [v("crawlspace-2026-12-02_02-00", 2, 1), v("mine", 5, 1), v("crawlspace-2026-12-03_02-00", 3, 1), v("mine-2", 1, 1)];
+        assert_eq!(groups(&all).iter().map(|(_, g)| g.len()).collect::<Vec<_>>(), [1, 2, 1]);
+        assert_eq!(places("nas.lan", "photos", &v("x", 0, 0)), [r"\\nas.lan\photos\.zfs\snapshot\x", r"\\nas.lan\photos\@GMT-1970.01.01-00.00.00"]);
+    }
+}

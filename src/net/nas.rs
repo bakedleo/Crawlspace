@@ -3,6 +3,7 @@
 //! only, its own web page included. Nothing is asked twice when one is lost half way.
 
 use crate::core::accounts::Files;
+use crate::core::health::{self, Version};
 use crate::core::nas::{SERVERS, changes, has_key, Change, Dataset, Nfs, Person, Reading, Smb, Wish};
 use crate::core::watch::Space;
 use crate::core::rights::{Acl, Group, Level, Member, Rights, Who};
@@ -259,6 +260,106 @@ impl Nas {
         }
     }
 
+    /// How warm the drives are, as far as they tell.
+    pub async fn temperatures(&self, drives: &[String]) -> Value {
+        match self.open().await {
+            Ok(mut s) => s.call("disk.temperatures", json!([drives])).await.unwrap_or_default(),
+            Err(_) => Value::Null,
+        }
+    }
+
+    /// Takes an alert off the list, also on its web page.
+    pub async fn dismiss(&self, alert: &str) -> Said<Reading> {
+        self.open().await?.call("alert.dismiss", json!([alert])).await?;
+        self.read().await
+    }
+
+    /// Reads every file of a pool and repairs what is damaged. It goes on for hours by itself.
+    pub async fn scrub(&self, pool: &str) -> Said<Reading> {
+        let mut s = self.open().await?;
+        let job = s.call("pool.scrub.scrub", json!([pool, "START"])).await?;
+        // (the job lasts as long as the work: only its start is waited for)
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(if self.plain { 5 } else { 1000 })).await;
+            let all = s.rows::<Value>("core.get_jobs", json!([[["id", "=", job]]])).await?;
+            if let Some(j) = all.first().filter(|j| j["state"] == "FAILED") {
+                return Err(format!("The check did not start. {}", j["error"].as_str().unwrap_or_default().chars().take(200).collect::<String>()));
+            }
+        }
+        self.read().await
+    }
+
+    /// The older versions of a dataset, or of all of them when it is "": then only those that
+    /// Crawlspace made before it changed something.
+    pub async fn versions(&self, dataset: &str) -> Said<Vec<Version>> {
+        let mut s = self.open().await?;
+        let filter = if dataset.is_empty() { json!([["snapshot_name", "^", health::BEFORE]]) } else { json!([["dataset", "=", dataset]]) };
+        let form = json!([filter, { "extra": { "properties": ["used", "creation"], "holds": true } }]);
+        // (25.04 still has the older name for it)
+        let all = match s.rows::<Value>("pool.snapshot.query", form.clone()).await {
+            Err(why) => s.rows::<Value>("zfs.snapshot.query", form).await.map_err(|_| why)?,
+            Ok(all) => all,
+        };
+        Ok(all.iter().filter_map(Version::read).filter(|v| if dataset.is_empty() { v.name().starts_with(health::BEFORE) } else { v.dataset() == dataset }).collect())
+    }
+
+    /// Deletes older versions. The files as they are now stay. Says how many went, and why the
+    /// first of the others did not.
+    pub async fn drop_versions(&self, ids: &[String]) -> (usize, Option<String>) {
+        let mut s = match self.open().await {
+            Ok(s) => s,
+            Err(why) => return (0, Some(why)),
+        };
+        let (mut gone, mut problem) = (0, None);
+        // (a dataset has no @ in its name, so this can never be one)
+        for id in ids.iter().filter(|i| i.split_once('@').is_some_and(|(d, n)| d.contains('/') && !n.is_empty() && !n.contains('@'))) {
+            let done = match s.call("pool.snapshot.delete", json!([id])).await {
+                Err(why) => s.call("zfs.snapshot.delete", json!([id])).await.map_err(|_| why),
+                ok => ok,
+            };
+            match done {
+                Ok(_) => gone += 1,
+                Err(why) => {
+                    log::info!("TrueNAS: an older version stays: {why}");
+                    problem.get_or_insert(why);
+                }
+            }
+        }
+        (gone, problem)
+    }
+
+    /// Deletes the versions from before Crawlspace changed something, once they are old enough.
+    pub async fn tidy(&self, days: u32) -> Said<usize> {
+        if days == 0 {
+            return Ok(0);
+        }
+        let old = health::too_old(&self.versions("").await?, days, chrono::Utc::now().timestamp());
+        Ok(if old.is_empty() { 0 } else { self.drop_versions(&old).await.0 })
+    }
+
+    /// Deletes a dataset with all of its files, its shares first. One that has others in it stays.
+    pub async fn delete_dataset(&self, id: &str) -> (Said<()>, Option<Reading>) {
+        let work = async {
+            let mut s = self.open().await?;
+            let all = s.datasets().await?;
+            let Some(d) = all.iter().find(|d| d.id == id).filter(|d| d.is_ours()) else { return Err("The TrueNAS has no such dataset any more.".to_string()) };
+            if let Some(inside) = all.iter().find(|o| o.id.starts_with(&format!("{id}/"))) {
+                return Err(format!("There is another dataset in it, {}. Delete that first.", inside.name()));
+            }
+            let path = d.path.clone();
+            // (a share of a folder in it would be left without its files)
+            let below = |p: &str| !path.is_empty() && (p.trim_end_matches('/') == path || p.starts_with(&format!("{path}/")));
+            for share in s.rows::<Smb>("sharing.smb.query", json!([])).await?.into_iter().filter(|s| below(&s.path)) {
+                s.call("sharing.smb.delete", json!([share.id])).await?;
+            }
+            for share in s.rows::<Nfs>("sharing.nfs.query", json!([])).await?.into_iter().filter(|s| below(&s.path)) {
+                s.call("sharing.nfs.delete", json!([share.id])).await?;
+            }
+            s.call("pool.dataset.delete", json!([id, { "recursive": false, "force": false }])).await.map(|_| ())
+        };
+        (work.await, self.read().await.ok())
+    }
+
     pub(super) fn user(&self) -> &str {
         &self.user
     }
@@ -446,6 +547,7 @@ struct Row {
     mountpoint: Option<String>,
     locked: Option<bool>,
     used: Value,
+    usedbysnapshots: Value,
     available: Value,
     readonly: Value,
     service: String,
@@ -477,6 +579,7 @@ impl Row {
             id: self.id.as_str().unwrap_or_default().into(),
             path: self.mountpoint.filter(|m| m.starts_with("/mnt/")).unwrap_or_default().trim_end_matches('/').into(),
             used: number(&self.used),
+            older: number(&self.usedbysnapshots),
             locked: self.locked == Some(true),
             read_only: self.readonly["parsed"] == true || self.readonly["value"] == "ON",
         }
@@ -541,6 +644,7 @@ impl Session {
         space.sort_by(|a, b| a.name.cmp(&b.name));
         space.dedup_by(|a, b| a.name == b.name);
         let all: Vec<Dataset> = rows.into_iter().map(Row::dataset).collect();
+        let older: Vec<(String, u64)> = all.iter().map(|d| (d.id.clone(), d.older)).collect();
         let mut pools: Vec<String> = all.iter().filter(|d| !d.id.contains('/') && d.id != "boot-pool" && !d.locked).map(|d| d.id.clone()).collect();
         pools.sort();
         pools.dedup();
@@ -571,7 +675,14 @@ impl Session {
             .filter_map(|u| Some(Person { id: u.id.as_i64()?, group: u.group["bsdgrp_group"].as_str().unwrap_or_default().into(), uid: u.uid, name: u.username }))
             .collect();
         people.sort_by_key(|p| p.name.to_lowercase());
-        Ok(Reading { version, datasets, copies, smb, nfs, on, people, pools, space, keys, guests })
+        let alerts = self.rows::<Value>("alert.list", json!([])).await.unwrap_or_default();
+        let status = self.rows::<Value>("pool.query", json!([])).await.unwrap_or_default();
+        let disks = self.rows::<Value>("disk.query", json!([[], { "extra": { "pools": true } }])).await.unwrap_or_default();
+        let mut health = health::read(&alerts, &status, &disks, info["uptime_seconds"].as_f64().unwrap_or(0.0) as u64);
+        for p in &mut health.pools {
+            p.older = older.iter().filter(|(id, _)| id.split('/').next() == Some(p.name.as_str())).map(|(_, n)| n).sum();
+        }
+        Ok(Reading { version, datasets, copies, smb, nfs, on, people, pools, space, keys, guests, health })
     }
 
     /// All of them, also whole pools and those that TrueNAS made for itself.
@@ -1391,8 +1502,53 @@ pub(super) mod tests {
             "sharing.nfs.query" => json!([]),
             "service.query" => json!([{ "id": 4, "service": "cifs", "state": "RUNNING", "enable": true }, { "id": 9, "service": "nfs", "state": "STOPPED", "enable": false }]),
             "user.query" => json!([{ "id": 70, "uid": 3002, "username": "media", "builtin": false, "group": { "bsdgrp_group": "media" } }, { "id": 2, "username": "daemon", "builtin": true, "group": {} }]),
+            "alert.list" | "pool.query" | "disk.query" => json!([]),
             other => panic!("{other}"),
         }
+    }
+
+    #[tokio::test]
+    async fn old_versions_of_crawlspace_go_and_others_stay() {
+        let gone: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let seen = gone.clone();
+        let nas = server(move |method, p| {
+            Ok(match method {
+                "pool.snapshot.query" => {
+                    assert_eq!(p[0], json!([["snapshot_name", "^", "crawlspace-before-"]]));
+                    let v = |id: &str, at: i64| json!({ "id": id, "properties": { "used": { "rawvalue": "5" }, "creation": { "rawvalue": at.to_string() } }, "holds": {} });
+                    json!([v("tank/a@crawlspace-before-reset-1", 1), v("tank/b@crawlspace-before-permissions-2", chrono::Utc::now().timestamp()), v("tank/b@mine", 1)])
+                }
+                "pool.snapshot.delete" => {
+                    seen.lock().unwrap().push(p[0].clone());
+                    json!(true)
+                }
+                m => there(m),
+            })
+        })
+        .await;
+        assert_eq!((nas.tidy(0).await, nas.tidy(30).await), (Ok(0), Ok(1)));
+        // (a dataset or a whole pool is no version)
+        assert_eq!(nas.drop_versions(&["tank/a".into(), "tank@x".into(), "tank/a@".into()]).await, (0, None));
+        assert_eq!(*gone.lock().unwrap(), ["tank/a@crawlspace-before-reset-1"]);
+    }
+
+    #[tokio::test]
+    async fn a_dataset_goes_after_its_shares_and_only_alone() {
+        let did: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+        let seen = did.clone();
+        let nas = server(move |method, p| {
+            Ok(match method {
+                "sharing.smb.delete" | "pool.dataset.delete" => {
+                    seen.lock().unwrap().push((method.into(), p[0].clone()));
+                    json!(true)
+                }
+                m => there(m),
+            })
+        })
+        .await;
+        assert!(nas.delete_dataset("tank").await.0.is_err() && nas.delete_dataset("tank/gone").await.0.is_err());
+        assert_eq!(nas.delete_dataset("tank/music").await.0, Ok(()));
+        assert_eq!(*did.lock().unwrap(), [("sharing.smb.delete".to_string(), json!(1)), ("pool.dataset.delete".into(), json!("tank/music"))]);
     }
 
     #[tokio::test]

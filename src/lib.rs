@@ -6,6 +6,9 @@ pub mod core {
     pub mod apps;
     pub mod copies;
     pub mod create;
+    pub mod hardware;
+    pub mod health;
+    pub mod history;
     pub mod icon;
     pub mod keys;
     pub mod machines;
@@ -19,12 +22,14 @@ pub mod core {
     pub mod ubuntu;
     pub mod update;
     pub mod watch;
+    pub mod weekly;
     pub mod work;
 }
 
 pub mod net {
     pub mod copies;
     pub mod create;
+    pub mod hardware;
     pub mod names;
     pub mod nas;
     pub mod proxmox;

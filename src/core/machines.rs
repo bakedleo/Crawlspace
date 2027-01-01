@@ -72,6 +72,12 @@ pub struct Machine {
     pub away: bool,
     pub cpus: u32,
     pub memory: u64,
+    /// A container (LXC), which has no hardware of its own.
+    pub container: bool,
+    /// How much of its processors, from 0 to 1, and of its memory it uses now.
+    pub used: Option<(f64, u64)>,
+    /// How long it is on, in seconds.
+    pub uptime: u64,
     pub guest: Guest,
     /// Its name in DNS, once that is known to lead to it.
     pub dns: Option<String>,
@@ -99,6 +105,9 @@ pub struct Node {
     pub online: bool,
     pub memory_used: u64,
     pub memory: u64,
+    /// How much of its processors is used, from 0 to 1, and how many it has.
+    pub cpu: f64,
+    pub cpus: u32,
     pub storage_used: u64,
     pub storage: u64,
     /// Each storage that is on drives of its own, not on another server. One that several hosts
@@ -359,7 +368,7 @@ impl Machine {
 
     /// Which one it is: names can repeat.
     pub fn place(&self) -> String {
-        format!("VM {} on {}", self.vmid, self.node)
+        format!("{} {} on {}", if self.container { "Container" } else { "VM" }, self.vmid, self.node)
     }
 
     /// Where SSH or Remote Desktop goes, or why they don't.
@@ -460,6 +469,9 @@ pub fn demo() -> Vec<Host> {
         away: false,
         cpus,
         memory: gb(memory),
+        container: name == "dns",
+        used: running.then(|| (0.03 * cpus as f64, gb(memory) * 64 / 100)),
+        uptime: if running { 12 * 86_400 } else { 0 },
         guest: Guest { address: (running && last > 0).then(|| format!("192.168.1.{last}")), system: system.map(String::from), linux: system.is_some_and(|s| s.starts_with("Ubuntu")), windows: system.is_some_and(|s| s.starts_with("Windows")) },
         dns: (running && last > 0).then(|| format!("{name}.home.arpa")),
         unnamed: None,
@@ -470,7 +482,7 @@ pub fn demo() -> Vec<Host> {
         reading: Reading {
             version: "9.3".into(),
             id: id.into(),
-            nodes: vec![Node { name: "pve".into(), address: None, online: true, memory_used: gb(mem.0), memory: gb(mem.1), storage_used: gb(disk.0), storage: gb(disk.1), stores: vec![] }],
+            nodes: vec![Node { name: "pve".into(), address: None, online: true, memory_used: gb(mem.0), memory: gb(mem.1), cpu: if last == 10 { 0.12 } else { 0.04 }, cpus: if last == 10 { 16 } else { 8 }, storage_used: gb(disk.0), storage: gb(disk.1), stores: vec![] }],
             machines,
             ..Default::default()
         },
@@ -509,7 +521,7 @@ pub fn demo_done(host: &mut Host, vmid: u32, a: Action) {
 /// The demo's new machine, as if it had been made.
 pub fn demo_made(host: &mut Host, p: &crate::core::create::Plan) {
     let ubuntu = p.is_ubuntu();
-    host.reading.machines.push(Machine {
+    host.reading.machines.push(Machine { container: false, used: None, uptime: 0,
         vmid: p.vmid.unwrap_or_else(|| host.reading.machines.iter().map(|m| m.vmid).max().unwrap_or(100) + 1),
         node: p.node.clone(),
         name: p.name.clone(),
