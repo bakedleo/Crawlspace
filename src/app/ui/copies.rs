@@ -87,7 +87,8 @@ impl App {
         copy::places(self.nas.readings(), address, of)
     }
 
-    /// Snapshots on the first TrueNAS that its backups do not need any more, and that it keeps.
+    /// One snapshot each night for a backup and for the user, and none on the first TrueNAS that is
+    /// too old and that it would keep for good.
     pub(super) fn tidy_copies(&self) {
         // (one that does not answer could have a copy that needs them)
         if self.demo || self.nas.list.values().any(|o| o.reading.is_none()) {
@@ -99,9 +100,6 @@ impl App {
                 let found: Vec<(&nas::One, &Copy)> = self.nas.list.values().flat_map(|o| o.reading.iter().flat_map(move |r| r.copies.iter().map(move |c| (o, c)))).filter(|(_, c)| is(c)).collect();
                 // (an ended one has no days of its own)
                 let Some(days) = found.iter().filter_map(|(_, c)| c.task.as_ref().map(|t| t.days)).max() else { continue };
-                if found.iter().any(|(_, c)| c.empty || c.task.as_ref().is_some_and(|t| t.went == Went::Running)) {
-                    continue;
-                }
                 let all: Vec<(Arc<Nas>, String)> = found.iter().map(|(o, c)| (o.client.clone(), c.id.clone())).collect();
                 let (client, source, address) = (one.client.clone(), d.id.clone(), address.clone());
                 self.rt.spawn(async move {
@@ -425,6 +423,9 @@ impl App {
         } else if g.get_of().is_empty() && g.get_opened().is_empty() && self.on_backups() {
             // (started from the list, which has no line for it)
             self.say_sheet(why.unwrap_or_default(), true);
+        }
+        if why.is_none() {
+            self.tidy_copies();
         }
         self.look_at_backups();
         self.look_again();

@@ -2056,6 +2056,10 @@ impl App {
                     Ok(r) => self.nas.renew(&address, *r),
                     Err(why) => return self.say_sheet(&why, true),
                 }
+                if what == "night" {
+                    // (a backup shares them, or needs its own again)
+                    self.tidy_copies();
+                }
                 self.warn("");
             }
             Done::Tidied(address, n, backup) => {

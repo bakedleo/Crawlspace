@@ -535,7 +535,8 @@ pub fn demo_versions(dataset: &str) -> Vec<Version> {
 /// Nothing goes while a copy is not finished: it goes on from the one that it began with.
 pub fn left_behind(first: &[Version], copies: &[Vec<Version>], days: u32, now: i64) -> Vec<String> {
     let nightly = |v: &&Version| v.made() == Made::Nightly && v.at > 0;
-    let common = |c: &Vec<Version>| first.iter().filter(nightly).filter(|v| c.iter().any(|o| o.name() == v.name())).map(|v| v.at).max();
+    // (a backup can also go on from one of Keep One Each Night)
+    let common = |c: &Vec<Version>| first.iter().filter(|v| nightly(v) || v.made() == Made::Night && v.at > 0).filter(|v| c.iter().any(|o| o.name() == v.name())).map(|v| v.at).max();
     let Some(needed) = copies.iter().map(common).collect::<Option<Vec<i64>>>().and_then(|all| all.into_iter().min()) else { return vec![] };
     // (a day more, so that TrueNAS can do it first)
     first.iter().filter(nightly).filter(|v| days > 0 && !v.held && v.at < needed && v.at + (days as i64 + 1) * 86_400 < now).map(|v| v.id.clone()).collect()
@@ -557,6 +558,10 @@ mod tests {
         assert_eq!(gone(&[has(&[20]), has(&[2, 3])], 7), 2);
         // not finished, nothing in common, or no copy at all
         assert_eq!((gone(&[has(&[20]), vec![]], 7), gone(&[has(&[30])], 7), gone(&[], 7)), (0, 0, 0));
+        // the backup took one that is kept each night anyway
+        let night = |d: &str| v(d, "crawlspace-night-2027-01-15_01-00", 15);
+        let with: Vec<Version> = first.iter().cloned().chain([night("tank/a")]).collect();
+        assert_eq!(left_behind(&with, &[vec![night("pool/backups/x")]], 7, 21 * day).len(), 12);
         let held: Vec<Version> = first.iter().cloned().map(|v| Version { held: true, ..v }).collect();
         assert!(left_behind(&held, &[has(&[20])], 7, 21 * day).is_empty());
     }

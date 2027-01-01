@@ -321,6 +321,7 @@ pub fn older(used: u64, older: u64, all: Option<&[Version]>, can_open: bool, day
     l.push(Line::hint("how", if can_open { "Open shows the folder as it was then, in File Explorer. Copy from there what you want back." } else { "Turn SMB on for this dataset to open older versions in File Explorer." }));
     let about = match (&nights.backup, nights.days) {
         (Some((on, days)), None) => format!("The backup to {on} keeps one each night already, for {days} days"),
+        (Some((on, _)), Some(_)) => format!("A snapshot at 01:00 by the clock of the TrueNAS. The backup to {on} replicates the same one"),
         _ => "At 01:00 by the clock of the TrueNAS. Brings back what was deleted or changed, but doesn’t help when the pool is lost".into(),
     };
     l.push(Line::switch("night", ic::CLOCK, "Keep One Each Night", about, nights.days.is_some()).off(nights.busy || nights.days.is_none() && nights.backup.is_some()));

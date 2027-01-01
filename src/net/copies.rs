@@ -478,9 +478,47 @@ pub async fn stop(from: Option<&Nas>, to: &Nas, c: &Copy, shared: bool) -> Said<
     })
 }
 
+/// One snapshot each night is enough: when the user keeps one anyway, the backups take that one and
+/// have none of their own. Without it, they get their own again. A backup whose first copy is not
+/// through, or that runs, is left alone until later.
+async fn settle(from: &Nas, source: &str, all: &[(std::sync::Arc<Nas>, String)]) -> Said<()> {
+    use crate::core::{copies::Went, health::NIGHT};
+    let mut a = open(from).await?;
+    let plans = a.rows::<Value>("pool.snapshottask.query", json!([])).await?;
+    let hour = |v: &Value| v["schedule"]["hour"].as_str().and_then(|h| h.parse::<u32>().ok());
+    let night = plans.iter().find(|t| t["dataset"] == source && t["naming_schema"] == NIGHT && t["enabled"] == true).and_then(hour);
+    let (mut on, mut ready) = (vec![], true);
+    for (to, id) in all {
+        let mut b = open(to).await?;
+        for v in b.rows::<Value>("replication.query", json!([])).await? {
+            let Some((_, t)) = task(&v).filter(|(goal, t)| goal == id && !t.off) else { continue };
+            // (it has to be there before the copy is made)
+            ready &= t.whole && t.went != Went::Running && night.is_some_and(|n| n <= t.hour);
+            on.push((to, t, v["naming_schema"].as_array().is_some_and(|all| all.iter().any(|s| s == NIGHT))));
+        }
+    }
+    let Some((_, first, _)) = on.first() else { return Ok(()) };
+    let own: Vec<&Value> = plans.iter().filter(|t| t["dataset"] == source && t["naming_schema"] == SCHEMA).collect();
+    if ready {
+        for (to, t, _) in on.iter().filter(|o| !o.2) {
+            open(to).await?.call("replication.update", json!([t.id, { "naming_schema": [SCHEMA, NIGHT] }])).await?;
+        }
+        // (only now, as the backups have the other one)
+        if !own.is_empty() {
+            no_more(Some(from), source).await?;
+        }
+    } else if own.is_empty() {
+        let days = on.iter().map(|o| o.1.days).max().unwrap_or(first.days);
+        let hour = on.iter().map(|o| o.1.hour).min().unwrap_or(first.hour);
+        a.call("pool.snapshottask.create", json!([snapshots(&Order { source: source.into(), pool: String::new(), days, hour, into: None })])).await?;
+    }
+    Ok(())
+}
+
 /// Deletes the snapshots of a dataset that its copies needed once and that are too old now. `all`:
 /// every copy of it, and where it is. Says how many went.
 pub async fn tidy(from: &Nas, source: &str, all: &[(std::sync::Arc<Nas>, String)], days: u32) -> Said<usize> {
+    settle(from, source, all).await?;
     let mut copies = vec![];
     for (on, id) in all {
         copies.push(on.versions(id).await?);
@@ -756,6 +794,46 @@ mod tests {
         assert!(!look(json!([]), Ok("pool/backups/nas-photos")).await);
         assert!(!look(json!([{ "id": "x" }]), Ok("pool/backups")).await);
         assert!(!look(json!([]), Err("[EPERM] Not allowed")).await);
+    }
+
+    #[tokio::test]
+    async fn one_snapshot_each_night_serves_both() {
+        use crate::core::health::NIGHT;
+        // (what the first one keeps, and how the copy is)
+        let run = |night: bool, own: bool, naming: Value, state: &'static str| async move {
+            let la: Log = Arc::default();
+            let seen = la.clone();
+            let plan = |id, schema: &str, hour: &str| json!({ "id": id, "dataset": "tank/photos", "naming_schema": schema, "enabled": true, "schedule": { "hour": hour } });
+            let plans: Vec<Value> = [night.then(|| plan(22, NIGHT, "1")), own.then(|| plan(21, SCHEMA, "2"))].into_iter().flatten().collect();
+            let a = server(move |m, p| {
+                Ok(match m {
+                    "auth.login_ex" => json!({ "response_type": "SUCCESS" }),
+                    "core.ping" => json!("pong"),
+                    "pool.snapshottask.query" => json!(plans),
+                    _ => {
+                        seen.lock().unwrap().push((m.into(), p.clone()));
+                        json!(true)
+                    }
+                })
+            })
+            .await;
+            let mut all = one(state);
+            all[0]["naming_schema"] = naming;
+            let (b, lb) = nas(false, "", all).await;
+            settle(&a, "tank/photos", &[(Arc::new(b), "pool/backups/nas-photos".into())]).await.unwrap();
+            let both = [la.lock().unwrap().clone(), lb.lock().unwrap().clone()].concat();
+            both
+        };
+        // both: the backup takes the other one, and its own plan ends
+        let did = run(true, true, json!([SCHEMA]), "FINISHED").await;
+        assert_eq!(did, [("pool.snapshottask.delete".to_string(), json!([21, { "fixate_removal_date": true }])), ("replication.update".into(), json!([3, { "naming_schema": [SCHEMA, NIGHT] }]))]);
+        // it is like that already, or there is only the one of the backup, or it runs
+        assert!(run(true, false, json!([SCHEMA, NIGHT]), "FINISHED").await.is_empty());
+        assert!(run(false, true, json!([SCHEMA]), "FINISHED").await.is_empty());
+        assert!(run(true, true, json!([SCHEMA]), "RUNNING").await.is_empty());
+        // the user keeps none any more: the backup needs its own again
+        let did = run(false, false, json!([SCHEMA, NIGHT]), "FINISHED").await;
+        assert_eq!((did.len(), did[0].0.as_str(), &did[0].1[0]["naming_schema"]), (1, "pool.snapshottask.create", &json!(SCHEMA)));
     }
 
     #[tokio::test]
