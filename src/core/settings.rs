@@ -141,6 +141,8 @@ pub struct Settings {
     pub weekly: crate::core::weekly::Weekly,
     /// What was told already, by Item::key.
     pub warned: Vec<String>,
+    /// Backups that the user stopped, which the servers count as failed (core/backups.rs).
+    pub stopped: Vec<String>,
     /// The Ubuntu servers that this PC's key opened, as user@host. Only these are asked in the
     /// background.
     pub known_servers: Vec<String>,
@@ -204,6 +206,7 @@ impl Settings {
         s.unfinished.clear();
         s.open_change = None;
         s.warned.clear();
+        s.stopped.clear();
         s.weekly.done.clear();
         let mut v = serde_json::to_value(&s).unwrap_or_default();
         v[FILE] = crate::VERSION.into();
@@ -379,14 +382,14 @@ pub fn lacking(rights: &[String]) -> Vec<&'static str> {
 }
 
 /// The few things that Proxmox lets only root do: which processors a machine runs on, the nightly
-/// backup of a machine, and the updates of the host itself. The app's key for the Proxmox server
+/// backup of a machine, stopping a backup that Proxmox started itself, and the updates of the host itself. The app's key for the Proxmox server
 /// starts this script, whatever it asks for, and the script takes nothing but these requests.
 /// It is kept in /etc/pve, which all hosts of a cluster share, as they share the keys of root and
 /// the tokens: running the command on one host is enough.
 /// (No single quotes in it: the command puts each line in a pair.)
 const AFFINITY_SCRIPT: &str = r#"#!/bin/bash
-# Made by Crawlspace. Sets on which processors a machine runs, sets up its nightly backup, and
-# installs the updates of this host. Nothing else.
+# Made by Crawlspace. Sets on which processors a machine runs, sets up its nightly backup, stops
+# a backup, and installs the updates of this host. Nothing else.
 export LC_ALL=C DEBIAN_FRONTEND=noninteractive
 ask=$SSH_ORIGINAL_COMMAND
 no() { echo "$2" >&2; exit "$1"; }
@@ -403,8 +406,18 @@ elif [[ "$ask" =~ ^backup\ ([1-9][0-9]{2,8})\ on\ ([A-Za-z][A-Za-z0-9_.-]{0,99})
   machine
   pvesh get "/cluster/backup/crawlspace-$id" >/dev/null 2>&1 && pvesh delete "/cluster/backup/crawlspace-$id"
   exec pvesh create /cluster/backup --id "crawlspace-$id" --vmid "$id" --storage "$store" --schedule 03:00 --mode snapshot --compress zstd --prune-backups keep-daily=30 --enabled 1 --comment "Made by Crawlspace"
+elif [[ "$ask" =~ ^stop\ (UPID:([A-Za-z0-9-]{1,63}):[0-9A-F]{8}:[0-9A-F]{8,16}:[0-9A-F]{8}:vzdump:[0-9]{0,9}:[A-Za-z0-9@!._-]{3,128}:)$ ]]; then
+  exec pvesh delete "/nodes/${BASH_REMATCH[2]}/tasks/${BASH_REMATCH[1]}"
+elif [[ "$ask" =~ ^unlock\ ([1-9][0-9]{2,8})$ ]]; then
+  # (what a backup that was stopped can leave behind, and only when none runs here)
+  id=${BASH_REMATCH[1]}
+  machine
+  [ "$(sed -n "/^\[/q; s/^lock: *//p" "$f")" = backup ] || exit 0
+  [ "$node" = "$(hostname)" ] || no 3 "machine $id is on $node"
+  pgrep -f "^(task UPID:.*:vzdump:|.*/vzdump )" >/dev/null && no 3 "a backup is running"
+  exec qm unlock "$id"
 elif [ "$ask" = version ]; then
-  echo crawlspace=2 >&2
+  echo crawlspace=3 >&2
 elif [ "$ask" = updates ]; then
   apt-get update -q >/dev/null 2>&1
   apt-get -s dist-upgrade 2>/dev/null | sed -nE "s/^Inst ([^ ]+) .*\(([^ ]+) .*/new=\1 \2/p"
@@ -518,7 +531,7 @@ mod tests {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
         }
         std::fs::write(dir.join("etc/pve/nodes/pve2/qemu-server/104.conf"), "").unwrap();
-        for name in ["pveum", "pvesh", "systemd-run", "apt-get"] {
+        for name in ["pveum", "pvesh", "systemd-run", "apt-get", "qm"] {
             let f = dir.join("bin").join(name);
             std::fs::write(&f, format!("#!/bin/bash\necho {name} \"$@\" >> {d}/calls\n")).unwrap();
             std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -544,10 +557,28 @@ mod tests {
         let on = ask("backup 104 on backup-server");
         assert!(on.0 == 0 && on.1.ends_with("pvesh create /cluster/backup --id crawlspace-104 --vmid 104 --storage backup-server --schedule 03:00 --mode snapshot --compress zstd --prune-backups keep-daily=30 --enabled 1 --comment Made by Crawlspace\n"), "{on:?}");
         assert_eq!(ask("backup 999 on x"), (3, String::new()));
+        let task = "UPID:pve2:0012AB34:0A1B2C3D:6776F0A0:vzdump:104:root@pam:";
+        assert_eq!(ask(&format!("stop {task}")), (0, format!("pvesh delete /nodes/pve2/tasks/{task}\n")));
+        assert_eq!(ask(&format!("stop {}", task.replace(":104:root@pam:", "::crawlspace@pve!app-1a2b:"))).0, 0);
+        // a lock that is not there, one that is not of a backup, one while a backup runs, and one that is left
+        let conf = dir.join("etc/pve/nodes/pve2/qemu-server/104.conf");
+        for (name, text) in [("hostname", "#!/bin/bash\necho pve2\n".to_string()), ("pgrep", format!("#!/bin/bash\n[ -f {d}/runs ]\n"))] {
+            let f = dir.join("bin").join(name);
+            std::fs::write(&f, text).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(ask("unlock 104"), (0, String::new()));
+        std::fs::write(&conf, "lock: migrate\n[old]\nlock: backup\n").unwrap();
+        assert_eq!(ask("unlock 104"), (0, String::new()));
+        std::fs::write(&conf, "cores: 2\nlock: backup\n").unwrap();
+        std::fs::write(dir.join("runs"), "").unwrap();
+        assert_eq!(ask("unlock 104"), (3, String::new()));
+        std::fs::remove_file(dir.join("runs")).unwrap();
+        assert_eq!(ask("unlock 104"), (0, "qm unlock 104\n".into()));
         assert_eq!(ask("version"), (0, String::new()));
         assert_eq!(ask("updates").1, "apt-get update -q\napt-get -s dist-upgrade\n");
         assert!(ask("upgrade").1.ends_with("DPkg::Lock::Timeout=300 dist-upgrade\n"));
-        for bad in ["backup 104 on x --all 1", "backup 104 on -x", "backup 104", "upgrade now", "updates;reboot", "version\nreboot", "", "reboot", "affinity 104 1; reboot", "affinity 104 $(reboot)", "affinity 104 1\nreboot", "affinity ../1 1", " affinity 104 1"] {
+        for bad in ["stop UPID:pve2:0012AB34:0A1B2C3D:6776F0A0:qmigrate:104:root@pam:", "stop UPID:../x:0012AB34:0A1B2C3D:6776F0A0:vzdump:104:root@pam:", "stop 104", "unlock x", "unlock 104;reboot", "backup 104 on x --all 1", "backup 104 on -x", "backup 104", "upgrade now", "updates;reboot", "version\nreboot", "", "reboot", "affinity 104 1; reboot", "affinity 104 $(reboot)", "affinity 104 1\nreboot", "affinity ../1 1", " affinity 104 1"] {
             assert_eq!(ask(bad), (2, String::new()), "{bad}");
         }
         std::fs::remove_dir_all(dir).unwrap();

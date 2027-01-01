@@ -216,6 +216,41 @@ try {
     Shot "10-snapshots"
     Press "Back"
   }
+  Part "backups" {
+    Press "Backups"
+    [void](Find "Running Now" 40)
+    [void](Find "Back Up Now media-server" 40)
+    Shot "12-backups"
+    Press "Stop home-assistant"     # asks once more
+    Press "Stop"
+    [void](Find "The backup of home-assistant is stopped." 40)
+    [void](Find "Nothing Is Running")
+    Shot "12-backups-stopped"
+    Press "OK"
+    Press "Back Up Now media-server"
+    [void](Find "Stop media-server" 40)
+    Press "Back Up Now archive"
+    [void](Find "Stop archive" 40)
+    Press "Open archive"
+    [void](Find "Stop This Backup" 40)
+    Shot "12-backups-copy"
+    Press "Stop This Backup"
+    Press "Stop"
+    [void](Find "Back Up Now" 40)
+    Press "Back"
+    Press "OK"
+    Press "Open media-server"
+    [void](Find "Backups of media-server" 40)
+    [void](Find "Stop Backing Up" 40)
+    Shot "12-backups-machine"
+    Press "Back"
+    Press "Add Datasets"
+    [void](Find "Open photos" 40)
+    Press "Open photos"
+    [void](Find "Back Up photos")
+    Press "Cancel"
+    [void](Find "Running Now" 40)
+  }
   Part "app" {
     Press "Machines"
     Press "Open media-server"

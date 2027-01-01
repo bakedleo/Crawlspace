@@ -534,6 +534,8 @@ pub struct Kept<'a> {
     pub storage: usize,
     /// The app may set up the nightly backup.
     pub can_plan: bool,
+    /// A backup of it that runs now (backups::run_line).
+    pub running: Option<Line>,
     pub busy: Option<&'a str>,
 }
 
@@ -577,6 +579,11 @@ pub fn kept(k: &Kept) -> Sheet {
         l.extend(look.backups.iter().map(backup));
     }
     l.iter_mut().for_each(|r| r.off |= k.busy.is_some());
+    // (this one can be stopped, also while it is what keeps the rest busy)
+    if let (Some(run), Some(at)) = (&k.running, l.iter().position(|r| r.key == "head Backups")) {
+        l[at].off = true;
+        l.insert(at + 1, run.clone());
+    }
     Sheet { title: "Snapshots and Backups".into(), note: k.busy.unwrap_or_default().into(), lines: l, ..Default::default() }
 }
 
@@ -774,7 +781,7 @@ mod tests {
             disk(&l, "scsi0", (0, 0), true, None),
             number(&l, 101, "110", Some(true), None),
             move_to(&l, "attic", (0, 0), None),
-            kept(&Kept { look: &l, naming: Some("x y"), storage: 0, can_plan: true, busy: None }),
+            kept(&Kept { look: &l, naming: Some("x y"), storage: 0, can_plan: true, running: Some(Line::progress("run a/b", ic::DESKTOP, "x", "", Some(0.5)).act("Stop")), busy: Some("Backing up") }),
             older(640 << 30, 38 << 30, Some(&versions), true, 30, false, &Nights { days: Some(14), backup: None, busy: false }),
             weekly(&Weekly::default(), &[("a@b".into(), "b".into(), false)], true, ""),
             nas("nas.lan", &Reading { health: health::demo(), ..Default::default() }, &BTreeMap::new(), 80, true, &[]),

@@ -99,6 +99,12 @@ impl Line {
         Line::of(Show::Row, key, icon, title, sub)
     }
 
+    /// A row with a bar at its bottom, for something that is going on. `part`: how much is done,
+    /// from 0 to 1. None: nobody knows, so there is no bar.
+    pub fn progress(key: &str, icon: &'static str, title: impl Into<String>, sub: impl Into<String>, part: Option<f32>) -> Line {
+        Line { meters: part.map(|part| Meter { part, ..Default::default() }).into_iter().collect(), ..Line::row(key, icon, title, sub) }
+    }
+
     pub fn heading(key: &str, title: impl Into<String>, hint: impl Into<String>) -> Line {
         Line::of(Show::Heading, key, "", title, hint)
     }

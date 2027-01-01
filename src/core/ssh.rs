@@ -138,13 +138,16 @@ pub enum Root {
     /// Only processors, from the command of an earlier version of Crawlspace.
     Processors,
     /// Nightly backups and its own updates, too.
+    Nightly,
+    /// And stopping a backup that it started itself.
     All,
 }
 
 /// What the answer to "version" means. None: nobody knows, such as when SSH does not answer.
 pub fn root_state(code: Option<i32>, stderr: &str) -> Option<Root> {
     match code {
-        Some(0) if stderr.contains("crawlspace=2") => Some(Root::All),
+        Some(0) if stderr.contains("crawlspace=3") => Some(Root::All),
+        Some(0) if stderr.contains("crawlspace=2") => Some(Root::Nightly),
         _ => affinity_ready(code, stderr).map(|ready| if ready { Root::Processors } else { Root::Nothing }),
     }
 }
@@ -197,7 +200,7 @@ mod tests {
 
     #[test]
     fn what_root_allows() {
-        assert_eq!([(Some(0), "crawlspace=2"), (Some(2), "not allowed"), (Some(255), "Permission denied"), (Some(255), "timed out")].map(|(c, t)| root_state(c, t)), [Some(Root::All), Some(Root::Processors), Some(Root::Nothing), None]);
+        assert_eq!([(Some(0), "crawlspace=3"), (Some(0), "crawlspace=2"), (Some(2), "not allowed"), (Some(255), "Permission denied"), (Some(255), "timed out")].map(|(c, t)| root_state(c, t)), [Some(Root::All), Some(Root::Nightly), Some(Root::Processors), Some(Root::Nothing), None]);
         assert_eq!(read_updates("new=pve-manager 9.1\nrestart=1\nupdates=1\n"), Some((vec!["pve-manager 9.1".into()], true)));
         assert_eq!(read_updates("new=x 1"), None);
     }

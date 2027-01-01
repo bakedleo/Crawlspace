@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+mod backups;
 mod care;
 mod moves;
 mod entry;
@@ -85,6 +86,7 @@ pub enum Cmd {
     AffinitySet(Result<(), String>),
     Tidy(tidy::Done),
     Sheet(sheets::Done),
+    Backups(backups::Done),
     Click(Click),
 }
 
@@ -249,6 +251,7 @@ struct App {
     /// The same for all that it lets the app do as root.
     root: HashMap<String, ssh::Root>,
     sheets: sheets::State,
+    backups: backups::State,
     /// The connections whose token the server refuses.
     bad_token: Vec<String>,
     /// What is known of the Ubuntu servers, by user@host.
@@ -324,6 +327,7 @@ impl App {
             affinity: HashMap::new(),
             root: HashMap::new(),
             sheets: Default::default(),
+            backups: Default::default(),
             bad_token: vec![],
             care: HashMap::new(),
             moves: Default::default(),
@@ -1502,6 +1506,7 @@ impl App {
                 self.check_panel();
                 self.watch();
                 self.sheets_tick();
+                self.backups_tick();
                 if self.copied.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
                     self.copied = None;
                     if let Some(w) = &self.main {
@@ -1536,6 +1541,7 @@ impl App {
                 self.show_state();
             }
             Cmd::Watch(news) => self.on_watch(news),
+            Cmd::Backups(d) => self.on_backup(d),
             Cmd::Care(target, news) => self.on_care(target, news),
             Cmd::Unifi(address, r) => {
                 let Some(u) = self.settings.unifi.as_mut().filter(|u| u.address == address) else { return };
@@ -1581,7 +1587,12 @@ impl App {
                 }
             }
             Cmd::Entry(d) => self.on_entry(d),
-            Cmd::Nas(d) => self.on_nas(d),
+            Cmd::Nas(d) => {
+                self.on_nas(d);
+                if self.mark_stopped() {
+                    self.show_nas();
+                }
+            }
             Cmd::People(d) => self.on_people(d),
             Cmd::Update(m) => self.on_update(m),
             Cmd::UpdateTick => self.update_tick(),
@@ -1704,6 +1715,7 @@ impl App {
                         self.look_at_all_apps();
                         self.open_servers();
                     }
+                    12 => self.open_backups(),
                     8 => self.open_people(),
                     7 => {
                         self.open_people();

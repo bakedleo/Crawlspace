@@ -31,6 +31,11 @@ pub struct State {
 }
 
 impl State {
+    /// The TrueNAS servers are read at the next tick.
+    pub fn soon(&mut self) {
+        self.nas_at = Some(Instant::now());
+    }
+
     pub fn drives(&self, target: &str) -> Option<&Vec<Space>> {
         self.seen.get(target).map(|s| &s.1)
     }
@@ -131,6 +136,7 @@ impl App {
                 if !self.nas.heard(&address, *was, r) {
                     return;
                 }
+                self.mark_stopped();
                 if self.main.is_some() && self.nas.readings().any(|(_, r)| copying(r)) {
                     self.watch.nas_at = Some(Instant::now() + Duration::from_secs(15));
                 }
@@ -217,6 +223,7 @@ impl App {
     /// Tells what is new, and shows what is wrong in the panel. `looked`: the server that was just
     /// looked at, or HOSTS, or "". What has to be away twice counts only then.
     pub fn warn(&mut self, looked: &str) {
+        self.mark_stopped();
         let now = self.items();
         let name = self.servers().into_iter().find(|s| s.target == looked).map(|s| s.name);
         let mine = |k: &str| name.as_ref().is_some_and(|n| ["share", "app"].iter().any(|w| k.starts_with(&format!("{w} {n} ")))) || looked == HOSTS && k.starts_with("host ");

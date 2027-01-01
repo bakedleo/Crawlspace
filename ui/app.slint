@@ -9,7 +9,7 @@ export { Servers, ServerRow, ShareRow, SourceRow, DifferenceRow, OldRow, MovedRo
 import { Shares, SharesPage, NasRow, DatasetRow, ChangeRow, FoundRow } from "shares.slint";
 export { Shares, NasRow, DatasetRow, ChangeRow, FoundRow }
 export { WhoRow, PickRow, BulkRow } from "shared.slint";
-import { Copies, CopyRow } from "copies.slint";
+import { Copies, CopyRow, BackUpPage, CopyPage } from "copies.slint";
 export { Copies, CopyRow }
 import { People, PeoplePage, AccountRow } from "people.slint";
 export { People, AccountRow }
@@ -226,9 +226,9 @@ export component MainWindow inherits Window {
     preferred-width: 1040px;
     preferred-height: 760px;
     min-width: 780px;
-    min-height: 480px;
+    min-height: 520px;
     background: Look.page;
-    // 10 overview, 0 machines, 11 apps, 2 connections, 3 general, 4 appearance, 5 about, 7 shares, 8 users and groups, 9 updates
+    // 10 overview, 0 machines, 11 apps, 2 connections, 3 general, 4 appearance, 5 about, 7 shares, 8 users and groups, 9 updates, 12 backups
     in-out property <int> page <=> Nav.page;
     in property <bool> demo;
     property <int> going <=> Nav.going;
@@ -396,6 +396,7 @@ export component MainWindow inherits Window {
                 NavItem { icon: Ic.desktop; text: "Machines"; selected: root.page == 0; clicked => { root.visit(0); } }
                 NavItem { icon: Ic.apps; text: "Apps"; selected: root.page == 11; clicked => { root.visit(11); } }
                 NavItem { icon: Ic.share; text: "Shares"; selected: root.page == 7; clicked => { root.visit(7); } }
+                NavItem { icon: Ic.shield; text: "Backups"; selected: root.page == 12; clicked => { root.visit(12); } }
                 NavItem { icon: Ic.person; text: "Users and Groups"; selected: root.page == 8; clicked => { root.visit(8); } }
                 NavItem { icon: Ic.plug; text: "Connections"; selected: root.page == 2; clicked => { root.visit(2); } }
                 NavItem { icon: Ic.gear; text: "General"; selected: root.page == 3; clicked => { root.visit(3); } }
@@ -517,6 +518,9 @@ export component MainWindow inherits Window {
                 pick-icon(i) => { root.pick-icon(i); }
             }
             if root.page == 7 && !Sheets.open: SharesPage { connections => { root.go(2); } }
+            if root.page == 12 && !Sheets.open && Copies.of != "": BackUpPage { }
+            if root.page == 12 && !Sheets.open && Copies.opened != "": CopyPage { }
+            if root.page == 12 && !Sheets.open && Copies.of == "" && Copies.opened == "": SheetView { s: Sheets.backups; }
             if root.page == 8 && !Sheets.open: PeoplePage { connections => { root.go(2); } }
             if root.page == 9 && !Sheets.open: UpdatesPage { version: root.version; }
             if root.page == 5 && !Sheets.open: AboutPage { version: root.version; open-licenses => { root.open-licenses(); } open-link(to) => { root.open-link(to); } open-logs => { root.open-logs(); } }
