@@ -162,6 +162,8 @@ pub struct Settings {
     /// What every new Ubuntu server gets.
     pub setup: Setup,
     pub appearance: Appearance,
+    /// How each list is sorted and grouped, by Ways::name.
+    pub lists: std::collections::BTreeMap<String, crate::core::arrange::Saved>,
     pub updates: Updates,
 }
 

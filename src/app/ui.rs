@@ -3,6 +3,7 @@
 
 use crate::app::{sys, theme, tray, view};
 use crate::{Look, Machines, MainWindow, Nav, New, PanelWindow};
+use crawlspace::core::arrange::{self, Order, Orders, Ways};
 use crawlspace::core::appearance::{ThemeMode, DEFAULT_SCHEME};
 use crawlspace::core::create::{self, Place};
 use crawlspace::core::icon::ICONS;
@@ -118,6 +119,8 @@ pub enum Click {
     OpenMain(i32),
     Quit,
     PageShown(i32),
+    /// In the list: 0 Show, 1 Sort By, 2 Group By, and which one.
+    Way(&'static Ways, i32, i32),
     Edit(String),
     Remove(String),
     Trust(String),
@@ -261,6 +264,8 @@ struct App {
     /// The ones that wait for their updates, by connection and number.
     updating: Vec<(String, u32)>,
     /// The machines that are picked in the list, as "whole" and number, while some can be.
+    /// How each list is arranged.
+    orders: RefCell<Orders>,
     picked: Option<std::collections::BTreeSet<(String, u32)>>,
     /// The apps that are picked on their page: user@host, whether it is a container, and its id.
     picked_apps: Option<std::collections::BTreeSet<care::Which>>,
@@ -308,6 +313,7 @@ impl App {
         }
         theme::set_appearance(&settings.appearance);
         let pattern = Arc::new(Mutex::new(settings.names.clone()));
+        let lists = settings.lists.clone();
         let mut app = App {
             demo,
             rt,
@@ -339,6 +345,7 @@ impl App {
             moves: Default::default(),
             watch: Default::default(),
             updating: vec![],
+            orders: RefCell::new(Orders::load(&lists)),
             picked: None,
             picked_apps: None,
             app_queue: vec![],
@@ -601,7 +608,7 @@ impl App {
         let (dot, text) = overview(&self.hosts);
         tray::set_status(dot, &text);
         if let Some(w) = &self.panel {
-            view::machines(&w.global::<Machines>(), &self.hosts, |_, _| Default::default());
+            view::machines(&w.global::<Machines>(), &self.hosts, |_, _| Default::default(), vec![], &mut Order::new(&arrange::MACHINES));
             w.global::<Machines>().set_unifi(self.unifi.is_some());
         }
         if let Some(w) = &self.main {
@@ -626,6 +633,34 @@ impl App {
         self.show_servers();
         self.show_unfinished();
         self.show_sheets();
+    }
+
+    /// The three choices above each list.
+    fn show_ways(&self) {
+        let Some(w) = &self.main else { return };
+        let o = self.orders.borrow();
+        // (the words stay the same lists, so that none is filled anew)
+        let now = |was: crate::ListWays, o: &Order| match slint::Model::row_count(&was.filters) {
+            0 => view::ways(o),
+            _ => crate::ListWays { filter: o.filter as i32, sort: o.sort as i32, group: o.group as i32, ..was },
+        };
+        let (m, a, s, p) = (w.global::<Machines>(), w.global::<crate::Apps>(), w.global::<crate::Shares>(), w.global::<crate::People>());
+        m.set_ways(now(m.get_ways(), &o.machines));
+        a.set_ways(now(a.get_ways(), &o.apps));
+        s.set_ways(now(s.get_ways(), &o.shares));
+        p.set_ways(now(p.get_ways(), &o.people));
+    }
+
+    /// Every list, as far as its page is open.
+    fn show_lists(&self) {
+        self.show_servers();
+        self.show_nas();
+        self.show_people();
+    }
+
+    /// The user comes to a list, so nothing moves under them when its rows find their places anew.
+    fn arrange_again(&self) {
+        self.orders.borrow_mut().each().into_iter().for_each(Order::again);
     }
 
     /// Leaves the page of a machine that is gone, for the list.
@@ -695,7 +730,9 @@ impl App {
             wire_machines(&w.global::<Machines>());
             wire_new(&w);
             watch::wire(&w.global::<crate::Watch>());
+            wire_ways(&w);
             self.main = Some(w);
+            self.show_ways();
             self.edit("");
         }
         let w = self.main.as_ref().unwrap();
@@ -713,6 +750,9 @@ impl App {
         w.set_dns_pattern(self.settings.names.dns.as_str().into());
         w.set_pattern_hint(view::pattern_hint(&self.settings.names).into());
         view::appearance(w, &self.settings.appearance);
+        if hidden {
+            self.arrange_again();
+        }
         self.show_warn_settings();
         self.show_updates();
         self.show_state();
@@ -1712,7 +1752,17 @@ impl App {
                 }
                 let _ = slint::quit_event_loop();
             }
+            Click::Way(ways, which, i) => {
+                if let Some(o) = self.orders.get_mut().each().into_iter().find(|o| o.ways.name == ways.name) {
+                    o.pick(which, i);
+                    o.save(&mut self.settings.lists);
+                }
+                self.save();
+                self.show_ways();
+                self.show_lists();
+            }
             Click::PageShown(page) => {
+                self.arrange_again();
                 match page {
                     0 => self.open_servers(),
                     10 => {
@@ -2074,6 +2124,15 @@ fn wire_new(main: &MainWindow) {
     w.on_open_it(|| click(Click::OpenMade));
     tidy::wire_new(&w);
     care::wire_new(main);
+}
+
+fn wire_ways(w: &MainWindow) {
+    let way = |ways| move |which, i| click(Click::Way(ways, which, i));
+    w.global::<Machines>().on_way(way(&arrange::MACHINES));
+    w.global::<crate::Apps>().on_way(way(&arrange::APPS));
+    w.global::<crate::Shares>().on_way(way(&arrange::SHARES));
+    w.global::<crate::People>().on_way(way(&arrange::PEOPLE));
+    w.global::<crate::People>().on_searched(|| click(Click::Sheet(sheets::Click::Searched)));
 }
 
 fn wire_machines(m: &Machines) {

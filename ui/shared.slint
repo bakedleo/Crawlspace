@@ -185,6 +185,10 @@ export struct PickRow { key: string, head: string, name: string, details: string
 // What can be done with all that are picked in a list. question: asked before it is done, or ""
 export struct BulkRow { text: string, question: string }
 
+// What can be picked in a list, and what is: Show, Sort By and Group By. Without `filters` the page
+// has none of them, without `groups` its headings are fixed. core/arrange.rs has the words.
+export struct ListWays { filters: [string], filter: int, sorts: [string], sort: int, groups: [string], group: int }
+
 // A round or square button with only a symbol. The label is for screen readers.
 export component IconButton inherits Rectangle {
     in property <string> icon;
@@ -420,6 +424,34 @@ export global Nav {
     in-out property <length> at;
 }
 
+// One of the three lists above the cards, with its title before it, or above it in a small window.
+component WayPick inherits Rectangle {
+    in property <string> label;
+    in property <[string]> model;
+    in property <int> index;
+    callback picked(int);
+    property <bool> small: Look.window-width < 900px;
+    height: root.small ? 50px : 32px;
+    changed index => { c.current-index = root.index; }
+    init => { c.current-index = root.index; }
+    t := Text { x: 0; y: root.small ? 0 : (parent.height - self.height) / 2; text: root.label; font-size: 12px; color: Look.text-dim; }
+    c := ComboBox {
+        x: root.small ? 0 : t.width + 8px;
+        y: root.small ? 18px : 0;
+        width: parent.width - self.x;
+        height: 32px;
+        accessible-label: root.label;
+        model: root.model;
+        selected => { root.picked(self.current-index); }
+    }
+}
+
+// What a list says when the search and Show leave nothing of it.
+export component NothingFits inherits Hint {
+    in property <bool> here;
+    text: root.here ? "Nothing here fits what is picked above." : "Nothing fits. Clear the search, or pick All under Show.";
+}
+
 // A line of the bar at the bottom of a page.
 component Bar inherits VerticalLayout {
     vertical-stretch: 0;
@@ -462,6 +494,10 @@ export component Page inherits VerticalLayout {
     in property <bool> finds;
     in-out property <string> find;
     callback found();
+    // below the title, in the same place on each page with a list. way: 0 Show, 1 Sort By,
+    // 2 Group By, and which one was picked there
+    in property <ListWays> ways;
+    callback way(int, int);
     // buttons beside the title
     in property <[string]> tools;
     // while things are picked in the list: how many, and what can be done with them
@@ -499,7 +535,19 @@ export component Page inherits VerticalLayout {
         Text { text: root.title; font-size: 28px; font-weight: 600; color: Look.text; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; accessible-role: text; accessible-label: root.title; }
         if root.state-text != "": HorizontalLayout { horizontal-stretch: 0; padding-right: 18px; State { state: root.state; text: root.state-text; } }
         if root.finds: Mid { LineEdit { width: Look.window-width < 900px ? 150px : 200px; placeholder-text: "Search"; accessible-label: "Search"; text <=> root.find; edited => { root.found(); } } }
-        HorizontalLayout { horizontal-stretch: 0; spacing: 8px; for t in root.tools: Mid { Button { text: t; clicked => { root.tool(t); } } } }
+        if root.tools.length > 0: HorizontalLayout { horizontal-stretch: 0; spacing: 8px; for t in root.tools: Mid { Button { text: t; clicked => { root.tool(t); } } } }
+    }
+    if root.finds && root.ways.filters.length > 0: bar := HorizontalLayout {
+        property <length> each: min(236px, (root.width - 56px - 2 * self.spacing) / 3);
+        vertical-stretch: 0;
+        padding-left: 28px;
+        padding-right: 28px;
+        padding-bottom: 8px;
+        spacing: 14px;
+        alignment: start;
+        WayPick { width: bar.each; label: "Show"; model: root.ways.filters; index: root.ways.filter; picked(i) => { root.way(0, i); } }
+        WayPick { width: bar.each; label: "Sort By"; model: root.ways.sorts; index: root.ways.sort; picked(i) => { root.way(1, i); } }
+        if root.ways.groups.length > 0: WayPick { width: bar.each; label: "Group By"; model: root.ways.groups; index: root.ways.group; picked(i) => { root.way(2, i); } }
     }
     sv := ScrollView {
         property <length> now: self.content-y;

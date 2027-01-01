@@ -23,6 +23,10 @@ A Windows tray app that looks after the virtual machines on your Proxmox servers
 - Set the IP address and DNS name of a machine in UniFi, and delete a machine with its entry there
 - Open SSH in PowerShell, or Remote Desktop for Windows machines, with one click
 
+**Lists**
+
+- Machines, apps, shares, users and groups have a search, Show and Sort By in the same place, and the first three Group By. Each list keeps how you sort and group it. Rows stay where they are while you work with them, also when their state changes
+
 **Ubuntu servers**, on the same pages
 
 - See what each server lacks of your standard setup, its updates and its mounts, and put that right

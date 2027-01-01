@@ -3,12 +3,12 @@ import { Button, ComboBox, LineEdit, Switch, Palette } from "std-widgets.slint";
 import { Look, Icon, Ic, NavItem, Hint, PageTitle, SectionTitle, SettingCard, CreditCard, Card, StatusDot, Page, Gap, Mid, State, RowCard, EmptyCard, Heading, Nav } from "shared.slint";
 import { Machines, MachinesPage, PanelWindow } from "machines.slint";
 import { AppsPage } from "allapps.slint";
-export { Apps, AppRow, AwayRow } from "apps.slint";
+export { Apps, AppRow, AppGroup, AwayRow } from "apps.slint";
 import { SetupPage, AddServer, OldShares, Servers } from "ubuntu.slint";
 export { Servers, ServerRow, ShareRow, SourceRow, DifferenceRow, OldRow, MovedRow } from "ubuntu.slint";
-import { Shares, SharesPage, NasRow, DatasetRow, ChangeRow, FoundRow } from "shares.slint";
-export { Shares, NasRow, DatasetRow, ChangeRow, FoundRow }
-export { WhoRow, PickRow, BulkRow } from "shared.slint";
+import { Shares, SharesPage, NasRow, DatasetRow, DatasetGroup, ChangeRow, FoundRow } from "shares.slint";
+export { Shares, NasRow, DatasetRow, DatasetGroup, ChangeRow, FoundRow }
+export { WhoRow, PickRow, BulkRow, ListWays } from "shared.slint";
 import { Copies, CopyRow, BackUpPage, CopyPage } from "copies.slint";
 export { Copies, CopyRow }
 import { People, PeoplePage, AccountRow } from "people.slint";
@@ -24,7 +24,7 @@ export { ConnectionRow } from "connections.slint";
 import { New, StepRow, ShareChoice } from "create.slint";
 import { Sheets, SheetView, SheetPage, SheetLine, Meter } from "sheet.slint";
 export { Sheets, SheetPage, SheetLine, Meter }
-export { UnfinishedRow } from "machines.slint";
+export { UnfinishedRow, MachineGroup } from "machines.slint";
 export { LeftoverRow } from "connections.slint";
 export { Look, Machines, PanelWindow, New, Nav, StepRow, ShareChoice }
 

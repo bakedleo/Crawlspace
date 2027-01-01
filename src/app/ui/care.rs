@@ -110,12 +110,8 @@ impl App {
         self.show_moves();
         self.show_apps();
         let m = w.global::<Machines>();
-        view::machines(&m, &self.hosts, |h, one| self.known(&h.id, one.vmid, one.can_ssh() && !one.is_nas(), one.is_ubuntu()));
-        let own = self.settings.servers.iter().enumerate().map(|(i, s)| view::own_row(i, &s.name, &s.address, self.known(OWN, i as u32, true, true))).collect();
-        if let Some(all) = view::renew(&m.get_own(), own, |a, b| a.vmid == b.vmid, |_, r| r) {
-            m.set_own(all);
-        }
-        m.set_own_picked(view::all_picked(slint::Model::iter(&m.get_own()).map(|o| o.picked)));
+        let own = self.settings.servers.iter().enumerate().map(|(i, s)| (s.address.clone(), view::own_row(i, &s.name, &s.address, self.known(OWN, i as u32, true, true)))).collect();
+        view::machines(&m, &self.hosts, |h, one| self.known(&h.id, one.vmid, one.can_ssh() && !one.is_nas(), one.is_ubuntu()), own, &mut self.orders.borrow_mut().machines);
         self.show_picked_machines(&m);
         let g = w.global::<Servers>();
         let servers = self.servers();
@@ -171,6 +167,8 @@ impl App {
             word: self.word(id, vmid, c),
             problem: c.problem.clone(),
             busy: c.is_busy() || waiting,
+            updates: c.report.as_ref().is_some_and(|r| r.updates > Some(0)),
+            unread: c.report.is_none() && c.problem.is_empty() && matches!(key, None | Some(KeyState::Works)),
             target,
         }
     }
@@ -220,12 +218,24 @@ impl App {
         p.iter().filter_map(|w| of(w).filter(|a| can.is_none_or(|c| a.powers().contains(&c))).map(|a| (w.clone(), a.name().to_string()))).collect()
     }
 
+    /// The apps that the list shows now, or only those below one heading.
+    fn apps_in_view(&self, title: Option<&str>) -> Vec<AppRow> {
+        use slint::Model;
+        let groups = self.main.as_ref().map(|w| w.global::<Apps>().get_groups()).unwrap_or_default();
+        groups.iter().filter(|g| title.is_none_or(|t| g.title == t)).flat_map(|g| g.apps.iter().collect::<Vec<_>>()).collect()
+    }
+
     fn show_picked_apps(&self, g: &Apps) {
         if self.picked_apps.is_none() {
             return g.set_selecting(false);
         }
-        let n = self.picked_apps(None).len();
-        g.set_selected(if n == 0 { "Pick the apps that you want to do something with.".into() } else { format!("{n} selected") }.into());
+        let all = self.picked_apps(None);
+        g.set_selected(if all.is_empty() {
+            "Pick the apps that you want to do something with.".into()
+        } else {
+            let shown: BTreeSet<Which> = self.apps_in_view(None).into_iter().map(which).collect();
+            arrange::selected(all.len(), all.iter().filter(|a| shown.contains(&a.0)).count())
+        }.into());
         let mut bulk = vec![];
         for power in [Power::Start, Power::Restart, Power::Stop] {
             let names = self.picked_apps(Some(power)).into_iter().map(|a| a.1).collect::<Vec<_>>();
@@ -275,7 +285,13 @@ impl App {
             return g.set_selecting(false);
         }
         let all = self.picked_machines();
-        g.set_selected(if all.is_empty() { "Pick the machines that you want to do something with.".into() } else { format!("{} selected", all.len()) }.into());
+        g.set_selected(if all.is_empty() {
+            "Pick the machines that you want to do something with.".into()
+        } else {
+            let shown = view::machines_in_view(g);
+            let seen = all.iter().filter(|m| { let whole = self.whole(&m.0); shown.iter().any(|r| r.whole == whole.as_str() && r.vmid == m.1 as i32) }).count();
+            arrange::selected(all.len(), seen)
+        }.into());
         let names = |f: &dyn Fn(Option<bool>) -> bool| all.iter().filter(|m| f(m.3)).map(|m| m.2.as_str()).collect::<Vec<_>>();
         let mut bulk = vec![];
         if all.iter().any(|m| self.has_updates(&m.0, m.1) && m.3 != Some(false)) {
@@ -523,11 +539,10 @@ impl App {
         }
     }
 
-    /// Fills in the page with the apps of all servers, by name, so that nothing moves when one stops.
+    /// Fills in the page with the apps of all servers.
     pub fn show_apps(&self) {
         let Some(w) = self.main.as_ref().filter(|w| w.get_page() == 11) else { return };
         let g = w.global::<Apps>();
-        self.show_picked_apps(&g);
         let (mut rows, mut away, mut counts) = (vec![], vec![], (0, 0));
         for s in self.servers() {
             let Some(apps) = self.apps_of(&s.target) else {
@@ -549,11 +564,8 @@ impl App {
         };
         g.set_state(state);
         g.set_state_text(text.into());
-        let find = g.get_find().trim().to_lowercase();
-        rows.retain(|r| find.is_empty() || [&r.name, &r.on, &r.about].iter().any(|t| t.to_lowercase().contains(&find)));
-        if let Some(all) = view::renew(&g.get_all(), rows, |a, b| a.at == b.at && a.id == b.id && a.container == b.container, |_, r| r) {
-            g.set_all(all);
-        }
+        view::apps(&g, rows, &mut self.orders.borrow_mut().apps);
+        self.show_picked_apps(&g);
         if let Some(all) = view::renew(&g.get_away(), away, |a, b| a.key == b.key, |_, r| r) {
             g.set_away(all);
         }
@@ -964,29 +976,34 @@ impl App {
         self.check_servers(true);
     }
 
-    /// Every machine that can be picked.
+    /// Every machine that can be picked: of those that the list shows now.
     fn all_pickable(&self) -> BTreeSet<(String, u32)> {
-        let own = (0..self.settings.servers.len()).map(|i| (OWN.to_string(), i as u32));
-        // (and that is not hidden by what is looked for)
-        let find = self.main.as_ref().map(|w| w.global::<Machines>().get_find().to_string()).unwrap_or_default();
-        let own = own.filter(|(_, i)| self.settings.servers.get(*i as usize).is_some_and(|s| view::is_found(&find, &[&s.name, &s.address])));
-        machines::shown(&self.hosts).flat_map(|h| h.reading.machines.iter().filter(|m| h.usable(m) && view::is_found(&find, &[&m.name, m.address().unwrap_or_default(), &m.vmid.to_string()])).map(|m| (h.whole().to_string(), m.vmid))).chain(own).collect()
+        let shown = self.main.as_ref().map(|w| view::machines_in_view(&w.global::<Machines>())).unwrap_or_default();
+        keys(shown.into_iter())
     }
 
     pub fn on_pick(&mut self, p: Pick) {
         match p {
-            Pick::Check => return self.check_all(),
+            Pick::Check => {
+                self.orders.get_mut().machines.again();
+                return self.check_all();
+            }
             Pick::Bulk(what) => return self.bulk_machines(&what),
             Pick::Select(on) => self.picked = on.then(BTreeSet::new),
             Pick::All => self.picked = Some(self.all_pickable()),
-            Pick::Part(whole, name, on) => {
+            Pick::Part(..) | Pick::Group(..) => {
                 let Some(w) = &self.main else { return };
                 let m = w.global::<Machines>();
-                let rows = if whole == OWN { Some(m.get_own()) } else { slint::Model::iter(&m.get_hosts()).find(|h| h.whole == whole.as_str() && h.name == name.as_str()).map(|h| h.machines) };
-                let below: BTreeSet<(String, u32)> = rows.iter().flat_map(slint::Model::iter).map(|r| (whole.clone(), r.vmid as u32)).collect();
-                let can = self.all_pickable();
+                use slint::Model;
+                let (rows, on) = match &p {
+                    Pick::Group(title, on) => (m.get_groups().iter().find(|g| g.title == title.as_str()).map(|g| g.machines), *on),
+                    Pick::Part(whole, _, on) if whole == OWN => (Some(m.get_own_listed()), *on),
+                    Pick::Part(whole, name, on) => (m.get_hosts().iter().find(|h| h.whole == whole.as_str() && h.name == name.as_str()).map(|h| h.listed), *on),
+                    _ => return,
+                };
+                let below = keys(rows.iter().flat_map(Model::iter));
                 if let Some(p) = &mut self.picked {
-                    if on { p.extend(below.intersection(&can).cloned()) } else { p.retain(|one| !below.contains(one)) };
+                    if on { p.extend(below) } else { p.retain(|one| !below.contains(one)) };
                 }
             }
             Pick::One(key, on) => {
@@ -1045,10 +1062,15 @@ impl App {
                 self.show_apps();
             }
             ServerClick::SelectAllApps => {
-                // (those that the search shows)
-                let rows = self.main.as_ref().map(|w| w.global::<Apps>().get_all()).unwrap_or_default();
-                let can = |r: &AppRow| [Power::Start.word(), Power::Restart.word()].contains(&r.first.as_str());
-                self.picked_apps = Some(slint::Model::iter(&rows).filter(can).map(|r| (r.at.into(), r.container, r.id.into())).collect());
+                // (those that the list shows now)
+                self.picked_apps = Some(self.apps_in_view(None).into_iter().filter(view::can_pick_app).map(which).collect());
+                self.show_apps();
+            }
+            ServerClick::PickApps(title, on) => {
+                let these: BTreeSet<Which> = self.apps_in_view(Some(&title)).into_iter().filter(view::can_pick_app).map(which).collect();
+                if let Some(p) = &mut self.picked_apps {
+                    if on { p.extend(these) } else { p.retain(|one| !these.contains(one)) };
+                }
                 self.show_apps();
             }
             ServerClick::PickApp(which, on) => {
@@ -1175,6 +1197,11 @@ impl App {
     }
 }
 
+/// The rows that can be picked, as they are kept in `picked`.
+fn keys(rows: impl Iterator<Item = crate::MachineRow>) -> BTreeSet<(String, u32)> {
+    rows.filter(|r| r.usable).map(|r| (r.whole.to_string(), r.vmid as u32)).collect()
+}
+
 /// What the user does with the list of machines.
 #[derive(Debug)]
 pub enum Pick {
@@ -1184,6 +1211,8 @@ pub enum Pick {
     One(String, bool),
     /// All below one heading.
     Part(String, String, bool),
+    /// The same when the headings are not hosts.
+    Group(String, bool),
     Bulk(String),
 }
 
@@ -1194,6 +1223,7 @@ pub fn wire_machines(m: &Machines) {
     m.on_select_all(move || send(Pick::All));
     m.on_pick(move |key, on| send(Pick::One(key.into(), on)));
     m.on_pick_all(move |whole, name, on| send(Pick::Part(whole.into(), name.into(), on)));
+    m.on_pick_group(move |title, on| send(Pick::Group(title.into(), on)));
     m.on_start_bulk(move |what| send(Pick::Bulk(what.into())));
     m.on_put_key(|id, vmid| click(Click::PutKey(id.into(), vmid as u32)));
 }
@@ -1261,6 +1291,10 @@ pub fn wire_new(main: &MainWindow) {
 /// An app: user@host, whether it is a container, and its id.
 pub type Which = (String, bool, String);
 
+fn which(r: AppRow) -> Which {
+    (r.at.into(), r.container, r.id.into())
+}
+
 pub enum ServerClick {
     Check(String, u32),
     UpdateAll,
@@ -1281,6 +1315,8 @@ pub enum ServerClick {
     SelectApps(bool),
     SelectAllApps,
     PickApp(Which, bool),
+    /// All below one heading.
+    PickApps(String, bool),
     BulkApps(String),
     Mount(String, u32),
     AddAgain(String, u32, String),
@@ -1305,6 +1341,7 @@ pub fn wire(w: &MainWindow) {
     apps.on_select(move |on| send(ServerClick::SelectApps(on)));
     apps.on_select_all(move || send(ServerClick::SelectAllApps));
     apps.on_pick(move |at, container, id, on| send(ServerClick::PickApp((at.into(), container, id.into()), on)));
+    apps.on_pick_group(move |title, on| send(ServerClick::PickApps(title.into(), on)));
     apps.on_start_bulk(move |what| send(ServerClick::BulkApps(what.into())));
     apps.on_searched(move || send(ServerClick::SearchedApps));
     apps.on_machine(|key| click(Click::ShowMachine(key.into())));
