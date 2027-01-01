@@ -21,6 +21,8 @@ export { FirstIp } from "general.slint";
 import { ConnectionsPage, ConnectionRow, LeftoverRow } from "connections.slint";
 export { ConnectionRow } from "connections.slint";
 import { New, StepRow, ShareChoice } from "create.slint";
+import { Sheets, SheetView, SheetPage, SheetLine, Meter } from "sheet.slint";
+export { Sheets, SheetPage, SheetLine, Meter }
 export { UnfinishedRow } from "machines.slint";
 export { LeftoverRow } from "connections.slint";
 export { Look, Machines, PanelWindow, New, Nav, StepRow, ShareChoice }
@@ -225,7 +227,7 @@ export component MainWindow inherits Window {
     min-width: 780px;
     min-height: 480px;
     background: Look.page;
-    // 0 machines, 2 connections, 3 general, 4 appearance, 5 about, 7 shares, 8 users and groups, 9 updates
+    // 10 overview, 0 machines, 2 connections, 3 general, 4 appearance, 5 about, 7 shares, 8 users and groups, 9 updates
     in-out property <int> page <=> Nav.page;
     in property <bool> demo;
     property <int> going <=> Nav.going;
@@ -236,8 +238,9 @@ export component MainWindow inherits Window {
     }
     // the page of a machine, from the list or from the tray panel
     public function visit-machine(key: string) {
-        if (key == root.opened && !New.open && Servers.opened == "") { return; }
+        if (key == root.opened && !New.open && Servers.opened == "" && !Sheets.open) { return; }
         if (Nav.dirty) { Nav.to = 0; Nav.asking = true; return; }
+        Sheets.close();
         if (Machines.selecting) { Machines.select(false); }
         root.ask = 0;
         Servers.opened = "";
@@ -254,6 +257,7 @@ export component MainWindow inherits Window {
     }
     // back to the list on every page
     public function close-all() {
+        Sheets.close();
         root.opened = "";
         root.ask = 0;
         New.open = false;
@@ -344,6 +348,10 @@ export component MainWindow inherits Window {
     callback first-ip(string, string);
     in property <string> ip-message;
     callback set-autostart(bool);
+    in property <string> file-message;
+    in property <bool> file-bad;
+    callback save-file();
+    callback load-file();
 
     in-out property <int> theme-index;
     in-out property <bool> match-icon;
@@ -383,6 +391,7 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+                NavItem { icon: Ic.home; text: "Overview"; selected: root.page == 10; clicked => { root.visit(10); } }
                 NavItem { icon: Ic.desktop; text: "Machines"; selected: root.page == 0; clicked => { root.visit(0); } }
                 NavItem { icon: Ic.share; text: "Shares"; selected: root.page == 7; clicked => { root.visit(7); } }
                 NavItem { icon: Ic.person; text: "Users and Groups"; selected: root.page == 8; clicked => { root.visit(8); } }
@@ -403,10 +412,14 @@ export component MainWindow inherits Window {
             horizontal-stretch: 1;
             clip: true;
             property <string> key-title: root.key-imported ? "Your Imported Key" : "SSH Key of This PC";
-            if root.page == 0 && Servers.opened == "": MachinesPage { opened <=> root.opened; ask <=> root.ask; connections => { root.go(2); } }
-            if root.page == 0 && Servers.opened == "add": AddServer { }
-            if root.page == 0 && Servers.opened == "old": OldShares { }
-            if root.page == 0 && Servers.opened == "setup": SetupPage {
+            // (two, so that one page never goes on where another was)
+            if Sheets.open && mod(Sheets.number, 2) == 0: SheetView { s: Sheets.now; }
+            if Sheets.open && mod(Sheets.number, 2) == 1: SheetView { s: Sheets.now; }
+            if root.page == 10 && !Sheets.open && Servers.opened == "": SheetView { s: Sheets.overview; }
+            if root.page == 0 && !Sheets.open && Servers.opened == "": MachinesPage { opened <=> root.opened; ask <=> root.ask; connections => { root.go(2); } }
+            if root.page == 0 && !Sheets.open && Servers.opened == "add": AddServer { }
+            if (root.page == 0 || root.page == 10) && !Sheets.open && Servers.opened == "old": OldShares { }
+            if root.page == 0 && !Sheets.open && Servers.opened == "setup": SetupPage {
                 user <=> root.ssh-user;
                 user-bad: root.ssh-user-bad;
                 has-key: root.has-key;
@@ -422,7 +435,7 @@ export component MainWindow inherits Window {
                 copy-key => { root.copy-key(); }
                 make-key => { root.make-key(); }
             }
-            if root.page == 0 && Servers.opened == "key": KeyPage {
+            if root.page == 0 && !Sheets.open && Servers.opened == "key": KeyPage {
                 has-key: root.has-key;
                 key-title: parent.key-title;
                 copied: root.key-copied;
@@ -441,7 +454,7 @@ export component MainWindow inherits Window {
                 use-own-key => { root.use-own-key(); }
                 copy-key => { root.copy-key(); }
             }
-            if root.page == 2: ConnectionsPage {
+            if root.page == 2 && !Sheets.open: ConnectionsPage {
                 rows: root.connections;
                 form <=> root.c-form;
                 unifi: root.unifi;
@@ -473,7 +486,7 @@ export component MainWindow inherits Window {
                 copy-command(t) => { root.copy-command(t); }
                 save => { root.save-connection(); }
             }
-            if root.page == 3: GeneralPage {
+            if root.page == 3 && !Sheets.open: GeneralPage {
                 autostart <=> root.autostart;
                 set-autostart(on) => { root.set-autostart(on); }
                 proxmox-pattern <=> root.proxmox-pattern;
@@ -484,8 +497,12 @@ export component MainWindow inherits Window {
                 hosts: root.first-ips;
                 first-ip(k, t) => { root.first-ip(k, t); }
                 ip-message: root.ip-message;
+                file-message: root.file-message;
+                file-bad: root.file-bad;
+                save-file => { root.save-file(); }
+                load-file => { root.load-file(); }
             }
-            if root.page == 4: AppearancePage {
+            if root.page == 4 && !Sheets.open: AppearancePage {
                 theme-index <=> root.theme-index;
                 match-icon <=> root.match-icon;
                 scheme-index <=> root.scheme-index;
@@ -496,10 +513,10 @@ export component MainWindow inherits Window {
                 save-appearance => { root.save-appearance(); }
                 pick-icon(i) => { root.pick-icon(i); }
             }
-            if root.page == 7: SharesPage { connections => { root.go(2); } }
-            if root.page == 8: PeoplePage { connections => { root.go(2); } }
-            if root.page == 9: UpdatesPage { version: root.version; }
-            if root.page == 5: AboutPage { version: root.version; open-licenses => { root.open-licenses(); } open-link(to) => { root.open-link(to); } open-logs => { root.open-logs(); } }
+            if root.page == 7 && !Sheets.open: SharesPage { connections => { root.go(2); } }
+            if root.page == 8 && !Sheets.open: PeoplePage { connections => { root.go(2); } }
+            if root.page == 9 && !Sheets.open: UpdatesPage { version: root.version; }
+            if root.page == 5 && !Sheets.open: AboutPage { version: root.version; open-licenses => { root.open-licenses(); } open-link(to) => { root.open-link(to); } open-logs => { root.open-logs(); } }
         }
     }
 }

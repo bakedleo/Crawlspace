@@ -1,11 +1,12 @@
 // The page of the shares: the datasets of each TrueNAS with SMB and NFS, and the servers that
 // mount them. A TrueNAS is connected on the Connections page, in connections.slint.
 import { Button, ComboBox, LineEdit } from "std-widgets.slint";
-import { Look, Ic, Page, AskRow, Gap, Mid, Hint, SettingCard, RowCard, EmptyCard, Heading, Follow, WhoRow, PickRow, BulkRow, WhoList, AddPage } from "shared.slint";
+import { Look, Ic, Page, AskRow, Gap, Mid, Hint, SettingCard, RowCard, EmptyCard, Heading, Follow, WhoRow, PickRow, BulkRow, WhoList, AddPage, TypeCard } from "shared.slint";
+import { Sheets } from "sheet.slint";
 import { Copies, CopyRow, BackUpPage, CopyPage } from "copies.slint";
 
 // state and state-text: how it is shared, or that something is wrong. picked: while some are picked
-export struct DatasetRow { id: string, name: string, details: string, state: int, state-text: string, locked: bool, working: bool, picked: bool }
+export struct DatasetRow { id: string, name: string, details: string, state: int, state-text: string, locked: bool, working: bool, picked: bool, hidden: bool }
 export struct NasRow {
     address: string, details: string, state: int, state-text: string, problem: string, busy: bool,
     // "Set Up SSH", "Open SSH" or ""
@@ -13,6 +14,8 @@ export struct NasRow {
     datasets: [DatasetRow],
     // all that can be picked are, and there is something to pick
     picked: bool, can-pick: bool,
+    // it was read, so its page has something
+    can-open: bool,
     copies: [CopyRow],
 }
 export struct ChangeRow { title: string, details: string }
@@ -32,6 +35,12 @@ export global Shares {
     in property <bool> many;
     in property <string> title;
     in property <string> line;
+    // how much its older versions hold
+    in property <string> older;
+    // deleting it: what goes, and the name to type (empty until the button may work)
+    in property <string> delete-text;
+    in property <string> delete-name;
+    callback delete-it(bool);
     in property <bool> locked;
     in property <bool> working;
     // "Back Up" or "Open", or "" when there is no other TrueNAS
@@ -72,6 +81,8 @@ export global Shares {
     in property <string> message;
     in property <string> notice;
     in property <bool> notice-bad;
+    in-out property <string> find;
+    callback searched();
     callback open(string, string);
     callback switch-smb(bool);
     callback switch-nfs(bool);
@@ -156,6 +167,8 @@ component UsualCard inherits AskRow {
 
 // The page of one dataset, or of several that are changed at once.
 component DatasetPage inherits Page {
+    property <bool> deleting;
+    property <string> confirm;
     of: "Shares";
     title: Shares.title;
     back => { Shares.cancel(); }
@@ -188,11 +201,28 @@ component DatasetPage inherits Page {
     if !Shares.many: Heading { text: "More"; }
     if !Shares.many && Shares.nfs: RowCard { icon: Ic.plug; title: "NFS Options"; sub: Shares.options-text; opens: true; open => { Shares.inside = 3; } }
     if !Shares.many: RowCard { icon: Ic.restart; title: "Reset Permissions"; sub: "If somebody above still can\u{2019}t open files. Starts clean with the access on this page"; opens: Shares.people-ready && !Shares.locked && !Shares.working; open => { Shares.start-reset(true); } }
+    if !Shares.many: RowCard { icon: Ic.clock; title: "Older Versions"; sub: Shares.older; opens: !Shares.locked; open => { Sheets.opened("older"); } }
     if Shares.changes.length > 0: Gap { }
     if Shares.changes.length > 0: Heading { text: "What Will Change"; hint: "When you press Save, in this order"; }
     if Shares.changes.length > 0: VerticalLayout {
         spacing: 6px;
         for c in Shares.changes: RowCard { icon: Ic.check; title: c.title; sub: c.details; }
+    }
+    if !Shares.many && !Shares.locked: Gap { }
+    if !Shares.many && !Shares.locked && !root.deleting: RowCard {
+        icon: Ic.bin;
+        title: "Delete This Dataset";
+        sub: "With all files in it and its older versions. Its shares come off the servers first";
+        Mid { Button { text: "Delete"; accessible-label: "Delete " + Shares.title; enabled: !Shares.working && !Shares.touched; clicked => { root.confirm = ""; root.deleting = true; Shares.delete-it(false); } } }
+    }
+    if root.deleting: TypeCard {
+        icon: Ic.bin;
+        title: "Delete " + Shares.title + "?";
+        text: Shares.delete-text;
+        name: Shares.delete-name;
+        confirm <=> root.confirm;
+        done => { root.deleting = false; Shares.delete-it(true); }
+        cancel => { root.deleting = false; }
     }
 }
 
@@ -252,6 +282,9 @@ export component SharesPage inherits Rectangle {
     if Copies.opened != "": CopyPage { }
     if Shares.opened == "" && Shares.new-on == "" && Copies.of == "" && Copies.opened == "": Page {
         title: "Shares";
+        finds: Shares.rows.length > 0;
+        find <=> Shares.find;
+        found => { Shares.searched(); }
         tools: Shares.rows.length == 0 ? [] : Shares.selecting ? ["Select All"] : ["Check Now", "Select"];
         tool(t) => { if (t == "Check Now") { Shares.refresh(); } else if (t == "Select") { Shares.select(true); } else { Shares.select-all(); } }
         selecting: Shares.selecting;
@@ -279,9 +312,10 @@ export component SharesPage inherits Rectangle {
                 picked: n.picked;
                 can-pick: n.can-pick;
                 pick(on) => { Shares.pick-all(n.address, on); }
+                if !Shares.selecting && n.can-open: Mid { Button { text: "Details"; accessible-label: "Details of " + n.address; clicked => { Sheets.opened("nas " + n.address); } } }
                 if n.ssh != "" && !Shares.selecting: Mid { Button { text: n.ssh; accessible-label: n.ssh + " to " + n.address; enabled: !n.busy; clicked => { Shares.ssh(n.address); } } }
             }
-            for d in n.datasets: RowCard {
+            VerticalLayout { for d in n.datasets: VerticalLayout { padding-bottom: d.hidden ? 0px : 6px; if !d.hidden: RowCard {
                 icon: Ic.storage;
                 title: d.name;
                 sub: d.details;
@@ -293,7 +327,7 @@ export component SharesPage inherits Rectangle {
                 can-pick: !n.busy && !d.working && !d.locked;
                 picked: d.picked;
                 pick(on) => { Shares.pick(n.address, d.id, on); }
-            }
+            } } }
             if n.copies.length > 0: Hint { text: "Copies from another TrueNAS"; }
             for c in n.copies: RowCard {
                 icon: Ic.shield;

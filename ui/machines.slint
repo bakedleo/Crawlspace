@@ -1,7 +1,8 @@
 // All machines, on their page and in the tray panel.
 import { Button, LineEdit, ScrollView, Switch, Palette } from "std-widgets.slint";
-import { Look, Icon, Ic, IconButton, Page, Gap, Mid, State, Card, Hint, SectionTitle, SettingCard, RowCard, AskRow, EndCard, EmptyCard, Heading, Tick, BulkRow } from "shared.slint";
+import { Look, Icon, Ic, IconButton, Page, Gap, Mid, State, Card, Hint, SectionTitle, SettingCard, RowCard, AskRow, EndCard, EmptyCard, Heading, Tick, BulkRow, TypeCard } from "shared.slint";
 import { New, NewPage } from "create.slint";
+import { Sheets, Lines } from "sheet.slint";
 import { Servers, UbuntuPart, UbuntuInside } from "ubuntu.slint";
 import { Watch, PoolList, WarningList } from "watch.slint";
 
@@ -14,11 +15,15 @@ export struct MachineRow {
     // the key of this PC is not there yet; or it is, but sudo asks
     can-put: bool, can-free: bool,
     picked: bool,
+    // it is not among those that the user looks for
+    hidden: bool,
+    // LXC, which has no hardware of its own
+    container: bool,
 }
 // a new machine that was not finished
 export struct UnfinishedRow { mac: string, name: string, details: string, busy: bool }
 // id: the connection that answers. whole: the same for all connections to a cluster
-export struct HostRow { id: string, whole: string, name: string, summary: string, note: string, memory: string, failed: bool, ssh: string, machines: [MachineRow], picked: bool, can-pick: bool }
+export struct HostRow { id: string, whole: string, name: string, summary: string, note: string, memory: string, failed: bool, ssh: string, machines: [MachineRow], picked: bool, can-pick: bool, found: int }
 
 // What both windows show, and what a click asks for.
 export global Machines {
@@ -77,6 +82,8 @@ export global Machines {
     // asks all of them again: DNS, the keys and the updates
     callback check();
     // several at once
+    in-out property <string> find;
+    callback searched();
     in property <bool> selecting;
     in property <string> selected;
     in property <[BulkRow]> bulk;
@@ -213,7 +220,7 @@ component MachinePage inherits Page {
     if !root.own: RowCard {
         icon: Ic.power;
         title: root.ask == 1 ? "Shut down " + root.m.name + "?" : root.ask == 2 ? "Restart " + root.m.name + "?" : root.ask == 3 ? "Force " + root.m.name + " to stop?" : "Power";
-        sub: root.ask == 3 ? "Work that is not saved is lost" : root.m.problem != "" && root.ask == 0 ? root.m.problem : root.m.details + ". VM " + root.m.vmid + " on " + root.on;
+        sub: root.ask == 3 ? "Work that is not saved is lost" : root.m.problem != "" && root.ask == 0 ? root.m.problem : root.m.details + (root.m.container ? ". Container " : ". VM ") + root.m.vmid + " on " + root.on;
         bad: root.m.problem != "" && root.ask == 0;
         if (root.ask == 0 || root.ask == 5) && !root.m.running: Mid { Button { text: "Start"; enabled: root.m.usable; clicked => { Machines.act(root.host, root.m.vmid, 0); } } }
         if (root.ask == 0 || root.ask == 5) && root.m.running: Mid { Button { text: "Shut Down"; enabled: root.m.usable; clicked => { root.ask = 1; } } }
@@ -238,6 +245,7 @@ component MachinePage inherits Page {
         if root.m.ssh: Mid { Button { text: "Open SSH"; primary: true; clicked => { Machines.ssh(root.host, root.m.vmid); } } }
         if root.m.desktop: Mid { Button { text: "Open Desktop"; accessible-label: "Open Remote Desktop to " + root.m.name; primary: true; clicked => { Machines.desktop(root.host, root.m.vmid); } } }
     }
+    if !root.own: Lines { lines: Sheets.live; }
     if root.m.can-put || root.m.can-free: RowCard {
         icon: Ic.key;
         title: "SSH Key of This PC";
@@ -247,6 +255,7 @@ component MachinePage inherits Page {
     if Servers.known: UbuntuPart { }
     if !root.own || Servers.now.checked: Gap { }
     if !root.own || (Servers.known && Servers.now.checked): Heading { text: "More"; }
+    if !root.own: Lines { lines: Sheets.machine; }
     if !root.own: RowCard { icon: Ic.globe; title: "Network"; sub: Machines.unifi && Machines.fix-ready && Machines.fix-dns-was != "" ? Machines.fix-dns-was + (Machines.fix-ip-was != "" ? ", " + Machines.fix-ip-was : "") : "Its DNS name and address"; opens: true; open => { Servers.inside = 5; } }
     if Servers.known && Servers.now.sources.length > 0: RowCard { icon: Ic.download; title: "Package Sources"; sub: Servers.now.about-sources; opens: true; open => { Servers.inside = 6; } }
     if Servers.known && Servers.now.checked: RowCard { icon: Ic.info; title: "fstab"; sub: "The file with all that it mounts, as it is on the server"; opens: true; open => { Servers.inside = 2; } }
@@ -259,36 +268,19 @@ component MachinePage inherits Page {
         question: "Take " + root.m.name + " off this list?";
         act => { root.back(); Servers.forget(root.m.vmid); }
     }
-    if !root.own && root.ask != 5: RowCard {
+    if !root.own && !root.m.container && root.ask != 5: RowCard {
         icon: Ic.bin;
         title: "Delete This Machine";
         sub: root.m.running ? "With its disks and its entry in UniFi. Shut it down first" : "With its disks and its entry in UniFi";
         Mid { Button { text: "Delete"; accessible-label: "Delete " + root.m.name; enabled: root.m.usable && !root.m.running; clicked => { root.confirm = ""; root.ask = 5; Machines.remove(root.host, root.m.vmid); } } }
     }
-    if root.ask == 5: Card {
-        VerticalLayout {
-            padding: 14px;
-            padding-left: 18px;
-            padding-right: 18px;
-            spacing: 10px;
-            HorizontalLayout {
-                spacing: 14px;
-                Mid { Icon { text: Ic.bin; width: 20px; font-size: 18px; } }
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    spacing: 2px;
-                    Text { text: "Delete " + root.m.name + "?"; font-size: 14px; color: Look.text; }
-                    Text { text: Machines.remove-text; font-size: 12px; color: Look.text-dim; wrap: word-wrap; }
-                }
-            }
-            HorizontalLayout {
-                spacing: 8px;
-                alignment: end;
-                if Machines.remove-name != "": LineEdit { width: 240px; accessible-label: "Name to Confirm"; placeholder-text: Machines.remove-name; edited(t) => { root.confirm = t; } }
-                if Machines.remove-name != "": Button { text: "Delete"; accessible-label: "Delete for Good"; primary: true; enabled: root.confirm == Machines.remove-name; clicked => { root.confirm = ""; Machines.remove-now(); } }
-                Button { text: "Cancel"; clicked => { root.confirm = ""; root.ask = 0; } }
-            }
-        }
+    if root.ask == 5: TypeCard {
+        title: "Delete " + root.m.name + "?";
+        text: Machines.remove-text;
+        name: Machines.remove-name;
+        confirm <=> root.confirm;
+        done => { Machines.remove-now(); }
+        cancel => { root.ask = 0; }
     }
 }
 
@@ -347,6 +339,9 @@ component MachineList inherits Page {
     in-out property <string> asked;
     callback connections();
     title: "Machines";
+    finds: Machines.hosts.length > 0;
+    find <=> Machines.find;
+    found => { Machines.searched(); }
     tools: Machines.selecting ? ["Select All"] : ["Check Now", "Select"];
     tool(t) => { if (t == "Check Now") { Machines.check(); } else if (t == "Select") { Machines.select(true); } else { Machines.select-all(); } }
     selecting: Machines.selecting;
@@ -357,13 +352,6 @@ component MachineList inherits Page {
     notice: Machines.notice;
     notice-bad: Machines.notice-bad;
     close-notice => { Machines.close-notice(); }
-    if Servers.summary != "": RowCard {
-        icon: Ic.download;
-        title: Servers.summary;
-        sub: Servers.about-summary;
-        if Servers.can-update-all && !Machines.selecting: Mid { Button { text: "Update All"; primary: true; clicked => { Servers.update-all(); } } }
-    }
-    if Servers.old-title != "" && !Machines.selecting: RowCard { icon: Ic.share; title: Servers.old-title; sub: Servers.old-about; opens: true; open => { Servers.open-old(); } }
     if Machines.hosts.length == 0: EmptyCard { icon: Ic.server; title: "No Server Yet"; sub: "Add a Proxmox server, and its machines appear here."; action: "Set Up Crawlspace"; act => { root.connections(); } }
     if Machines.making != "": RowCard {
         icon: Ic.add;
@@ -388,7 +376,7 @@ component MachineList inherits Page {
     }
     for h[i] in Machines.hosts: VerticalLayout {
         spacing: 6px;
-        if i > 0 || Servers.summary != "" || Servers.old-title != "" || Machines.making != "" || Machines.unfinished.length > 0: Gap { }
+        if i > 0 || Machines.making != "" || Machines.unfinished.length > 0: Gap { }
         Heading {
             text: h.name;
             hint: h.failed || h.note == "" ? h.summary : h.summary + " " + h.note;
@@ -402,14 +390,16 @@ component MachineList inherits Page {
             pick(on) => { Machines.pick-all(h.whole, h.name, on); }
             if h.ssh != "" && !Machines.selecting: Mid { Button { text: "Open SSH"; accessible-label: "Open SSH to " + h.name; clicked => { Machines.host-ssh(h.ssh); } } }
         }
-        for m in h.machines: MachineCard { host: h.id; whole: h.whole; m: m; asked <=> root.asked; }
+        VerticalLayout { for m in h.machines: VerticalLayout { padding-bottom: m.hidden ? 0px : 6px; if !m.hidden: MachineCard { host: h.id; whole: h.whole; m: m; asked <=> root.asked; } } }
+        if h.machines.length > 0 && h.found == 0: Hint { text: "Nothing here has \u{201C}" + Machines.find + "\u{201D} in its name."; }
     }
     Gap { }
     Heading { text: "Not on Proxmox"; hint: Machines.own.length == 0 ? "Ubuntu servers that run somewhere else" : ""; add: Machines.selecting ? "" : "Add"; label: "Add a Server"; act => { Servers.opened = "add"; } selecting: Machines.selecting && Machines.own.length > 0; picked: Machines.own-picked; pick(on) => { Machines.pick-all("own", "", on); } }
-    for m in Machines.own: MachineCard { host: "own"; whole: "own"; own: true; m: m; asked <=> root.asked; }
+    VerticalLayout { for m in Machines.own: VerticalLayout { padding-bottom: m.hidden ? 0px : 6px; if !m.hidden: MachineCard { host: "own"; whole: "own"; own: true; m: m; asked <=> root.asked; } } }
     Gap { }
     Heading { text: "For All Ubuntu Servers"; }
     SettingCard { icon: Ic.camera; title: "Take a Snapshot Before Updates"; description: "For servers on Proxmox. Kept for 7 days"; control-width: 120px; Switch { accessible-label: "Take a Snapshot Before Updates"; checked <=> Servers.snapshot; toggled => { Servers.snapshot-edited(); } } }
+    RowCard { icon: Ic.clock; title: "Weekly Updates"; sub: Servers.weekly; opens: !Machines.selecting; open => { Sheets.opened("weekly"); } }
     RowCard { icon: Ic.gear; title: "Standard Setup"; sub: "User, SSH key, time zone, packages and security updates"; opens: !Machines.selecting; open => { Servers.opened = "setup"; } }
 }
 

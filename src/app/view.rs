@@ -2,7 +2,7 @@
 //! draws the same windows into picture files.
 
 use crawlspace::core::copies::{Copy, Went};
-use crate::{BulkRow, CopyRow, PoolRow, ConnectionRow, DatasetRow, AccountRow, NumberRow, People, PickRow, WhoRow, NasRow, Shares, FirstIp, HostRow, IconTile, Look, MachineRow, Machines, MainWindow, New, StepRow};
+use crate::{Meter, SheetLine, SheetPage, BulkRow, CopyRow, PoolRow, ConnectionRow, DatasetRow, AccountRow, NumberRow, People, PickRow, WhoRow, NasRow, Shares, FirstIp, HostRow, IconTile, Look, MachineRow, Machines, MainWindow, New, StepRow};
 use crawlspace::core::appearance::{Appearance, Palette, ThemeMode};
 use crawlspace::core::icon::{icon_style, render_icon, IconStyle, ICONS};
 use crawlspace::core::create::{Place, Plan, Setup, Step, System};
@@ -11,6 +11,7 @@ use crawlspace::core::pattern::Pattern;
 use crawlspace::core::accounts::{self, Account, All};
 use crawlspace::core::rights::{Level, Who};
 use crawlspace::core::machines::{keys_of, overview, shown, size, used, Dot, Host, Link, Machine, Part, Progress};
+use crawlspace::core::sheet::{Line, Sheet, Show};
 use crawlspace::core::ssh::KeyState;
 use crawlspace::net::create::Making;
 use std::collections::BTreeMap;
@@ -115,7 +116,7 @@ pub fn all_picked(mut each: impl Iterator<Item = bool>) -> bool {
     each.next().is_some_and(|first| first && each.all(|p| p))
 }
 
-fn host_row(h: &Host, p: Part, known: &impl Fn(&Host, &Machine) -> Known) -> HostRow {
+fn host_row(h: &Host, p: Part, known: &impl Fn(&Host, &Machine) -> Known, find: &str) -> HostRow {
     let machines = p.machines.iter().map(|m| {
         let (dot, text) = h.state(m);
         let row = MachineRow {
@@ -137,13 +138,16 @@ fn host_row(h: &Host, p: Part, known: &impl Fn(&Host, &Machine) -> Known) -> Hos
             system: m.guest.system.clone().unwrap_or_else(|| m.details()).into(),
             word: text.into(),
             word_state: dot as i32,
+            hidden: !is_found(find, &[&m.name, m.address().unwrap_or_default(), &m.vmid.to_string()]),
+            container: m.container,
             ..Default::default()
         };
         know(row, known(h, m))
     });
     let machines: Vec<MachineRow> = machines.collect();
     HostRow {
-        picked: all_picked(machines.iter().filter(|m| m.usable).map(|m| m.picked)),
+        picked: all_picked(machines.iter().filter(|m| m.usable && !m.hidden).map(|m| m.picked)),
+        found: machines.iter().filter(|m| !m.hidden).count() as i32,
         can_pick: machines.iter().any(|m| m.usable),
         id: h.id.as_str().into(),
         whole: h.whole().into(),
@@ -157,11 +161,78 @@ fn host_row(h: &Host, p: Part, known: &impl Fn(&Host, &Machine) -> Known) -> Hos
     }
 }
 
+/// Whether the user looks for this, by any part of its name.
+pub fn is_found(find: &str, names: &[&str]) -> bool {
+    let find = find.trim().to_lowercase();
+    find.is_empty() || names.iter().any(|n| n.to_lowercase().contains(&find))
+}
+
+fn sheet_line(l: &Line) -> SheetLine {
+    SheetLine {
+        show: l.show as i32,
+        key: l.key.as_str().into(),
+        icon: l.icon.into(),
+        title: l.title.as_str().into(),
+        sub: l.sub.as_str().into(),
+        bad: l.bad,
+        state: l.state,
+        state_text: l.state_text.as_str().into(),
+        action: l.action.as_str().into(),
+        question: l.question.as_str().into(),
+        yes: l.yes.as_str().into(),
+        primary: l.primary,
+        other: l.other.as_str().into(),
+        opens: l.opens,
+        off: l.off,
+        choices: strings(l.choices.iter()),
+        choice: l.choice as i32,
+        on: l.on,
+        text: l.text.as_str().into(),
+        meters: ModelRc::new(VecModel::from(l.meters.iter().map(|m| Meter { name: m.name.as_str().into(), text: m.text.as_str().into(), part: m.part, bad: m.bad }).collect::<Vec<_>>())),
+    }
+}
+
+/// Puts the lines into a list. What stays the same is not touched, as the user may be at it. The
+/// result is a list to set instead, if there was none.
+pub fn lines(old: &ModelRc<SheetLine>, now: &[Line]) -> Option<ModelRc<SheetLine>> {
+    // (lists inside a row are compared by where they are)
+    let keep = |was: &SheetLine, new: SheetLine| {
+        let choices = if was.choices.iter().eq(new.choices.iter()) { was.choices.clone() } else { new.choices.clone() };
+        let meters = renew(&was.meters, new.meters.iter().collect(), |a, b| a.name == b.name, |_, m| m).unwrap_or(was.meters.clone());
+        SheetLine { choices, meters, ..new }
+    };
+    // (wide enough for the widest buttons beside a state, and for the arrow that only some have)
+    let beside: Vec<&Line> = now.iter().filter(|l| l.show == Show::Row && !l.state_text.is_empty()).collect();
+    let wide = beside.iter().map(|l| [&l.action, &l.other].iter().filter(|t| !t.is_empty()).map(|t| 30 + 7 * t.len() as i32).sum::<i32>()).max().unwrap_or(0);
+    let arrow = beside.iter().any(|l| l.opens);
+    let row = |l: &Line| SheetLine { room: if l.state_text.is_empty() { 0.0 } else { (wide + if arrow && !l.opens { 24 } else { 0 }) as f32 }, ..sheet_line(l) };
+    renew(old, now.iter().map(row).collect(), |a, b| a.key == b.key && a.show == b.show, keep)
+}
+
+/// A page made of lines. `of`: the page that it was opened from.
+pub fn sheet(was: &SheetPage, s: &Sheet, of: &str) -> SheetPage {
+    SheetPage {
+        of: of.into(),
+        title: s.title.as_str().into(),
+        state: s.state,
+        state_text: s.state_text.as_str().into(),
+        tools: if was.tools.iter().eq(s.tools.iter().map(SharedString::from)) { was.tools.clone() } else { strings(s.tools.iter()) },
+        save: s.save.as_str().into(),
+        also: s.also.as_str().into(),
+        save_ready: s.save_ready,
+        dirty: s.dirty,
+        note: s.note.as_str().into(),
+        lines: lines(&was.lines, &s.lines).unwrap_or(was.lines.clone()),
+        ..was.clone()
+    }
+}
+
 pub fn machines(m: &Machines, hosts: &[Host], known: impl Fn(&Host, &Machine) -> Known) {
     let (dot, text) = overview(hosts);
     m.set_state(dot as i32);
     m.set_state_text(text.into());
-    let rows: Vec<HostRow> = shown(hosts).flat_map(|h| h.parts().into_iter().map(|p| host_row(h, p, &known)).collect::<Vec<_>>()).collect();
+    let find = m.get_find();
+    let rows: Vec<HostRow> = shown(hosts).flat_map(|h| h.parts().into_iter().map(|p| host_row(h, p, &known, &find)).collect::<Vec<_>>()).collect();
     let keep = |was: &HostRow, new: HostRow| HostRow { machines: renew(&was.machines, new.machines.iter().collect(), |a, b| a.vmid == b.vmid, |_, r| r).unwrap_or(was.machines.clone()), ..new };
     if let Some(all) = renew(&m.get_hosts(), rows, |a, b| a.whole == b.whole && a.name == b.name, keep) {
         m.set_hosts(all);
@@ -317,7 +388,7 @@ pub struct About {
 }
 
 /// A TrueNAS with its datasets.
-pub fn nas_row(address: &str, r: Option<&Reading>, problem: &str, busy: bool, about: impl Fn(&Reading, &Dataset) -> About) -> NasRow {
+pub fn nas_row(address: &str, r: Option<&Reading>, problem: &str, busy: bool, find: &str, about: impl Fn(&Reading, &Dataset) -> About) -> NasRow {
     let (dot, text) = match r {
         _ if !problem.is_empty() => (Dot::Problem, "Not connected"),
         _ if busy => (Dot::Busy, if r.is_some() { "Working…" } else { "Connecting…" }),
@@ -354,13 +425,14 @@ pub fn nas_row(address: &str, r: Option<&Reading>, problem: &str, busy: bool, ab
             (false, true) => (Dot::Good, "NFS"),
             _ => (Dot::Idle, "Not shared"),
         };
-        DatasetRow { id: d.id.as_str().into(), name: d.name().into(), details: parts.join(". ").into(), state: dot as i32, state_text: text.into(), locked, working: a.working, picked: a.picked }
+        DatasetRow { id: d.id.as_str().into(), name: d.name().into(), details: parts.join(". ").into(), state: dot as i32, state_text: text.into(), locked, working: a.working, picked: a.picked, hidden: !is_found(find, &[&d.id]) }
     };
     let datasets: Vec<DatasetRow> = r.map(|r| r.datasets.iter().map(|d| row(r, d)).collect()).unwrap_or_default();
-    let can = |d: &&DatasetRow| !busy && !d.locked && !d.working;
+    let can = |d: &&DatasetRow| !busy && !d.hidden && !d.locked && !d.working;
     NasRow {
         picked: all_picked(datasets.iter().filter(can).map(|d| d.picked)),
         can_pick: datasets.iter().any(|d| can(&d)),
+        can_open: r.is_some(),
         address: address.into(),
         details: r.map_or("TrueNAS".into(), |r| format!("TrueNAS {}{}", r.version, if r.datasets.is_empty() && r.copies.is_empty() { ". It has no dataset yet" } else { "" })).into(),
         state: dot as i32,

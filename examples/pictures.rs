@@ -95,7 +95,7 @@ fn copies(w: &MainWindow, name: &str) {
     match name {
         "shares-copies" => {
             let r = crawlspace::core::nas::Reading { datasets: vec![], copies: vec![one("archive", 1434, task("archive", Went::Bad, "Connection refused")), photos], ..crawlspace::core::nas::demo() };
-            let row = view::nas_row("truenas-2.home.arpa", Some(&r), "", false, |_, _| Default::default());
+            let row = view::nas_row("truenas-2.home.arpa", Some(&r), "", false, "", |_, _| Default::default());
             let first = g.get_rows().row_data(0).unwrap();
             g.set_rows(ModelRc::new(VecModel::from(vec![row, first])));
         }
@@ -117,6 +117,49 @@ fn copies(w: &MainWindow, name: &str) {
         }
         _ => {}
     }
+}
+
+/// The pages that are made of lines.
+fn sheets(w: &MainWindow, hosts: &[crawlspace::core::machines::Host], name: &str) {
+    use crawlspace::core::pages::{self, Kept, Node, OneApp, Overview};
+    use crawlspace::core::{apps, hardware::Wish, health, history, watch, weekly::Weekly};
+    let g = w.global::<Sheets>();
+    let m = &hosts[0].reading.machines[if hosts[0].reading.machines[0].name == "media-server" { 0 } else { 1 }];
+    let look = crawlspace::net::hardware::demo(m, "basement");
+    let drive = watch::Space { name: "/".into(), used: 41 << 30, total: 62 << 30 };
+    if name.starts_with("machine") {
+        g.set_live(view::lines(&g.get_live(), &pages::live(m, Some(&drive), 80).into_iter().collect::<Vec<_>>()).unwrap_or_default());
+        g.set_machine(view::lines(&g.get_machine(), &pages::machine_rows(Some(&look), false)).unwrap_or_default());
+    }
+    let nas = crawlspace::core::nas::Reading { version: "25.10.1".into(), ..crawlspace::core::nas::demo() };
+    let list = crawlspace::net::ubuntu::demo("alex@media-server", &Default::default()).apps.unwrap();
+    let photos = list.iter().find(|a| a.id == "photos-web").unwrap();
+    let wish = Wish { cpus: 6, memory: 8 << 10, ..Wish::of(&look.hardware) };
+    let weekly = Weekly { on: true, by_hand: vec!["alex@garage-pi".into()], done: [("alex@web".to_string(), crawlspace::core::weekly::Done { at: 1_798_500_000, text: "11 packages updated".into(), failed: false })].into(), ..Default::default() };
+    let (of, s) = match name {
+        "overview" => {
+            let place = || watch::Place::Connections;
+            let drive = watch::space(watch::Kind::Drive, "web", &watch::Space { name: "/".into(), used: 29 << 30, total: 32 << 30 }, &Default::default()).unwrap().at(place());
+            let items: Vec<_> = watch::health("truenas", &nas.health, &[], &Default::default()).into_iter().chain([drive]).chain(watch::apps("media-server", &list, &[], &Default::default())).map(|i| i.at(place())).collect();
+            let spaces = [("truenas.home.arpa".to_string(), "truenas".to_string(), nas.space.clone(), String::new())];
+            let s = pages::overview(&Overview { items: &items, busy: &[], certificates: &[("a".into(), "files".into()), ("b".into(), "desk".into())], updates: ("13 Updates on 2 Servers".into(), "3 of them for security. Checked 21:05".into(), true), old_shares: ("Old Shares".into(), "2 do not answer. Replace or remove them on all servers at once".into()), weekly: &weekly, hosts, nas: &spaces, history: &history::demo(chrono::Utc::now().timestamp()), limit: 80 });
+            return g.set_overview(view::sheet(&g.get_overview(), &s, ""));
+        }
+        "sheet-hardware" => ("media-server", pages::hardware(&look, "attic", 101, &wish, Some(5222 << 20), Some(&drive), true, None)),
+        "sheet-disk" => ("Hardware", pages::disk(&look, "scsi0", (2, 1), true, None)),
+        "sheet-number" => ("Hardware", pages::number(&look, 101, "110", Some(true), None)),
+        "sheet-host" => ("Hardware", pages::move_to(&look, "attic", (0, 0), None)),
+        "sheet-snapshots" => ("media-server", pages::kept(&Kept { look: &look, naming: Some("before-cleanup"), storage: 0, can_plan: true, busy: None })),
+        "sheet-app" => ("media-server", pages::app(&OneApp { app: photos, details: Some(&apps::demo_details(photos)), host: "media-server.home.arpa", shares: &[("/mnt/videos".into(), "truenas.home.arpa:/mnt/tank/videos".into(), true)], group: &[list.iter().find(|a| a.id == "photos-database").unwrap()], follow: false, copied: false, busy: None })),
+        "sheet-truenas" => ("Shares", pages::nas("truenas.home.arpa", &nas, &[("sda", 34), ("sdb", 35), ("sdc", 34), ("sdd", 41)].into_iter().map(|(n, t)| (n.to_string(), t)).collect(), 80, true, &[])),
+        "sheet-older" => ("photos", pages::older(678 << 30, 38 << 30, Some(&health::demo_versions("tank/photos")), true, 30, false)),
+        "sheet-weekly" => ("Overview", pages::weekly(&weekly, &[("alex@web".into(), "web".into(), true), ("alex@garage-pi".into(), "garage-pi".into(), false)], true, "The next time is Sunday at 04:00")),
+        "sheet-history" => ("Overview", pages::history(&history::demo(chrono::Utc::now().timestamp()))),
+        "sheet-node" => ("Overview", pages::node(&Node { name: "attic", packages: Some(Ok(vec!["pve-manager 9.1.4".into(), "qemu-server 9.1.2".into()])), restart: true, log: &[], busy: None })),
+        _ => return,
+    };
+    g.set_now(view::sheet(&g.get_now(), &s, of));
+    g.set_open(true);
 }
 
 /// What the list says of the made-up machines.
@@ -155,7 +198,7 @@ fn servers(w: &MainWindow, name: &str) {
         SourceRow { id: "1".into(), site: "download.docker.com/linux/ubuntu".into(), about: "noble. Its updates come with the others".into(), state: 0, state_text: "On".into(), on: true },
         SourceRow { id: "2".into(), site: "packages.example.com/apt".into(), about: "noble. The upgrade turned it off, and it could not be turned on for this release yet. Each check tries again".into(), state: 1, state_text: "Off".into(), on: false },
     ];
-    let app = |container, name: &str, about: &str, state, text: &str| AppRow { id: name.into(), container, name: name.into(), about: about.into(), state, state_text: text.into(), first: if state == 3 { "Start" } else { "Restart" }.into(), second: if state == 3 { "" } else { "Stop" }.into() };
+    let app = |container, name: &str, about: &str, state, text: &str| AppRow { id: name.into(), container, name: name.into(), about: about.into(), state, state_text: text.into(), first: if state == 3 { "Start" } else { "Restart" }.into(), second: if state == 3 { "" } else { "Stop" }.into(), web: name == "photos-web" || name == "jellyfin" };
     let apps = vec![
         app(false, "jellyfin", "Jellyfin Media Server", 0, "Running"),
         app(true, "photos-database", "Container of postgres:17. Part of photos", 0, "Running"),
@@ -294,7 +337,7 @@ fn about(d: &crawlspace::core::nas::Dataset, selecting: bool) -> view::About {
 fn truenas(g: &Shares, name: &str) {
     use crawlspace::core::nas::{changes, demo, Wish};
     let r = demo();
-    let row = view::nas_row("truenas.home.arpa", Some(&r), "", false, |_, d| about(d, name == "shares-select"));
+    let row = view::nas_row("truenas.home.arpa", Some(&r), "", false, "", |_, d| about(d, name == "shares-select"));
     view::nas(g, vec![NasRow { ssh: "Set Up SSH".into(), ..row }]);
     let d = &r.datasets[2];
     let w = Wish { smb: true, nfs: true, writers: vec!["media-server.home.arpa".into()], owner: Some(("media".into(), "media".into())), ..Default::default() };
@@ -557,6 +600,19 @@ fn main() {
             ("people-clash", 8, &hosts, "", 0, 1040, 760),
             ("people-group", 8, &hosts, "", 0, 1040, 600),
             ("people-numbers", 8, &hosts, "", 0, 1040, 760),
+            ("overview", 10, &hosts, "", 0, 1040, 1300),
+            ("sheet-hardware", 0, &hosts, "", 0, 1040, 900),
+            ("sheet-disk", 0, &hosts, "", 0, 1040, 600),
+            ("sheet-number", 0, &hosts, "", 0, 1040, 600),
+            ("sheet-host", 0, &hosts, "", 0, 1040, 600),
+            ("sheet-snapshots", 0, &hosts, "", 0, 1040, 900),
+            ("sheet-app", 0, &hosts, "", 0, 1040, 900),
+            ("sheet-truenas", 7, &hosts, "", 0, 1040, 1100),
+            ("sheet-older", 7, &hosts, "", 0, 1040, 760),
+            ("sheet-weekly", 10, &hosts, "", 0, 1040, 760),
+            ("sheet-history", 10, &hosts, "", 0, 1040, 600),
+            ("sheet-node", 10, &hosts, "", 0, 1040, 600),
+            ("sheet-small", 0, &hosts, "", 0, 780, 600),
             ("updates", 9, &hosts, "", 0, 1040, 760),
             ("new-machine", 0, &hosts, "", 0, 1040, 1650),
             ("new-machine-small", 0, &hosts, "", 0, 780, 600),
@@ -639,6 +695,9 @@ fn main() {
             w.set_packages("curl htop".into());
             w.set_security_updates(true);
             w.set_page(page);
+            if !hosts.is_empty() {
+                sheets(&w, hosts, if name == "sheet-small" { "sheet-hardware" } else { name });
+            }
             view::first_ips(&w, hosts, &[("attic/pve".to_string(), [192, 168, 1, 11].into()), ("basement/pve".to_string(), [192, 168, 1, 100].into())].into(), |_| false);
             w.set_opened(opened.into());
             let g = w.global::<Machines>();
@@ -689,7 +748,7 @@ fn main() {
                 let mut pools = view::pools("truenas", &r.space, "", &Default::default());
                 pools.extend(view::pools("truenas-2", &[crawlspace::core::watch::Space { name: "tank".into(), used: 3110 << 30, total: 3725 << 30 }], "", &Default::default()));
                 g.set_pools(ModelRc::new(VecModel::from(pools)));
-                g.set_warnings(ModelRc::new(VecModel::from(vec![WarnRow { title: "web Has a Drive That Is 90% Full".into(), text: "At /, 3 GB of 32 GB are free. Delete files there, or give the machine a larger disk in Proxmox.".into() }])));
+                g.set_warnings(ModelRc::new(VecModel::from(vec![WarnRow { title: "web Has a Drive That Is 90% Full".into(), text: "At /, 3 GB of 32 GB are free. Delete files there, or give the machine a larger disk in Proxmox.".into(), key: "x".into(), opens: true }])));
             }
             w.show().unwrap();
             shot.take(w.window(), 384, 560, dark, name);

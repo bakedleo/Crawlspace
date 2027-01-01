@@ -1,5 +1,5 @@
 // The Windows 11 Settings look shared with Porchlight: colors, cards and menu entries.
-import { Button, CheckBox, ComboBox, ScrollView, Switch } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, LineEdit, ScrollView, Switch } from "std-widgets.slint";
 export global Look {
     // the settings window width, so cards can size their control column without a layout loop
     in-out property <length> window-width: 980px;
@@ -170,6 +170,7 @@ export global Ic {
     out property <string> max: "\u{E922}"; out property <string> min: "\u{E921}"; out property <string> resize: "\u{E740}";
     out property <string> tag: "\u{E8EC}"; out property <string> link: "\u{E71B}"; out property <string> lock: "\u{E72E}"; out property <string> wrench: "\u{E90F}";
     out property <string> check: "\u{E73E}"; out property <string> back: "\u{E72B}"; out property <string> next: "\u{E76C}"; out property <string> bin: "\u{E74D}"; out property <string> people: "\u{E716}";
+    out property <string> home: "\u{E80F}"; out property <string> warning: "\u{E7BA}"; out property <string> chip: "\u{E950}"; out property <string> clock: "\u{E823}"; out property <string> file: "\u{E8A5}";
     // the symbol for a kind of WhoRow
     public pure function kind(kind: int) -> string { return kind == 0 ? root.person : kind == 1 ? root.people : kind == 2 ? root.server : root.storage; }
 }
@@ -304,6 +305,8 @@ export component AskRow inherits RowCard {
     in property <string> yes: root.action;
     in property <string> label: root.action + " " + root.name;
     in property <bool> ready: true;
+    // it is the main button of the page
+    in property <bool> first;
     // a second button, that never asks
     in property <string> other;
     property <bool> asking;
@@ -314,7 +317,7 @@ export component AskRow inherits RowCard {
     if root.action != "": Mid { Button {
         text: root.asking ? root.yes : root.action;
         accessible-label: root.asking ? root.yes : root.label;
-        primary: root.asking;
+        primary: root.asking || root.first;
         enabled: root.ready;
         clicked => {
             if (root.question != "" && !root.asking) {
@@ -344,6 +347,41 @@ export component Follow inherits Mid {
     changed on => { s.checked = root.on; }
     init => { s.checked = root.on; }
     s := Switch { accessible-label: root.label; enabled: root.enabled; toggled => { root.switched(self.checked); } }
+}
+
+// Something goes for good: its name has to be typed first.
+export component TypeCard inherits Card {
+    in property <string> icon: Ic.bin;
+    in property <string> title;
+    in property <string> text;
+    // "" until it may be done
+    in property <string> name;
+    in-out property <string> confirm;
+    callback done();
+    callback cancel();
+    VerticalLayout {
+        padding: 14px;
+        padding-left: 18px;
+        padding-right: 18px;
+        spacing: 10px;
+        HorizontalLayout {
+            spacing: 14px;
+            Mid { Icon { text: root.icon; width: 20px; font-size: 18px; } }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 2px;
+                Text { text: root.title; font-size: 14px; color: Look.text; }
+                Text { text: root.text; font-size: 12px; color: Look.text-dim; wrap: word-wrap; }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            if root.name != "": LineEdit { width: 240px; accessible-label: "Name to Confirm"; placeholder-text: root.name; edited(t) => { root.confirm = t; } }
+            if root.name != "": Button { text: "Delete"; accessible-label: "Delete for Good"; primary: true; enabled: root.confirm == root.name; clicked => { root.confirm = ""; root.done(); } }
+            Button { text: "Cancel"; clicked => { root.confirm = ""; root.cancel(); } }
+        }
+    }
 }
 
 // What a list shows while it has nothing.
@@ -406,6 +444,10 @@ export component Page inherits VerticalLayout {
     in property <bool> dirty;
     // the page that it was opened from has: Back keeps that, and only the menu asks
     in property <bool> held;
+    // a field beside the title that finds something in the list
+    in property <bool> finds;
+    in-out property <string> find;
+    callback found();
     // buttons beside the title
     in property <[string]> tools;
     // while things are picked in the list: how many, and what can be done with them
@@ -442,6 +484,7 @@ export component Page inherits VerticalLayout {
         if root.of != "" && Look.window-width >= 900px: Mid { Icon { text: Ic.next; font-size: 14px; color: Look.text-dim; } }
         Text { text: root.title; font-size: 28px; font-weight: 600; color: Look.text; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; accessible-role: text; accessible-label: root.title; }
         if root.state-text != "": HorizontalLayout { horizontal-stretch: 0; padding-right: 18px; State { state: root.state; text: root.state-text; } }
+        if root.finds: Mid { LineEdit { width: Look.window-width < 900px ? 150px : 200px; placeholder-text: "Search"; accessible-label: "Search"; text <=> root.find; edited => { root.found(); } } }
         HorizontalLayout { horizontal-stretch: 0; spacing: 8px; for t in root.tools: Mid { Button { text: t; clicked => { root.tool(t); } } } }
     }
     sv := ScrollView {

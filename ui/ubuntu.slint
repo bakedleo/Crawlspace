@@ -1,7 +1,7 @@
 // What an Ubuntu server has on the page of its machine: its updates and its shares. And the setup
 // that all of them get.
 import { Button, ComboBox, LineEdit, Switch } from "std-widgets.slint";
-import { Look, Ic, Page, Gap, Mid, Hint, SectionTitle, SettingCard, RowCard, AskRow, EndCard, EmptyCard, Heading } from "shared.slint";
+import { Look, Nav, Ic, Page, Gap, Mid, Hint, SectionTitle, SettingCard, RowCard, AskRow, EndCard, EmptyCard, Heading } from "shared.slint";
 import { AppRow, AppList } from "apps.slint";
 
 // question: asked before it is removed
@@ -44,6 +44,8 @@ export global Servers {
     in property <ServerRow> now;
     in property <bool> known;
     // the updates of all of them: the card above the machines, or ""
+    // and how the weekly updates are set
+    in property <string> weekly;
     in property <string> summary;
     in property <string> about-summary;
     in-out property <string> nas;
@@ -189,7 +191,7 @@ export component UbuntuPart inherits VerticalLayout {
 
 // The old shares of all servers, and what becomes of each.
 export component OldShares inherits Page {
-    of: "Machines";
+    of: Nav.page == 10 ? "Overview" : "Machines";
     title: "Old Shares";
     back => { Servers.opened = ""; }
     save: Servers.moving ? "Working…" : Servers.old-force ? "Apply by Force" : "Apply";

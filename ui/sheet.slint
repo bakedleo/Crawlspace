@@ -1,0 +1,190 @@
+// Pages that are only lines: core/pages.rs says what is on them, and this draws it. A click goes
+// back with the key of its line.
+import { Button, ComboBox, LineEdit } from "std-widgets.slint";
+import { Look, Icon, Ic, Page, Gap, Mid, State, Card, Hint, SettingCard, RowCard, AskRow, Heading, Follow } from "shared.slint";
+
+export struct Meter { name: string, text: string, part: float, bad: bool }
+// show: 0 a row, 1 a heading, 2 a choice, 3 a switch, 4 a text, 5 meters, 6 a hint, 7 a log, 8 a gap
+export struct SheetLine {
+    show: int, key: string, icon: string, title: string, sub: string, bad: bool, state: int, state-text: string,
+    // question: asked before the button does it, and then it says `yes`
+    action: string, question: string, yes: string, primary: bool, other: string, opens: bool, off: bool,
+    choices: [string], choice: int, on: bool, text: string, meters: [Meter],
+    // the room for its buttons, so that the states of a page are below each other
+    room: length,
+}
+export struct SheetPage {
+    of: string, title: string, state: int, state-text: string, tools: [string],
+    save: string, also: string, save-ready: bool, dirty: bool, note: string, message: string, notice: string, notice-bad: bool,
+    lines: [SheetLine],
+}
+
+export global Sheets {
+    // a page is open above the one of the menu. number: another one for each page that opens
+    in property <bool> open;
+    in property <int> number;
+    in property <SheetPage> now;
+    in property <SheetPage> overview;
+    // on the page of a machine: how much it uses now, and its rows under More
+    in property <[SheetLine]> live;
+    in property <[SheetLine]> machine;
+    // the key of a line, and the word on its button
+    callback act(string, string);
+    callback opened(string);
+    callback picked(string, int);
+    callback switched(string, bool);
+    callback typed(string, string);
+    callback tool(string);
+    callback save(bool);
+    callback back();
+    callback close-notice();
+    // every page closes, as the user goes somewhere else
+    callback close();
+}
+
+// How much of something is used.
+component Bar inherits VerticalLayout {
+    in property <Meter> m;
+    horizontal-stretch: 1;
+    preferred-width: 0px;
+    min-width: 0px;
+    alignment: center;
+    spacing: 5px;
+    accessible-role: text;
+    accessible-label: root.m.name + ", " + root.m.text;
+    HorizontalLayout {
+        spacing: 6px;
+        Text { text: root.m.name; font-size: 12px; color: Look.text; horizontal-stretch: 1; overflow: elide; }
+        Text { text: root.m.text; font-size: 12px; color: root.m.bad ? Look.bad : Look.text-dim; }
+    }
+    Rectangle {
+        height: 4px;
+        border-radius: 2px;
+        background: Look.line;
+        Rectangle { x: 0; width: parent.width * clamp(root.m.part, 0, 1); height: 4px; border-radius: 2px; background: root.m.bad ? Look.bad : Look.accent; }
+    }
+}
+
+component MeterCard inherits Card {
+    in property <SheetLine> l;
+    callback open();
+    property <bool> focused;
+    min-height: 62px;
+    background: ta.enabled && ta.has-hover ? Look.card-hover : Look.card;
+    border-width: root.focused ? 2px : 1px;
+    border-color: root.focused ? Look.text : Look.card-border;
+    if root.l.opens: fs := FocusScope {
+        focus-on-click: false;
+        accessible-role: button;
+        accessible-label: "Open " + root.l.title;
+        accessible-action-default => { root.open(); }
+        changed has-focus => { root.focused = self.has-focus; }
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") { root.open(); return accept; }
+            return reject;
+        }
+    }
+    ta := TouchArea { enabled: root.l.opens; clicked => { root.open(); } }
+    HorizontalLayout {
+        padding-left: 18px;
+        padding-right: root.l.opens ? 14px : 18px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 16px;
+        Mid { Icon { text: root.l.icon; width: 20px; font-size: 18px; } }
+        if root.l.title != "": Mid { Text { text: root.l.title; width: 110px; font-size: 14px; color: Look.text; overflow: elide; } }
+        HorizontalLayout { horizontal-stretch: 1; spacing: 28px; for m in root.l.meters: Bar { m: m; } }
+        if root.l.opens: Mid { Icon { text: Ic.next; font-size: 12px; color: Look.text-dim; } }
+    }
+}
+
+// (the text is only set from outside: what the user types is theirs)
+component Field inherits Mid {
+    in property <string> text;
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback edited(string);
+    changed text => { if (e.text != root.text) { e.text = root.text; } }
+    init => { e.text = root.text; }
+    e := LineEdit { accessible-label: root.label; enabled: root.enabled; edited(t) => { root.edited(t); } }
+}
+
+component Pick inherits Mid {
+    in property <[string]> model;
+    in property <int> index;
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback picked(int);
+    changed index => { c.current-index = root.index; }
+    init => { c.current-index = root.index; }
+    c := ComboBox { accessible-label: root.label; enabled: root.enabled; model: root.model; selected => { root.picked(self.current-index); } }
+}
+
+component LineView inherits VerticalLayout {
+    in property <SheetLine> l;
+    if root.l.show == 0: AskRow {
+        icon: root.l.icon;
+        name: root.l.title;
+        about: root.l.sub;
+        bad: root.l.bad;
+        state: root.l.state;
+        state-text: root.l.state-text;
+        action: root.l.action;
+        question: root.l.question;
+        yes: root.l.yes != "" ? root.l.yes : root.l.action;
+        first: root.l.primary;
+        other: root.l.other;
+        opens: root.l.opens;
+        ready: !root.l.off;
+        buttons: root.l.room;
+        act => { Sheets.act(root.l.key, root.l.action); }
+        other-act => { Sheets.act(root.l.key, root.l.other); }
+        open => { Sheets.opened(root.l.key); }
+    }
+    if root.l.show == 1: Heading {
+        text: root.l.title;
+        hint: root.l.sub;
+        add: root.l.action;
+        label: root.l.action + " " + root.l.title;
+        ready: !root.l.off;
+        act => { Sheets.act(root.l.key, root.l.action); }
+        if root.l.other != "": Mid { Button { text: root.l.other; accessible-label: root.l.other + " " + root.l.title; clicked => { Sheets.act(root.l.key, root.l.other); } } }
+    }
+    if root.l.show == 2: SettingCard { icon: root.l.icon; title: root.l.title; description: root.l.sub; control-width: 260px; fill: true; Pick { label: root.l.title; enabled: !root.l.off; model: root.l.choices; index: root.l.choice; picked(i) => { Sheets.picked(root.l.key, i); } } }
+    if root.l.show == 3: SettingCard { icon: root.l.icon; title: root.l.title; description: root.l.sub; control-width: 80px; Follow { label: root.l.title; enabled: !root.l.off; on: root.l.on; switched(on) => { Sheets.switched(root.l.key, on); } } }
+    if root.l.show == 4: SettingCard { icon: root.l.icon; title: root.l.title; description: root.l.sub; control-width: 260px; fill: true; Field { label: root.l.title; enabled: !root.l.off; text: root.l.text; edited(t) => { Sheets.typed(root.l.key, t); } } }
+    if root.l.show == 5: MeterCard { l: root.l; open => { Sheets.opened(root.l.key); } }
+    if root.l.show == 6: Hint { text: root.l.sub; }
+    if root.l.show == 7: Card { VerticalLayout { padding: 18px; padding-top: 14px; padding-bottom: 14px; Text { text: root.l.text; font-family: "Consolas"; font-size: 12px; color: Look.text-dim; wrap: word-wrap; } } }
+    if root.l.show == 8: Gap { }
+}
+
+export component Lines inherits VerticalLayout {
+    in property <[SheetLine]> lines;
+    spacing: 6px;
+    for l in root.lines: LineView { l: l; }
+}
+
+export component SheetView inherits Page {
+    in property <SheetPage> s;
+    of: root.s.of;
+    title: root.s.title;
+    state: root.s.state;
+    state-text: root.s.state-text;
+    tools: root.s.tools;
+    save: root.s.save;
+    save-ready: root.s.save-ready;
+    also: root.s.also;
+    also-ready: root.s.save-ready;
+    dirty: root.s.dirty;
+    note: root.s.note;
+    message: root.s.message;
+    notice: root.s.notice;
+    notice-bad: root.s.notice-bad;
+    close-notice => { Sheets.close-notice(); }
+    tool(t) => { Sheets.tool(t); }
+    saved => { Sheets.save(true); }
+    also-clicked => { Sheets.save(false); }
+    back => { Sheets.back(); }
+    Lines { lines: root.s.lines; }
+}

@@ -1,5 +1,5 @@
 // The General page: the start with Windows, and how machines are named.
-import { LineEdit, Switch } from "std-widgets.slint";
+import { Button, LineEdit, Switch } from "std-widgets.slint";
 import { WarnSettings } from "watch.slint";
 import { Look, Ic, Page, Gap, Hint, SectionTitle, SettingCard } from "shared.slint";
 
@@ -18,6 +18,10 @@ export component GeneralPage inherits Page {
     in property <[FirstIp]> hosts;
     callback first-ip(string, string);
     in property <string> ip-message;
+    in property <string> file-message;
+    in property <bool> file-bad;
+    callback save-file();
+    callback load-file();
     title: "General";
     SettingCard { icon: Ic.power; title: "Start with Windows"; description: "Crawlspace waits in the notification area"; control-width: 120px; Switch { accessible-label: "Start with Windows"; checked <=> root.autostart; toggled => { root.set-autostart(root.autostart); } } }
     WarnSettings { }
@@ -32,4 +36,9 @@ export component GeneralPage inherits Page {
     if root.hosts.length > 0: Hint { text: "For networks where you reserve an address before a machine gets its DNS name. Crawlspace suggests the first free one from here up, until the start of the next host. It starts right after the address of the host itself, unless you type another. Empty means no suggestion."; }
     for h in root.hosts: SettingCard { icon: Ic.link; title: h.title; description: "First IP address"; fill: true; LineEdit { accessible-label: "First IP Address of " + h.title; placeholder-text: "Not set"; text: h.start; edited(t) => { root.first-ip(h.key, t); } } }
     if root.ip-message != "": Text { text: root.ip-message; color: Look.bad; wrap: word-wrap; }
+    Gap { }
+    SectionTitle { text: "Settings File"; }
+    SettingCard { icon: Ic.file; title: "Save to a File"; description: "Everything that is set here, for another PC or to keep. Tokens, passwords and keys are left out"; control-width: 120px; Button { text: "Save"; accessible-label: "Save the Settings to a File"; clicked => { root.save-file(); } } }
+    SettingCard { icon: Ic.file; title: "Load a File"; description: "Replaces the settings of this PC. Connections that are on this PC already keep their tokens"; control-width: 120px; Button { text: "Load"; accessible-label: "Load the Settings from a File"; clicked => { root.load-file(); } } }
+    if root.file-message != "": Text { text: root.file-message; color: root.file-bad ? Look.bad : Look.text; font-size: 12px; wrap: word-wrap; }
 }

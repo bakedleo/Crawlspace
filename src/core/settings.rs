@@ -305,7 +305,7 @@ pub fn split_token(pasted: &str) -> Result<(String, String), &'static str> {
 /// What the token may do, by what the app does with it. All of it is asked for at once, also for
 /// what comes later. Not in it: users, rights, the settings of hosts and storages, and running
 /// anything inside a machine.
-const RIGHTS: [(&str, &str); 4] = [
+const RIGHTS: [(&str, &str); 6] = [
     ("see your machines", "VM.Audit VM.GuestAgent.Audit Sys.Audit Datastore.Audit"),
     ("start and stop machines", "VM.PowerMgmt"),
     (
@@ -314,6 +314,8 @@ const RIGHTS: [(&str, &str); 4] = [
          VM.Config.Cloudinit Datastore.AllocateSpace Datastore.AllocateTemplate Sys.AccessNetwork SDN.Use",
     ),
     ("take snapshots", "VM.Snapshot VM.Snapshot.Rollback"),
+    ("back up machines", "VM.Backup"),
+    ("move machines to another host", "VM.Migrate"),
 ];
 
 /// What the app can't do with a token that has only these rights.
@@ -321,20 +323,44 @@ pub fn lacking(rights: &[String]) -> Vec<&'static str> {
     RIGHTS.iter().filter(|(_, all)| all.split_whitespace().any(|r| !rights.iter().any(|x| x == r))).map(|(what, _)| *what).collect()
 }
 
-/// The one thing that Proxmox lets only root do. The app's key for the Proxmox server starts this
-/// script, whatever it asks for, and the script takes nothing but this one request.
+/// The few things that Proxmox lets only root do: which processors a machine runs on, the nightly
+/// backup of a machine, and the updates of the host itself. The app's key for the Proxmox server
+/// starts this script, whatever it asks for, and the script takes nothing but these requests.
 /// It is kept in /etc/pve, which all hosts of a cluster share, as they share the keys of root and
 /// the tokens: running the command on one host is enough.
 /// (No single quotes in it: the command puts each line in a pair.)
 const AFFINITY_SCRIPT: &str = r#"#!/bin/bash
-# Made by Crawlspace. Sets which processors a machine runs on, and nothing else.
-[[ "$SSH_ORIGINAL_COMMAND" =~ ^affinity\ ([1-9][0-9]{2,8})\ ([0-9][0-9,-]{0,199}|all)$ ]] || { echo "not allowed" >&2; exit 2; }
-id=${BASH_REMATCH[1]}; cpus=${BASH_REMATCH[2]}
-f=$(echo /etc/pve/nodes/*/qemu-server/$id.conf)
-[ -f "$f" ] || { echo "no machine $id" >&2; exit 3; }
-node=${f#/etc/pve/nodes/}
-set -- --affinity "$cpus"; [ "$cpus" = all ] && set -- --delete affinity
-exec pvesh set "/nodes/${node%%/*}/qemu/$id/config" "$@""#;
+# Made by Crawlspace. Sets on which processors a machine runs, sets up its nightly backup, and
+# installs the updates of this host. Nothing else.
+export LC_ALL=C DEBIAN_FRONTEND=noninteractive
+ask=$SSH_ORIGINAL_COMMAND
+no() { echo "$2" >&2; exit "$1"; }
+machine() { f=$(echo /etc/pve/nodes/*/qemu-server/$id.conf); [ -f "$f" ] || no 3 "no machine $id"; node=${f#/etc/pve/nodes/}; node=${node%%/*}; }
+if [[ "$ask" =~ ^affinity\ ([1-9][0-9]{2,8})\ ([0-9][0-9,-]{0,199}|all)$ ]]; then
+  id=${BASH_REMATCH[1]}; cpus=${BASH_REMATCH[2]}
+  machine
+  set -- --affinity "$cpus"; [ "$cpus" = all ] && set -- --delete affinity
+  exec pvesh set "/nodes/$node/qemu/$id/config" "$@"
+elif [[ "$ask" =~ ^backup\ ([1-9][0-9]{2,8})\ off$ ]]; then
+  exec pvesh delete "/cluster/backup/crawlspace-${BASH_REMATCH[1]}"
+elif [[ "$ask" =~ ^backup\ ([1-9][0-9]{2,8})\ on\ ([A-Za-z][A-Za-z0-9_.-]{0,99})$ ]]; then
+  id=${BASH_REMATCH[1]}; store=${BASH_REMATCH[2]}
+  machine
+  pvesh get "/cluster/backup/crawlspace-$id" >/dev/null 2>&1 && pvesh delete "/cluster/backup/crawlspace-$id"
+  exec pvesh create /cluster/backup --id "crawlspace-$id" --vmid "$id" --storage "$store" --schedule 03:00 --mode snapshot --compress zstd --prune-backups keep-daily=30 --enabled 1 --comment "Made by Crawlspace"
+elif [ "$ask" = version ]; then
+  echo crawlspace=2 >&2
+elif [ "$ask" = updates ]; then
+  apt-get update -q >/dev/null 2>&1
+  apt-get -s dist-upgrade 2>/dev/null | sed -nE "s/^Inst ([^ ]+) .*\(([^ ]+) .*/new=\1 \2/p"
+  last=$(ls /boot/vmlinuz-* 2>/dev/null | sed "s/.*vmlinuz-//" | sort -V | tail -n 1)
+  [ -n "$last" ] && [ "$last" != "$(uname -r)" ] && echo restart=1
+  echo updates=1
+elif [ "$ask" = upgrade ]; then
+  exec systemd-run --quiet --collect --wait --pipe --unit=crawlspace-upgrade -E DEBIAN_FRONTEND=noninteractive -E LC_ALL=C apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=300 dist-upgrade </dev/null
+else
+  no 2 "not allowed"
+fi"#;
 
 /// The command for the Proxmox shell. It makes (or updates) a role and a user, lets `key` (one
 /// line of a public key) set processor affinity, and with a `suffix` it makes
@@ -398,8 +424,8 @@ mod tests {
     fn command_shows_the_token_as_one_line() {
         let c = proxmox_command(Some("1a2b"), "ssh-ed25519 AAAAkey crawlspace\n");
         assert!(c.contains("app-1a2b --privsep 0"));
-        assert!(c.contains("--privs \"VM.Audit,VM.GuestAgent.Audit,") && c.contains(",SDN.Use,VM.Snapshot,VM.Snapshot.Rollback\""), "{c}");
-        assert_eq!(lacking(&["VM.Audit", "VM.GuestAgent.Audit", "Sys.Audit", "Datastore.Audit", "VM.PowerMgmt", "VM.Snapshot"].map(String::from)), ["create machines", "take snapshots"]);
+        assert!(c.contains("--privs \"VM.Audit,VM.GuestAgent.Audit,") && c.contains(",SDN.Use,VM.Snapshot,VM.Snapshot.Rollback,VM.Backup,VM.Migrate\""), "{c}");
+        assert_eq!(lacking(&["VM.Audit", "VM.GuestAgent.Audit", "Sys.Audit", "Datastore.Audit", "VM.PowerMgmt", "VM.Snapshot"].map(String::from)), ["create machines", "take snapshots", "back up machines", "move machines to another host"]);
         assert!(c.ends_with(r"print qq(\n), $t->{q(full-tokenid)}, q(=), $t->{value}, qq(\n\n)'"), "{c}");
         assert!(!c.contains('\n'));
         let again = proxmox_command(None, "ssh-ed25519 AAAAkey crawlspace\n");
@@ -418,7 +444,7 @@ mod tests {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
         }
         std::fs::write(dir.join("etc/pve/nodes/pve2/qemu-server/104.conf"), "").unwrap();
-        for name in ["pveum", "pvesh"] {
+        for name in ["pveum", "pvesh", "systemd-run", "apt-get"] {
             let f = dir.join("bin").join(name);
             std::fs::write(&f, format!("#!/bin/bash\necho {name} \"$@\" >> {d}/calls\n")).unwrap();
             std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -440,7 +466,14 @@ mod tests {
         assert_eq!(ask("affinity 104 0,4-7"), ok("--affinity 0,4-7"));
         assert_eq!(ask("affinity 104 all"), ok("--delete affinity"));
         assert_eq!(ask("affinity 999 1"), (3, String::new()));
-        for bad in ["", "reboot", "affinity 104 1; reboot", "affinity 104 $(reboot)", "affinity 104 1\nreboot", "affinity ../1 1", " affinity 104 1"] {
+        assert_eq!(ask("backup 104 off").1, "pvesh delete /cluster/backup/crawlspace-104\n");
+        let on = ask("backup 104 on backup-server");
+        assert!(on.0 == 0 && on.1.ends_with("pvesh create /cluster/backup --id crawlspace-104 --vmid 104 --storage backup-server --schedule 03:00 --mode snapshot --compress zstd --prune-backups keep-daily=30 --enabled 1 --comment Made by Crawlspace\n"), "{on:?}");
+        assert_eq!(ask("backup 999 on x"), (3, String::new()));
+        assert_eq!(ask("version"), (0, String::new()));
+        assert_eq!(ask("updates").1, "apt-get update -q\napt-get -s dist-upgrade\n");
+        assert!(ask("upgrade").1.ends_with("DPkg::Lock::Timeout=300 dist-upgrade\n"));
+        for bad in ["backup 104 on x --all 1", "backup 104 on -x", "backup 104", "upgrade now", "updates;reboot", "version\nreboot", "", "reboot", "affinity 104 1; reboot", "affinity 104 $(reboot)", "affinity 104 1\nreboot", "affinity ../1 1", " affinity 104 1"] {
             assert_eq!(ask(bad), (2, String::new()), "{bad}");
         }
         std::fs::remove_dir_all(dir).unwrap();

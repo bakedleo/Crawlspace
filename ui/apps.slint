@@ -3,12 +3,15 @@ import { Button } from "std-widgets.slint";
 import { Ic, Gap, Mid, AskRow, EmptyCard, Heading } from "shared.slint";
 
 // first, second: what its buttons do, "Start", "Restart", "Stop" or ""
-export struct AppRow { id: string, container: bool, name: string, about: string, state: int, state-text: string, first: string, second: string }
+export struct AppRow { id: string, container: bool, name: string, about: string, state: int, state-text: string, first: string, second: string, web: bool }
 
 export global Apps {
     // the server, whether it is a container, its id, and what a button said
     callback act(string, int, bool, string, string);
     callback look(string, int);
+    // its page, and its web page
+    callback open(string, int, bool, string);
+    callback web(string, int, bool, string);
 }
 
 export component AppList inherits VerticalLayout {
@@ -29,11 +32,14 @@ export component AppList inherits VerticalLayout {
         about: a.about;
         state: a.state;
         state-text: a.state-text;
-        buttons: 176px;
+        buttons: 236px;
+        opens: true;
+        open => { Apps.open(root.host, root.vmid, a.container, a.id); }
         action: a.first;
         ready: root.ready;
         act => { Apps.act(root.host, root.vmid, a.container, a.id, a.first); }
         other: a.second;
         other-act => { Apps.act(root.host, root.vmid, a.container, a.id, a.second); }
+        if a.web: Mid { Button { text: "Open"; accessible-label: "Open the Web Page of " + a.name; clicked => { Apps.web(root.host, root.vmid, a.container, a.id); } } }
     }
 }

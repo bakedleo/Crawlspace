@@ -119,10 +119,39 @@ pub fn run_args(target: &str, command: &str) -> Vec<String> {
 /// The arguments for ssh.exe that let a machine run only on some processors. `key` is the key
 /// that may do this on the Proxmox server and nothing else (settings::proxmox_command).
 pub fn affinity_args(address: &str, key: &str, vmid: u32, cpus: &str) -> Option<Vec<String>> {
+    root_args(address, key, &format!("affinity {vmid} {cpus}"))
+}
+
+/// The same key with another request to its script: "version", "updates" and so on.
+pub fn root_args(address: &str, key: &str, ask: &str) -> Option<Vec<String>> {
     let host = address.split(':').next().unwrap_or_default();
     let mut a: Vec<String> = ["-i", key, "-o", "IdentitiesOnly=yes"].map(String::from).to_vec();
-    a.extend(run_args(&target("root", host)?, &format!("affinity {vmid} {cpus}")));
+    a.extend(run_args(&target("root", host)?, ask));
     Some(a)
+}
+
+/// What a Proxmox server lets the app do as root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Root {
+    /// The key is not there, or without its script.
+    Nothing,
+    /// Only processors, from the command of an earlier version of Crawlspace.
+    Processors,
+    /// Nightly backups and its own updates, too.
+    All,
+}
+
+/// What the answer to "version" means. None: nobody knows, such as when SSH does not answer.
+pub fn root_state(code: Option<i32>, stderr: &str) -> Option<Root> {
+    match code {
+        Some(0) if stderr.contains("crawlspace=2") => Some(Root::All),
+        _ => affinity_ready(code, stderr).map(|ready| if ready { Root::Processors } else { Root::Nothing }),
+    }
+}
+
+/// The updates of a host: the packages, and whether it needs a restart.
+pub fn read_updates(said: &str) -> Option<(Vec<String>, bool)> {
+    said.lines().any(|l| l == "updates=1").then(|| (said.lines().filter_map(|l| l.strip_prefix("new=")).map(String::from).collect(), said.lines().any(|l| l == "restart=1")))
 }
 
 /// The same key asks for something that the script there refuses: that shows whether it is there.
@@ -165,6 +194,13 @@ pub fn key_state(code: Option<i32>, stderr: &str) -> KeyState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_root_allows() {
+        assert_eq!([(Some(0), "crawlspace=2"), (Some(2), "not allowed"), (Some(255), "Permission denied"), (Some(255), "timed out")].map(|(c, t)| root_state(c, t)), [Some(Root::All), Some(Root::Processors), Some(Root::Nothing), None]);
+        assert_eq!(read_updates("new=pve-manager 9.1\nrestart=1\nupdates=1\n"), Some((vec!["pve-manager 9.1".into()], true)));
+        assert_eq!(read_updates("new=x 1"), None);
+    }
 
     #[test]
     fn only_plain_names_reach_a_command() {

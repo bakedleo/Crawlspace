@@ -193,7 +193,7 @@ pub fn nas(address: &str, r: &Reading, temps: &BTreeMap<String, i64>, limit: u32
     let short = address.split('.').next().unwrap_or(address);
     let problems = h.problems(short);
     let up = if h.up > 0 { format!(", on for {}", since(h.up)) } else { String::new() };
-    let mut first = Line::row("nas", ic::SERVER, if r.version.is_empty() { "TrueNAS".into() } else { r.version.clone() }, format!("{address}{up}")).act("Open Web Page");
+    let mut first = Line::row("nas", ic::SERVER, if r.version.is_empty() { "TrueNAS".into() } else { format!("TrueNAS {}", r.version) }, format!("{address}{up}")).act("Open Web Page");
     if can_ssh {
         first = first.other("Open SSH");
     }
@@ -209,7 +209,11 @@ pub fn nas(address: &str, r: &Reading, temps: &BTreeMap<String, i64>, limit: u32
             Level::Bad => (BAD, "Problem", ic::WARNING),
         };
         let key = format!("alert {}", a.id);
-        l.push(Line::row(&key, icon, open_end(&a.text), if a.at > 0 { upper(&when(a.at / 1000)) } else { String::new() }).state(dot, word).act("Dismiss").off(busy.contains(&key)));
+        let at = if a.at > 0 { upper(&when(a.at / 1000)) } else { String::new() };
+        // (one line has no room for a long one)
+        let text = open_end(&a.text);
+        let (title, sub) = if text.chars().count() <= 50 { (text, at) } else { (if a.level == Level::Note { "News".into() } else { "Reported by the TrueNAS".to_string() }, [text, at].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(". ")) };
+        l.push(Line::row(&key, icon, title, sub).state(dot, word).act("Dismiss").off(busy.contains(&key)));
     }
     section(&mut l, "Pools", "");
     for p in &r.space {
@@ -221,7 +225,7 @@ pub fn nas(address: &str, r: &Reading, temps: &BTreeMap<String, i64>, limit: u32
         l.push(Line::meters(&format!("pool {}", p.name), ic::STORAGE, &p.name, m));
         let Some(pool) = more else { continue };
         let key = format!("scrub {}", p.name);
-        let (text, dot, word) = pool.scrub.as_ref().map_or(("Never yet".to_string(), IDLE, "Never"), |s| s.about(when));
+        let (text, dot, word) = pool.scrub.as_ref().map_or(("Never yet".to_string(), IDLE, "Never"), |s| s.about(|ms| when(ms / 1000)));
         let title = match &pool.scrub {
             Some(s) if s.resilver => "A Drive Is Filled",
             _ => "Check of All Files",

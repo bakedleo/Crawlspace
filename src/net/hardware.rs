@@ -356,6 +356,35 @@ impl Machine {
     }
 }
 
+/// The demo: what a made-up machine has.
+pub fn demo(m: &crate::core::machines::Machine, other: &str) -> Look {
+    use serde_json::json;
+    let now = chrono::Utc::now().timestamp();
+    let night = now - now.rem_euclid(86_400) - 86_400 + 2 * 3600 + 240;
+    let gb = m.memory >> 30;
+    let mut c: HashMap<String, Value> = serde_json::from_value(json!({
+        "name": m.name, "cores": m.cpus, "memory": (gb * 1024).to_string(), "onboot": 1, "bios": "ovmf", "boot": "order=scsi0", "scsi0": format!("local-lvm:vm-{}-disk-0,discard=on,size=64G", m.vmid),
+        "efidisk0": format!("local-lvm:vm-{}-disk-1,efitype=4m,pre-enrolled-keys=1,size=4M{}", m.vmid, if ["files", "desk"].contains(&m.name.as_str()) { "" } else { ",ms-cert=2023k" }),
+    }))
+    .unwrap_or_default();
+    if m.name == "media-server" {
+        c.insert("affinity".into(), json!("0-5"));
+    }
+    Look {
+        hardware: Hardware::read(&c),
+        running: m.running,
+        host_cpus: 16,
+        host_memory: 64 << 30,
+        host_free: 23 << 30,
+        stores: vec![Store { name: "data-ssd".into(), free: 2900 << 30 }, Store { name: "local-lvm".into(), free: 310 << 30 }],
+        hosts: vec![(other.into(), vec![Store { name: "local-lvm".into(), free: 780 << 30 }])],
+        snapshots: vec![Snapshot { name: "crawlspace-20270101-151800".into(), at: now - 6 * 3600, text: String::new() }, Snapshot { name: "before-new-database".into(), at: now - 20 * 86_400, text: String::new() }],
+        backup_stores: vec!["backup-server".into()],
+        backups: vec![Backup { id: "backup-server:backup/2".into(), at: night, size: 21 << 30, protected: false }, Backup { id: "backup-server:backup/1".into(), at: night - 86_400, size: 21 << 30, protected: false }],
+        nightly: Some(("backup-server".into(), "03:00".into())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

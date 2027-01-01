@@ -5,7 +5,8 @@ import { Look, Icon, Ic, Gap, Mid, SectionTitle, SettingCard } from "shared.slin
 
 // part: how much of it is used, 0 to 1. bad: it is over the limit
 export struct PoolRow { name: string, on: string, text: string, part: float, bad: bool }
-export struct WarnRow { title: string, text: string }
+// key: the same for the same thing at any time. opens: there is a page to solve it
+export struct WarnRow { title: string, text: string, key: string, opens: bool }
 
 export global Watch {
     in property <[PoolRow]> pools;
@@ -15,6 +16,10 @@ export global Watch {
     in-out property <int> limit: 1;
     in-out property <bool> shares: true;
     in-out property <bool> backups: true;
+    in-out property <bool> health: true;
+    in-out property <bool> hosts: true;
+    in-out property <bool> apps: true;
+    callback open(string);
     callback edited();
 }
 
@@ -51,14 +56,27 @@ export component WarningList inherits VerticalLayout {
     padding-top: 10px;
     padding-bottom: 4px;
     spacing: 8px;
-    for w in Watch.warnings: HorizontalLayout {
-        spacing: 10px;
-        VerticalLayout { alignment: start; Icon { text: Ic.info; width: 16px; font-size: 14px; color: Look.bad; } }
-        VerticalLayout {
-            horizontal-stretch: 1;
-            spacing: 2px;
-            Text { text: w.title; font-size: 13px; color: Look.text; wrap: word-wrap; }
-            Text { text: w.text; font-size: 12px; color: Look.text-dim; wrap: word-wrap; }
+    for w in Watch.warnings: Rectangle {
+        vertical-stretch: 0;
+        border-radius: 5px;
+        background: ta.enabled && ta.has-hover ? Look.nav-hover : transparent;
+        accessible-role: button;
+        accessible-enabled: w.opens;
+        accessible-label: w.opens ? "Open " + w.title : w.title;
+        accessible-action-default => { if (w.opens) { Watch.open(w.key); } }
+        ta := TouchArea { enabled: w.opens; mouse-cursor: pointer; clicked => { Watch.open(w.key); } }
+        HorizontalLayout {
+            padding-top: 3px;
+            padding-bottom: 3px;
+            spacing: 10px;
+            VerticalLayout { alignment: start; Icon { text: Ic.warning; width: 16px; font-size: 14px; color: Look.bad; } }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 2px;
+                Text { text: w.title; font-size: 13px; color: Look.text; wrap: word-wrap; }
+                Text { text: w.text; font-size: 12px; color: Look.text-dim; wrap: word-wrap; }
+            }
+            if w.opens: Mid { Icon { text: Ic.next; width: 14px; font-size: 11px; color: Look.text-dim; } }
         }
     }
 }
@@ -69,6 +87,9 @@ export component WarnSettings inherits VerticalLayout {
     SectionTitle { text: "Warnings"; }
     SettingCard { icon: Ic.storage; title: "Low Space"; description: "On the pools of a TrueNAS, the storage of Proxmox and the drives of Ubuntu servers"; control-width: 120px; Switch { accessible-label: "Warn About Low Space"; checked <=> Watch.space; toggled => { Watch.edited(); } } }
     if Watch.space: SettingCard { icon: Ic.info; title: "Warn From"; description: "Once, when it gets that full"; control-width: 170px; fill: true; ComboBox { accessible-label: "Warn From"; model: ["70%", "80%", "85%", "90%", "95%"]; current-index <=> Watch.limit; selected => { Watch.edited(); } } }
+    SettingCard { icon: Ic.warning; title: "Health of a TrueNAS"; description: "Drives with errors, pools with a problem, and its own alerts"; control-width: 120px; Switch { accessible-label: "Warn About the Health of a TrueNAS"; checked <=> Watch.health; toggled => { Watch.edited(); } } }
+    SettingCard { icon: Ic.server; title: "Proxmox Hosts That Go Off"; description: "When a host no longer answers"; control-width: 120px; Switch { accessible-label: "Warn About Hosts That Go Off"; checked <=> Watch.hosts; toggled => { Watch.edited(); } } }
+    SettingCard { icon: Ic.desktop; title: "Apps That Fail"; description: "When an app on an Ubuntu server ends with an error"; control-width: 120px; Switch { accessible-label: "Warn About Apps That Fail"; checked <=> Watch.apps; toggled => { Watch.edited(); } } }
     SettingCard { icon: Ic.share; title: "Lost Shares"; description: "When an Ubuntu server no longer has a share mounted that is in its fstab"; control-width: 120px; Switch { accessible-label: "Warn About Lost Shares"; checked <=> Watch.shares; toggled => { Watch.edited(); } } }
     SettingCard { icon: Ic.shield; title: "Failed Backups"; description: "When a dataset was not copied to the other TrueNAS, or not for three days"; control-width: 120px; Switch { accessible-label: "Warn About Failed Backups"; checked <=> Watch.backups; toggled => { Watch.edited(); } } }
 }

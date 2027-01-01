@@ -437,7 +437,7 @@ impl App {
             .iter()
             .map(|(address, o)| {
                 let ready = o.reading.as_ref().map(|r| r.on.iter().any(|s| s == "ssh") && (self.demo || shares::has_key(&r.keys, &key)));
-                let row = view::nas_row(address, o.reading.as_ref(), &o.problem, o.busy, |r, d| self.about(address, r, d));
+                let row = view::nas_row(address, o.reading.as_ref(), &o.problem, o.busy, &g.get_find(), |r, d| self.about(address, r, d));
                 crate::NasRow { ssh: match ready { Some(true) => "Open SSH", Some(false) => "Set Up SSH", None => "" }.into(), ..row }
             })
             .collect();

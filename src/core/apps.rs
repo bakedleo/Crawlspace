@@ -63,6 +63,19 @@ pub struct Details {
     pub log: Vec<String>,
 }
 
+/// The demo: what the page of an app says besides.
+pub fn demo_details(a: &App) -> Details {
+    let now = chrono::Utc::now().timestamp();
+    let line = |ago: i64, text: &str| format!("{}  {text}", chrono::DateTime::from_timestamp(now - ago, 0).unwrap_or_default().with_timezone(&chrono::Local).format("%H:%M:%S"));
+    Details {
+        since: now - 3 * 86_400,
+        uses: vec!["/mnt/videos".into()],
+        made: if a.kind == Kind::Container { now - 60 * 86_400 } else { 0 },
+        newer: Some(a.id.contains("web")),
+        log: vec![line(300, "Server is listening on port 8080"), line(299, "Connected to the database"), line(150, "Library scan started"), line(127, "Library scan done, 18 new photos")],
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Power {
     Start,
