@@ -39,6 +39,9 @@ pub static SHARES: Ways = Ways {
 };
 pub static PEOPLE: Ways = Ways { name: "people", filters: &["All", "Needs a Look"], sorts: &["Name", "Number"], groups: &[] };
 
+/// (the page has its headings by itself: datasets, and the machines of each host)
+pub static BACKUPS: Ways = Ways { name: "backups", filters: &["All", "Needs a Look", "No Backup"], sorts: &["Name", "State", "Last Backup"], groups: &[] };
+
 /// What the settings keep of a list, in words, so that new choices change nothing. The filter is
 /// not kept: after a start, nothing is missing from a list.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -163,15 +166,16 @@ pub struct Orders {
     pub apps: Order,
     pub shares: Order,
     pub people: Order,
+    pub backups: Order,
 }
 
 impl Orders {
     pub fn load(all: &BTreeMap<String, Saved>) -> Orders {
-        Orders { machines: Order::load(&MACHINES, all), apps: Order::load(&APPS, all), shares: Order::load(&SHARES, all), people: Order::load(&PEOPLE, all) }
+        Orders { machines: Order::load(&MACHINES, all), apps: Order::load(&APPS, all), shares: Order::load(&SHARES, all), people: Order::load(&PEOPLE, all), backups: Order::load(&BACKUPS, all) }
     }
 
-    pub fn each(&mut self) -> [&mut Order; 4] {
-        [&mut self.machines, &mut self.apps, &mut self.shares, &mut self.people]
+    pub fn each(&mut self) -> [&mut Order; 5] {
+        [&mut self.machines, &mut self.apps, &mut self.shares, &mut self.people, &mut self.backups]
     }
 }
 

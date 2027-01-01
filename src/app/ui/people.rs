@@ -98,6 +98,7 @@ pub enum Click {
     /// Lets a number be given again.
     Free(i32),
     CloseNotice,
+    Check,
 }
 
 pub fn wire(w: &MainWindow) {
@@ -115,6 +116,7 @@ pub fn wire(w: &MainWindow) {
     g.on_drop_member(move |name| send(Click::DropMember(name.into())));
     g.on_drop_group(move |name| send(Click::DropGroup(name.into())));
     g.on_close_notice(move || send(Click::CloseNotice));
+    g.on_check(move || send(Click::Check));
 }
 
 impl App {
@@ -459,6 +461,7 @@ impl App {
                     self.do_deeds(all, format!("The group {name} is deleted."), vec![]);
                 }
             }
+            Click::Check => self.open_people(),
             Click::CloseNotice => {
                 if let Some(w) = &self.main {
                     w.global::<People>().set_notice(SharedString::new());

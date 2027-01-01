@@ -540,7 +540,7 @@ export component Page inherits VerticalLayout {
     property <bool> unsaved: root.dirty || root.held;
     changed unsaved => { Nav.dirty = root.unsaved; }
     changed selected => { root.asked = { text: "", question: "" }; }
-    init => { Nav.dirty = root.unsaved; Nav.asking = false; }
+    init => { Nav.dirty = root.unsaved; Nav.asking = false; root.shifted = root.shifts; }
     function leave() {
         if (root.dirty) { Nav.to = -1; Nav.asking = true; } else { root.back(); }
     }
@@ -587,6 +587,10 @@ export component Page inherits VerticalLayout {
         WayPick { width: bar.each; label: "Sort By"; model: root.ways.sorts; index: root.ways.sort; picked(i) => { root.way(1, i); } }
         if root.ways.groups.length > 0: WayPick { width: bar.each; label: "Group By"; model: root.ways.groups; index: root.ways.group; picked(i) => { root.way(2, i); } }
     }
+    // how high the part is that comes and goes above what the user works on: the rest stays in place
+    in property <length> shifts;
+    property <length> shifted;
+    changed shifts => { sv.content-y = min(0px, sv.content-y - (root.shifts - root.shifted)); root.shifted = root.shifts; }
     sv := ScrollView {
         property <length> now: self.content-y;
         vertical-stretch: 1;

@@ -14,8 +14,8 @@ export component AppsPage inherits Page {
     found => { Apps.searched(); }
     ways: Apps.ways;
     way(which, i) => { Apps.way(which, i); }
-    tools: !Apps.any ? [] : Apps.selecting ? ["Select All"] : ["Select"];
-    tool(t) => { if (t == "Select") { Apps.select(true); } else { Apps.select-all(); } }
+    tools: Apps.selecting ? ["Select All"] : Apps.any ? ["Check Now", "Select"] : ["Check Now"];
+    tool(t) => { if (t == "Check Now") { Apps.look-all(); } else if (t == "Select") { Apps.select(true); } else { Apps.select-all(); } }
     selecting: Apps.selecting;
     selected: Apps.selected;
     bulk: Apps.bulk;

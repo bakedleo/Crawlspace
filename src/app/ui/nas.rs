@@ -231,6 +231,8 @@ pub enum What {
 
 pub enum Click {
     Open(String, String),
+    /// From the right-click menu in the list.
+    Quick(String, String, String),
     Smb(bool),
     Nfs(bool),
     Edited,
@@ -281,6 +283,7 @@ fn keys(rows: impl Iterator<Item = crate::DatasetRow>) -> BTreeSet<(String, Stri
 pub fn wire(w: &MainWindow) {
     let g = w.global::<Shares>();
     let send = |c| click(super::Click::Nas(c));
+    g.on_quick(move |n, d, what| send(Click::Quick(n.into(), d.into(), what.into())));
     g.on_open(move |n, d| send(Click::Open(n.into(), d.into())));
     g.on_switch_smb(move |on| send(Click::Smb(on)));
     g.on_switch_nfs(move |on| send(Click::Nfs(on)));
@@ -1123,6 +1126,13 @@ impl App {
             let night = self.nas.list.get(&e.nas).and_then(|o| o.reading.as_ref()).and_then(|r| r.nights.iter().find(|n| n.0 == e.id)).map(|n| format!("One each night, for {} days. ", n.1)).unwrap_or_default();
             g.set_older(format!("{night}{}", if d.older > 0 { format!("{} are only in older versions", machines::size(d.older)) } else { "To get back what was deleted or changed".into() }).into());
             let (action, text) = self.backup_of(&e.nas, &e.id);
+            let share = self.dataset(&e.nas, &e.id).and_then(|(r, d)| r.smb_of(d)).map(|s| s.name.clone()).unwrap_or_else(|| d.name().into());
+            g.set_smb_text(if e.wish.smb { format!(r"\\{}\{share}", e.nas) } else { "Off, so nobody can open it from Windows".into() }.into());
+            g.set_nfs_text(match (e.wish.nfs, e.wish.all) {
+                (false, _) => "Off, so no server can mount it",
+                (_, Level::None) => "Only the servers below can connect",
+                _ => "Every server in the network can connect",
+            }.into());
             g.set_backup(action.into());
             g.set_backup_text(text.into());
         }
@@ -1142,7 +1152,7 @@ impl App {
             Some(e) if self.people.is_reading(&e.nas) || self.nas.list.get(&e.nas).is_some_and(|o| o.busy) => "Asking the TrueNAS\u{2026}".into(),
             Some(_) => String::new(),
             None if many.is_some() => "Who can open at least one of them from Windows".into(),
-            None if !e.wish.smb => "Who can open it from Windows. SMB is off now, so nobody can".into(),
+            None if !e.wish.smb => "Who can open it once it is shared with people".into(),
             None => "Who can open it from Windows".into(),
         }.into());
         let problem = match without {
@@ -1771,6 +1781,10 @@ impl App {
     pub fn on_nas_click(&mut self, c: Click) {
         match c {
             Click::Open(nas, id) => self.open_datasets(vec![(nas, id)], false),
+            Click::Quick(nas, id, what) => match what.as_str() {
+                "Older" => self.open_sheet(sheets::At::Older(nas, id)),
+                _ => self.on_copy_click(copies::Click::BackUp(nas, vec![id])),
+            },
             Click::Smb(on) => {
                 if let Some(e) = self.nas.edits.first_mut() {
                     e.wish.smb = on;

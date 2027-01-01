@@ -71,6 +71,8 @@ export global People {
     callback drop-member(string);
     callback drop-group(string);
     callback close-notice();
+    // asks all TrueNAS servers again
+    callback check();
 }
 
 // Its groups, or its people, each with a button to take it out.
@@ -164,6 +166,8 @@ export component PeoplePage inherits Rectangle {
         found => { People.searched(); }
         ways: People.ways;
         way(which, i) => { People.way(which, i); }
+        tools: People.servers > 0 ? ["Check Now"] : [];
+        tool(t) => { People.check(); }
         notice: People.notice;
         notice-bad: People.notice-bad;
         close-notice => { People.close-notice(); }

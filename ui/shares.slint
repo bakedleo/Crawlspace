@@ -95,6 +95,8 @@ export global Shares {
     in-out property <string> find;
     callback searched();
     callback open(string, string);
+    // from its right-click menu: "Older" or "Backup"
+    callback quick(string, string, string);
     callback switch-smb(bool);
     callback switch-nfs(bool);
     callback edited();
@@ -190,38 +192,38 @@ component DatasetPage inherits Page {
     saved => { Shares.apply(); }
     message: Shares.message;
     dirty: Shares.touched;
-    note: Shares.changes.length > 0 ? (Shares.many ? "A snapshot of each is taken before permissions change." : "A snapshot is taken before permissions change.") : "";
+    note: Shares.changes.length == 0 ? "" : (Shares.changes.length == 1 ? "1 change, listed at the top. " : Shares.changes.length + " changes, listed at the top. ") + (Shares.many ? "A snapshot of each is taken before permissions change." : "A snapshot is taken before permissions change.");
+    shifts: pending.preferred-height;
     Hint { text: Shares.line; }
-    if Shares.offer != "" && Shares.nfs: AskRow { icon: Ic.plug; name: "NFS Shares Found"; about: Shares.offer; action: Shares.can-take-over ? "Take Over" : ""; label: "Take Over the NFS Shares of " + Shares.title; ready: !Shares.working; act => { Shares.take-over(); } }
-    if !Shares.many: SettingCard { icon: Ic.desktop; title: "SMB"; description: "For people, from Windows"; control-width: 80px; Follow { label: "SMB for " + Shares.title; enabled: !Shares.locked && !Shares.working; on: Shares.smb; switched(on) => { Shares.switch-smb(on); } } }
-    if !Shares.many: SettingCard { icon: Ic.server; title: "NFS"; description: "For Ubuntu servers"; control-width: 80px; Follow { label: "NFS for " + Shares.title; enabled: !Shares.locked && !Shares.working; on: Shares.nfs; switched(on) => { Shares.switch-nfs(on); } } }
-    if Shares.many: SettingCard { icon: Ic.desktop; title: "SMB"; description: Shares.smb-text; control-width: 200px; fill: true; ComboBox { accessible-label: "SMB for " + Shares.title; model: ["Don\u{2019}t Change", "On", "Off"]; current-index <=> Shares.smb-pick; selected => { Shares.edited(); } } }
-    if Shares.many: SettingCard { icon: Ic.server; title: "NFS"; description: Shares.nfs-text; control-width: 200px; fill: true; ComboBox { accessible-label: "NFS for " + Shares.title; model: ["Don\u{2019}t Change", "On", "Off"]; current-index <=> Shares.nfs-pick; selected => { Shares.edited(); } } }
-    if !Shares.many: AskRow { icon: Ic.shield; name: "Back Up to Another TrueNAS"; about: Shares.backup-text; action: Shares.backup; label: Shares.backup + " " + Shares.title; ready: !Shares.working && !Shares.locked && Shares.changes.length == 0; act => { Shares.back-up(); } }
+    pending := VerticalLayout {
+        spacing: 6px;
+        if Shares.changes.length > 0: Heading { text: "Not Saved Yet"; hint: "What Save does, in this order"; }
+        for c in Shares.changes: RowCard { icon: Ic.check; title: c.title; sub: c.details; }
+        if Shares.changes.length > 0: Gap { }
+    }
+    if !Shares.many: Heading { text: "Protection"; }
+    if !Shares.many: RowCard { icon: Ic.shield; title: "Backup"; sub: Shares.backup-text; opens: Shares.backup != "" && !Shares.working && !Shares.locked && Shares.changes.length == 0; open => { Shares.back-up(); } }
+    if !Shares.many: RowCard { icon: Ic.clock; title: "Older Versions"; sub: Shares.older; opens: !Shares.locked; open => { Sheets.opened("older"); } }
     Gap { }
     Heading { text: "People"; hint: Shares.people-hint; add: Shares.people-ready ? "Add" : ""; label: "Add People"; ready: !Shares.working; act => { Shares.start-add(1); } }
+    if !Shares.many: SettingCard { icon: Ic.desktop; title: "Share with People (SMB)"; description: Shares.smb-text; control-width: 80px; Follow { label: "SMB for " + Shares.title; enabled: !Shares.locked && !Shares.working; on: Shares.smb; switched(on) => { Shares.switch-smb(on); } } }
+    if Shares.many: SettingCard { icon: Ic.desktop; title: "Share with People (SMB)"; description: Shares.smb-text; control-width: 200px; fill: true; ComboBox { accessible-label: "SMB for " + Shares.title; model: ["Don\u{2019}t Change", "On", "Off"]; current-index <=> Shares.smb-pick; selected => { Shares.edited(); } } }
     if Shares.people-problem != "": Text { text: Shares.people-problem; font-size: 12px; color: Look.bad; wrap: word-wrap; }
     if Shares.people-ready && Shares.people.length == 0: Hint { text: "Nobody yet. Press Add to let somebody in."; }
     if !Shares.many && Shares.people-ready && Shares.people.length == 0 && Shares.usual != "": UsualCard { }
     WhoList { rows: Shares.people; many: Shares.many; of: " in " + Shares.title; enabled: !Shares.working; level(key, how) => { Shares.person-how(key, how); } }
-    if Shares.nfs: Gap { }
-    if Shares.nfs: Heading { text: "Servers"; hint: Shares.servers-hint; add: "Add"; label: "Add Servers"; ready: !Shares.working; act => { Shares.start-add(2); } }
+    Gap { }
+    Heading { text: "Servers"; hint: Shares.nfs ? Shares.servers-hint : ""; add: Shares.nfs ? "Add" : ""; label: "Add Servers"; ready: !Shares.working; act => { Shares.start-add(2); } }
+    if !Shares.many: SettingCard { icon: Ic.server; title: "Share with Servers (NFS)"; description: Shares.nfs-text; control-width: 80px; Follow { label: "NFS for " + Shares.title; enabled: !Shares.locked && !Shares.working; on: Shares.nfs; switched(on) => { Shares.switch-nfs(on); } } }
+    if Shares.many: SettingCard { icon: Ic.server; title: "Share with Servers (NFS)"; description: Shares.nfs-text; control-width: 200px; fill: true; ComboBox { accessible-label: "NFS for " + Shares.title; model: ["Don\u{2019}t Change", "On", "Off"]; current-index <=> Shares.nfs-pick; selected => { Shares.edited(); } } }
+    if Shares.offer != "" && Shares.nfs: AskRow { icon: Ic.plug; name: "NFS Shares Found"; about: Shares.offer; action: Shares.can-take-over ? "Take Over" : ""; label: "Take Over the NFS Shares of " + Shares.title; ready: !Shares.working; act => { Shares.take-over(); } }
     if Shares.nfs && Shares.closed != "": AskRow { icon: Ic.info; name: "Some Folders Are Closed"; about: Shares.closed; action: Shares.mending ? "" : "Open Them"; label: "Open the Folders to the Servers"; ready: !Shares.working; act => { Shares.mend(); } }
     if Shares.nfs && Shares.closing != "": Text { text: Shares.closing; font-size: 12px; color: Look.bad; wrap: word-wrap; }
     if Shares.nfs && Shares.servers.length == 0: Hint { text: "None yet, so no server can open it. Press Add to mount it on one, or pick it on the page of a server."; }
     if Shares.nfs: WhoList { rows: Shares.servers; many: Shares.many; of: " with " + Shares.title; enabled: !Shares.working; level(key, how) => { Shares.server-how(key, how); } }
+    if !Shares.many && Shares.nfs: RowCard { icon: Ic.gear; title: "NFS Options"; sub: Shares.options-text; opens: true; open => { Shares.inside = 3; } }
     if !Shares.many: Gap { }
-    if !Shares.many: Heading { text: "More"; }
-    if !Shares.many && Shares.nfs: RowCard { icon: Ic.plug; title: "NFS Options"; sub: Shares.options-text; opens: true; open => { Shares.inside = 3; } }
     if !Shares.many: RowCard { icon: Ic.restart; title: "Reset Permissions"; sub: "If somebody above still can\u{2019}t open files. Starts clean with the access on this page"; opens: Shares.people-ready && !Shares.locked && !Shares.working; open => { Shares.start-reset(true); } }
-    if !Shares.many: RowCard { icon: Ic.clock; title: "Older Versions"; sub: Shares.older; opens: !Shares.locked; open => { Sheets.opened("older"); } }
-    if Shares.changes.length > 0: Gap { }
-    if Shares.changes.length > 0: Heading { text: "What Will Change"; hint: "When you press Save, in this order"; }
-    if Shares.changes.length > 0: VerticalLayout {
-        spacing: 6px;
-        for c in Shares.changes: RowCard { icon: Ic.check; title: c.title; sub: c.details; }
-    }
-    if !Shares.many && !Shares.locked: Gap { }
     if !Shares.many && !Shares.locked && !root.deleting: RowCard {
         icon: Ic.bin;
         title: "Delete This Dataset";
@@ -302,6 +304,17 @@ component DatasetCard inherits RowCard {
     can-pick: !root.d.busy && !root.d.working && !root.d.locked;
     picked: root.d.picked;
     pick(on) => { Shares.pick(root.d.nas, root.d.id, on); }
+    menu => { ctx.show({ x: 60px, y: root.height / 2 }); }
+    // (all of it is on the page of the dataset, too)
+    ctx := ContextMenuArea {
+        enabled: root.opens && !root.selecting;
+        Menu {
+            MenuItem { title: "Open"; activated => { Shares.open(root.d.nas, root.d.id); } }
+            MenuSeparator { }
+            if !root.d.locked: MenuItem { title: "Older Versions"; activated => { Shares.quick(root.d.nas, root.d.id, "Older"); } }
+            if !root.d.locked && Shares.rows.length > 1: MenuItem { title: "Backup"; activated => { Shares.quick(root.d.nas, root.d.id, "Backup"); } }
+        }
+    }
 }
 
 export component SharesPage inherits Rectangle {

@@ -1,7 +1,7 @@
 // Pages that are only lines: core/pages.rs says what is on them, and this draws it. A click goes
 // back with the key of its line.
 import { Button, ComboBox, LineEdit } from "std-widgets.slint";
-import { Look, Icon, Ic, Page, Gap, Mid, State, Card, Hint, SettingCard, RowCard, AskRow, Heading, Follow } from "shared.slint";
+import { Look, Icon, Ic, Page, Gap, Mid, State, Card, Hint, SettingCard, RowCard, AskRow, Heading, Follow, ListWays } from "shared.slint";
 
 export struct Meter { name: string, text: string, part: float, bad: bool }
 // show: 0 a row, 1 a heading, 2 a choice, 3 a switch, 4 a text, 5 meters, 6 a hint, 7 a log, 8 a gap
@@ -32,6 +32,12 @@ export global Sheets {
     in property <[SheetLine]> machine-hardware;
     in property <[SheetLine]> machine-kept;
     // the key of a line, and the word on its button
+    // of the page Backups: what its lists show
+    in property <bool> finds;
+    in-out property <string> find;
+    callback searched();
+    in property <ListWays> ways;
+    callback way(int, int);
     callback act(string, string);
     callback opened(string);
     callback picked(string, int);

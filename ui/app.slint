@@ -572,7 +572,7 @@ export component MainWindow inherits Window {
             if root.page == 7 && !Sheets.open: SharesPage { connections => { root.go(2); } }
             if root.page == 12 && !Sheets.open && Copies.of != "": BackUpPage { }
             if root.page == 12 && !Sheets.open && Copies.opened != "": CopyPage { }
-            if root.page == 12 && !Sheets.open && Copies.of == "" && Copies.opened == "": SheetView { s: Sheets.backups; }
+            if root.page == 12 && !Sheets.open && Copies.of == "" && Copies.opened == "": SheetView { s: Sheets.backups; finds: Sheets.finds; find <=> Sheets.find; found => { Sheets.searched(); } ways: Sheets.ways; way(which, i) => { Sheets.way(which, i); } }
             if root.page == 8 && !Sheets.open: PeoplePage { connections => { root.go(2); } }
             if root.page == 9 && !Sheets.open: UpdatesPage { of: root.of; back => { root.go(root.from); } version: root.version; }
             if root.page == 5 && !Sheets.open: AboutPage { of: root.of; back => { root.go(root.from); } version: root.version; open-licenses => { root.open-licenses(); } open-link(to) => { root.open-link(to); } open-logs => { root.open-logs(); } }

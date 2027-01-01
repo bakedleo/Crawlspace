@@ -584,7 +584,9 @@ impl App {
         }
         if w.get_page() == 12 {
             let here = self.sheets.stack.is_empty();
-            let page = view::sheet(&g.get_backups(), &self.backups_page(), "");
+            let now = self.backups_page();
+            g.set_finds(now.lines.iter().any(|l| ["copy ", "vm ", "fits "].iter().any(|k| l.key.starts_with(k))));
+            let page = view::sheet(&g.get_backups(), &now, "");
             g.set_backups(crate::SheetPage { notice: if here { self.sheets.message.as_str() } else { "" }.into(), notice_bad: self.sheets.message_bad, ..page });
         }
         let of = self.opened_machine();
@@ -759,7 +761,9 @@ impl App {
                             backup: self.copy_of(nas, id).and_then(|(on, c)| Some((short(on), c.task.as_ref()?.days))),
                             busy: s.pressed.contains(&(nas.clone(), format!("night {id}"))),
                         };
-                        pages::older(d.used, d.older, all.map(Vec::as_slice), can_open, self.settings.version_days(), busy, &nights)
+                        let older = pages::older(d.used, d.older, all.map(Vec::as_slice), can_open, self.settings.version_days(), busy, &nights);
+                        // (opened from the list, nothing else says of which dataset)
+                        if self.nas.is_open() { older } else { Sheet { title: format!("Older Versions of {}", d.name()), ..older } }
                     }
                 }
             }

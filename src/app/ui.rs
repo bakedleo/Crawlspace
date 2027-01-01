@@ -659,6 +659,8 @@ impl App {
         a.set_ways(now(a.get_ways(), &o.apps));
         s.set_ways(now(s.get_ways(), &o.shares));
         p.set_ways(now(p.get_ways(), &o.people));
+        let b = w.global::<crate::Sheets>();
+        b.set_ways(now(b.get_ways(), &o.backups));
     }
 
     /// Every list, as far as its page is open.
@@ -741,6 +743,7 @@ impl App {
             wire_new(&w);
             watch::wire(&w.global::<crate::Watch>());
             wire_ways(&w);
+            listen(&w);
             self.main = Some(w);
             self.show_ways();
             self.edit("");
@@ -2181,6 +2184,8 @@ fn wire_ways(w: &MainWindow) {
     w.global::<crate::Apps>().on_way(way(&arrange::APPS));
     w.global::<crate::Shares>().on_way(way(&arrange::SHARES));
     w.global::<crate::People>().on_way(way(&arrange::PEOPLE));
+    w.global::<crate::Sheets>().on_way(way(&arrange::BACKUPS));
+    w.global::<crate::Sheets>().on_searched(|| click(Click::Sheet(sheets::Click::Searched)));
     w.global::<crate::People>().on_searched(|| click(Click::Sheet(sheets::Click::Searched)));
 }
 
@@ -2235,6 +2240,31 @@ fn wire_main(w: &MainWindow) {
     w.on_open_link(|to| click(Click::Link(to.into())));
     w.on_setup_edited(|| click(Click::SetupEdited));
     w.on_open_logs(|| click(Click::Logs));
+}
+
+/// The button of the mouse that goes back. And a key that nothing on the page has the focus for, as
+/// after the page with the pressed button went away, goes to the window.
+fn listen(w: &MainWindow) {
+    use slint::winit_030::{winit::event::{ElementState, MouseButton, WindowEvent}, EventResult, WinitWindowAccessor};
+    let weak = w.as_weak();
+    w.window().on_winit_window_event(move |window, e| {
+        match e {
+            WindowEvent::MouseInput { state, button: MouseButton::Back, .. } => {
+                if let (ElementState::Pressed, Some(w)) = (state, weak.upgrade()) {
+                    w.invoke_press_back();
+                }
+                return EventResult::PreventDefault;
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                let nobody = i_slint_core::window::WindowInner::from_pub(window).focus_item.borrow().upgrade().is_none();
+                if let (true, Some(w)) = (nobody, weak.upgrade()) {
+                    w.invoke_take_keys();
+                }
+            }
+            _ => {}
+        }
+        EventResult::Propagate
+    });
 }
 
 /// Looks a few times a second whether the panel still has the focus, while it is open.

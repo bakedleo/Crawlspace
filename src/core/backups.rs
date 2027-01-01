@@ -1,6 +1,7 @@
 //! The page with all backups: the copies of datasets and those of machines, what runs now and how
 //! far it is. What a running backup of Proxmox says in its log is read here, too.
 
+use super::arrange::{One, Order};
 use super::copies::{Copy, Went};
 use super::hardware::Backup;
 use super::machines::{size, Machine};
@@ -370,9 +371,56 @@ pub fn runs(p: &Page) -> Vec<Line> {
     runs
 }
 
+/// The rows that the search and Show leave, below the headings that they belong to.
+fn arranged(rows: Vec<(String, Line, i64)>, find: &str, o: &mut Order) -> BTreeMap<String, Vec<Line>> {
+    let find = find.trim().to_lowercase();
+    let all = rows
+        .iter()
+        .map(|(below, l, last)| {
+            let name = l.title.to_lowercase();
+            One {
+                key: l.key.clone(),
+                found: name.contains(&find) || l.sub.to_lowercase().contains(&find),
+                fits: match o.filter() {
+                    "Needs a Look" => l.state == BAD,
+                    "No Backup" => l.state_text == "No backup",
+                    _ => true,
+                },
+                rank: match o.sort() {
+                    // (the ones to look at come first)
+                    "State" => ([BAD, LOOK, IDLE, GOOD].iter().position(|s| *s == l.state).unwrap_or(4) as i64, name),
+                    // (the oldest first, as that is what one looks for)
+                    "Last Backup" => (*last, name),
+                    _ => (0, name),
+                },
+                group: (0, below.clone()),
+                unread: false,
+            }
+        })
+        .collect();
+    let mut rows: Vec<Option<Line>> = rows.into_iter().map(|r| Some(r.1)).collect();
+    o.place(all).into_iter().map(|g| (g.title, g.rows.into_iter().filter_map(|i| rows[i].take()).collect())).collect()
+}
+
 /// The page Backups.
-pub fn page(p: &Page) -> Sheet {
+pub fn page(p: &Page, find: &str, o: &mut Order) -> Sheet {
     let mut l = vec![];
+    // (with the heading that each is below, and when its last backup was)
+    let mut rows: Vec<(String, Line, i64)> = p.copies.iter().map(|(a, on, c)| (String::new(), dataset(p, a, on, c), c.task.as_ref().and_then(|t| t.at).unwrap_or(0) / 1000)).collect();
+    for h in p.hosts {
+        let Some(Ok(b)) = h.board else { continue };
+        // (without a place, only what there is already is worth a line)
+        let all = h.machines.iter().filter(|m| !b.stores.is_empty() && !m.container || b.last.contains_key(&m.vmid) || b.plan(m.vmid).is_some());
+        rows.extend(all.map(|m| (h.id.to_string(), machine(p, h.id, b, m), b.last.get(&m.vmid).map_or(0, |l| l.at))));
+    }
+    let bad = rows.iter().filter(|r| r.1.state == BAD).count();
+    let had: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
+    let mut rows = arranged(rows, find, o);
+    let mut below = |l: &mut Vec<Line>, id: &str| match rows.remove(id) {
+        Some(all) => l.extend(all),
+        None if had.iter().any(|h| h == id) => l.push(Line::hint(&format!("fits {id}"), "Nothing here fits.")),
+        None => {}
+    };
     section(&mut l, "Running Now", "");
     let mut runs = runs(p);
     let running = runs.len();
@@ -394,7 +442,7 @@ pub fn page(p: &Page) -> Sheet {
         };
         l.push(Line::row("no copies", ic::SHARE, title, sub));
     }
-    l.extend(p.copies.iter().map(|(a, on, c)| dataset(p, a, on, c)));
+    below(&mut l, "");
 
     for h in p.hosts {
         let at = l.len() + 1;
@@ -425,12 +473,8 @@ pub fn page(p: &Page) -> Sheet {
         } else {
             l[at].sub = format!("To {}", b.stores.join(" and "));
         }
-        // (without a place, only what there is already is worth a line)
-        let mut all: Vec<&Machine> = h.machines.iter().filter(|m| !b.stores.is_empty() && !m.container || b.last.contains_key(&m.vmid) || b.plan(m.vmid).is_some()).collect();
-        all.sort_by_key(|m| (m.name.to_lowercase(), m.vmid));
-        l.extend(all.into_iter().map(|m| machine(p, h.id, b, m)));
+        below(&mut l, h.id);
     }
-    let bad = l.iter().filter(|r| r.state == BAD && !r.state_text.is_empty()).count();
     let (state, text) = match (bad, running) {
         (0, 0) => (GOOD, "No problem".to_string()),
         (0, n) => (LOOK, format!("{n} running")),
@@ -538,7 +582,7 @@ mod tests {
     }
 
     fn shown<'a>(board: &'a Board, machines: &'a [Machine], copies: &'a [(&'a str, &'a str, &'a Copy)], stopping: &'a [String], stopped: &'a [String]) -> Sheet {
-        page(&Page { hosts: &[Host { id: "attic", name: "Attic", machines, board: Some(Ok(board)) }], nas: 2, reading: false, copies, more: true, starting: &[], stopping, stopped, now: Local::now() })
+        page(&Page { hosts: &[Host { id: "attic", name: "Attic", machines, board: Some(Ok(board)) }], nas: 2, reading: false, copies, more: true, starting: &[], stopping, stopped, now: Local::now() }, "", &mut Order::new(&super::arrange::BACKUPS))
     }
 
     #[test]

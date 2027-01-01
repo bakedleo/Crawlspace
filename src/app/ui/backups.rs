@@ -2,7 +2,7 @@
 
 use super::sheets::{root, At, Click, Task as Work, Who};
 use super::*;
-use crate::Copies;
+use crate::{Copies, Sheets};
 use crawlspace::core::backups::{self as page, Board, Run as Running, Page};
 use crawlspace::core::copies::{stop_mark, Copy, Moved, Task, Went};
 use crawlspace::core::hardware::Backup;
@@ -239,7 +239,8 @@ impl App {
     // ------------------------------------------------------------ the page
 
     pub(super) fn backups_page(&self) -> Sheet {
-        self.with_backups(page::page)
+        let find = self.main.as_ref().map(|w| w.global::<Sheets>().get_find()).unwrap_or_default();
+        self.with_backups(|p| page::page(p, &find, &mut self.orders.borrow_mut().backups))
     }
 
     /// For the overview: what runs now.
