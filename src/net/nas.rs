@@ -3,7 +3,7 @@
 //! only, its own web page included. Nothing is asked twice when one is lost half way.
 
 use crate::core::accounts::Files;
-use crate::core::health::{self, Version};
+use crate::core::health::{self, Version, Keep};
 use crate::core::nas::{SERVERS, changes, has_key, Change, Dataset, Nfs, Person, Reading, Smb, Wish};
 use crate::core::watch::Space;
 use crate::core::rights::{Acl, Group, Level, Member, Rights, Who};
@@ -339,23 +339,11 @@ impl Nas {
 
     /// Keeps an older version of a dataset each night for so many days, or no longer. Those that are
     /// there still go when their time is over. The ones for a backup are not touched.
-    pub async fn nightly(&self, dataset: &str, days: Option<u32>) -> Said<Reading> {
+    pub async fn nightly(&self, datasets: &[String], keep: Option<Keep>) -> Said<Reading> {
         let mut s = self.open().await?;
-        let ours: Vec<i64> = s.rows::<Value>("pool.snapshottask.query", json!([])).await?.iter().filter(|t| t["dataset"] == dataset && t["naming_schema"] == health::NIGHT).filter_map(|t| t["id"].as_i64()).collect();
-        let Some(days) = days else {
-            for id in ours {
-                if s.call("pool.snapshottask.delete", json!([id, { "fixate_removal_date": true }])).await.is_err() {
-                    s.call("pool.snapshottask.delete", json!([id])).await?;
-                }
-            }
-            return self.read().await;
-        };
-        let task = json!({ "dataset": dataset, "recursive": false, "lifetime_value": days, "lifetime_unit": "DAY", "naming_schema": health::NIGHT, "enabled": true,
-            "schedule": { "minute": "0", "hour": "1", "dom": "*", "month": "*", "dow": "*", "begin": "00:00", "end": "23:59" } });
-        match ours.first() {
-            Some(id) => s.call("pool.snapshottask.update", json!([id, task])).await?,
-            None => s.call("pool.snapshottask.create", json!([task])).await?,
-        };
+        for d in datasets {
+            plan_night(&mut s, d, keep).await.map_err(|why| if datasets.len() > 1 { format!("{d}: {why}") } else { why })?;
+        }
         self.read().await
     }
 
@@ -719,8 +707,16 @@ impl Session {
         for p in &mut health.pools {
             p.older = older.iter().filter(|(id, _)| id.split('/').next() == Some(p.name.as_str())).map(|(_, n)| n).sum();
         }
-        let nights = self.rows::<Value>("pool.snapshottask.query", json!([])).await.unwrap_or_default().iter().filter_map(health::night).collect();
-        Ok(Reading { version, datasets, copies, smb, nfs, on, people, pools, space, keys, guests, health, nights })
+        let plans = self.rows::<Value>("pool.snapshottask.query", json!([])).await.unwrap_or_default();
+        let nights = plans.iter().filter_map(health::night).collect();
+        let mut taken = std::collections::BTreeMap::new();
+        for t in &plans {
+            if let (Some(d), at @ 1..) = (t["dataset"].as_str(), health::date(&t["state"]["datetime"]) / 1000) {
+                let last = taken.entry(d.to_string()).or_insert(at);
+                *last = at.max(*last);
+            }
+        }
+        Ok(Reading { version, datasets, copies, smb, nfs, on, people, pools, space, keys, guests, health, nights, taken })
     }
 
     /// All of them, also whole pools and those that TrueNAS made for itself.
@@ -1492,6 +1488,26 @@ fn reason(e: &Value) -> String {
     r.map(|r| plain(r.lines().next().unwrap_or(r))).unwrap_or_else(|| "The TrueNAS refused it and did not say why. Alerts on its web page may tell more.".into())
 }
 
+/// The snapshot schedule of a dataset that the user wants, beside the one for a backup.
+pub(super) async fn plan_night(s: &mut Session, dataset: &str, keep: Option<Keep>) -> Said<()> {
+    let ours: Vec<i64> = s.rows::<Value>("pool.snapshottask.query", json!([])).await?.iter().filter(|t| t["dataset"] == dataset && t["naming_schema"] == health::NIGHT).filter_map(|t| t["id"].as_i64()).collect();
+    let Some(Keep { days, hour }) = keep else {
+        for id in ours {
+            if s.call("pool.snapshottask.delete", json!([id, { "fixate_removal_date": true }])).await.is_err() {
+                s.call("pool.snapshottask.delete", json!([id])).await?;
+            }
+        }
+        return Ok(());
+    };
+    let task = json!({ "dataset": dataset, "recursive": false, "lifetime_value": days, "lifetime_unit": "DAY", "naming_schema": health::NIGHT, "enabled": true,
+        "schedule": { "minute": "0", "hour": hour.to_string(), "dom": "*", "month": "*", "dow": "*", "begin": "00:00", "end": "23:59" } });
+    match ours.first() {
+        Some(id) => s.call("pool.snapshottask.update", json!([id, task])).await?,
+        None => s.call("pool.snapshottask.create", json!([task])).await?,
+    };
+    Ok(())
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
@@ -1597,7 +1613,7 @@ pub(super) mod tests {
             Ok(match method {
                 "pool.snapshottask.query" => json!([
                     { "id": 21, "dataset": "tank/music", "naming_schema": crate::core::copies::SCHEMA, "enabled": true, "lifetime_value": 30, "lifetime_unit": "DAY" },
-                    { "id": 22, "dataset": "tank/music", "naming_schema": health::NIGHT, "enabled": true, "lifetime_value": 2, "lifetime_unit": "WEEK" }]),
+                    { "id": 22, "dataset": "tank/music", "naming_schema": health::NIGHT, "enabled": true, "lifetime_value": 2, "lifetime_unit": "WEEK", "schedule": { "hour": "3" }, "state": { "state": "FINISHED", "datetime": { "$date": 1_760_000_000_000i64 } } }]),
                 m if m.starts_with("pool.snapshottask.") => {
                     seen.lock().unwrap().push((m.into(), p.clone()));
                     json!({ "id": 23 })
@@ -1606,12 +1622,12 @@ pub(super) mod tests {
             })
         })
         .await;
-        assert_eq!(nas.nightly("tank/music", Some(30)).await.unwrap().nights, [("tank/music".to_string(), 14)]);
-        nas.nightly("tank/other", Some(14)).await.unwrap();
-        nas.nightly("tank/music", None).await.unwrap();
+        assert_eq!(nas.nightly(&["tank/music".into()], Some(Keep { days: 30, hour: 2 })).await.unwrap().nights, [health::Night { dataset: "tank/music".into(), days: 14, hour: 3, at: 1_760_000_000 }]);
+        nas.nightly(&["tank/other".into()], Some(Keep { days: 14, hour: 2 })).await.unwrap();
+        nas.nightly(&["tank/music".into()], None).await.unwrap();
         let l = did.lock().unwrap();
         assert_eq!(l.iter().map(|c| c.0.trim_start_matches("pool.snapshottask.")).collect::<Vec<_>>(), ["update", "create", "delete"]);
-        assert_eq!((&l[0].1[0], &l[0].1[1]["lifetime_value"], &l[1].1[0]["dataset"]), (&json!(22), &json!(30), &json!("tank/other")));
+        assert_eq!((&l[0].1[0], &l[0].1[1]["lifetime_value"], &l[0].1[1]["schedule"]["hour"], &l[1].1[0]["dataset"]), (&json!(22), &json!(30), &json!("2"), &json!("tank/other")));
         assert_eq!(l[2].1, json!([22, { "fixate_removal_date": true }]));
     }
 

@@ -7,6 +7,7 @@ use super::health::{holds, keep_text, since, Level, Made, Version, KEEP, STAYS};
 use super::history::{About, History};
 use super::machines::{size, Host, Machine, Node};
 use super::nas::Reading;
+use super::table::btn;
 use super::sheet::{day, ic, section, upper, when, Line, Meter, Sheet, BAD, GOOD, IDLE, LOOK};
 use super::watch::{Item, Place, Space, State, Warn};
 use super::weekly::{Weekly, DAYS};
@@ -22,12 +23,12 @@ pub fn of(used: u64, total: u64) -> String {
     }
 }
 
-fn meter(name: impl Into<String>, used: u64, total: u64, limit: u32) -> Meter {
+pub fn meter(name: impl Into<String>, used: u64, total: u64, limit: u32) -> Meter {
     let s = Space { name: String::new(), used, total };
     Meter { name: name.into(), text: of(used, total), part: if total == 0 { 0.0 } else { (used as f64 / total as f64) as f32 }, bad: s.percent() >= limit }
 }
 
-fn processor(part: f64, of: Option<u32>) -> Meter {
+pub fn processor(part: f64, of: Option<u32>) -> Meter {
     let p = (part * 100.0).round().clamp(0.0, 100.0);
     Meter { name: "Processor".into(), text: of.map_or(format!("{p}%"), |n| format!("{p}% of {n}")), part: part as f32, bad: false }
 }
@@ -80,7 +81,7 @@ fn icon_of(i: &Item) -> &'static str {
 }
 
 /// Without the full stop that a message of Windows has.
-fn open_end(t: &str) -> String {
+pub fn open_end(t: &str) -> String {
     t.trim().trim_end_matches('.').to_string()
 }
 
@@ -177,7 +178,7 @@ pub fn overview(o: &Overview) -> Sheet {
         l.last_mut().unwrap().action = "Show All".into();
         l.extend(o.history.latest(3).enumerate().map(event));
     }
-    Sheet { title: "Overview".into(), state: if !bad.is_empty() { BAD } else if n > 0 { LOOK } else { GOOD }, state_text: if n == 0 && !o.dismissed.is_empty() { "Nothing new".into() } else { looks(bad.len(), look) }, tools: vec!["Check Now".into()], lines: l, ..Default::default() }
+    Sheet { title: "Overview".into(), state: if !bad.is_empty() { BAD } else if n > 0 { LOOK } else { GOOD }, state_text: if n == 0 && !o.dismissed.is_empty() { "Nothing new".into() } else { looks(bad.len(), look) }, buttons: vec![btn("Check Now")], lines: l, ..Default::default() }
 }
 
 fn dismissed_rows(l: &mut Vec<Line>, all: &[(Item, i64)], opens: bool) {
@@ -200,7 +201,7 @@ pub fn dismissed(all: &[(Item, i64)]) -> Sheet {
     Sheet { title: "Dismissed Warnings".into(), lines: l, ..Default::default() }
 }
 
-fn count(n: usize, one: &str, more: &str) -> String {
+pub fn count(n: usize, one: &str, more: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { more })
 }
 
@@ -295,7 +296,7 @@ pub fn nas(address: &str, r: &Reading, temps: &BTreeMap<String, i64>, limit: u32
         0 => (GOOD, "Good".to_string()),
         _ => (BAD, "Problem".into()),
     };
-    Sheet { title: short.into(), state, state_text: word, tools: vec!["Check Now".into()], lines: l, ..Default::default() }
+    Sheet { title: short.into(), state, state_text: word, buttons: vec![btn("Check Now")], lines: l, ..Default::default() }
 }
 
 // ---------------------------------------------------------------- older versions
@@ -702,7 +703,7 @@ pub fn host(o: &OneHost) -> Sheet {
         n if n.updates > 0 => (LOOK, count(n.updates as usize, "update", "updates")),
         _ => (GOOD, "Running".into()),
     };
-    Sheet { title: host_name(h, &n.name), state, state_text: text, tools: vec!["Check Now".into()], lines: l, ..Default::default() }
+    Sheet { title: host_name(h, &n.name), state, state_text: text, buttons: vec![btn("Check Now")], lines: l, ..Default::default() }
 }
 
 // ---------------------------------------------------------------- the settings

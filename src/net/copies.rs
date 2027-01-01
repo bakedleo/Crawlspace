@@ -1,6 +1,7 @@
 //! Sets up, changes and ends the copies of datasets on another TrueNAS (core/copies.rs). It uses
 //! TrueNAS's own snapshot and replication tasks, so they go on without this PC.
 
+use crate::core::health::Keep;
 use crate::core::copies::{is_free, no_room, target, task, task_name, Copy, FOLDER, SCHEMA};
 use crate::net::nas::{number, Lent, Nas, Said, Session};
 use base64::Engine;
@@ -397,7 +398,11 @@ pub async fn change(from: &Nas, to: &Nas, c: &Copy, days: u32, hour: u32) -> Sai
     let t = now(&mut b, c).await?.ok_or("This copy is not renewed any more.")?;
     let o = Order { source: t.source, pool: String::new(), days, hour, into: None };
     let form = with(snapshots(&o), !t.off);
+    let all = a.rows::<Value>("pool.snapshottask.query", json!([])).await?;
+    let night = all.iter().any(|t| t["dataset"] == o.source.as_str() && t["naming_schema"] == crate::core::health::NIGHT && t["enabled"] == true);
     match tasks_of(&mut a, &o.source).await?.first() {
+        // (the backup takes the nightly snapshots of the dataset)
+        None if night => crate::net::nas::plan_night(&mut a, &o.source, Some(Keep { days, hour })).await.map(|_| Value::Null)?,
         Some(id) => a.call("pool.snapshottask.update", json!([id, form])).await?,
         // (somebody deleted it, so nothing new would be copied)
         None => a.call("pool.snapshottask.create", json!([form])).await?,
@@ -461,12 +466,17 @@ async fn no_more(from: Option<&Nas>, source: &str) -> Said<()> {
 }
 
 /// Ends it, and leaves the copy as it is. `shared`: another TrueNAS copies the same dataset, so its
-/// snapshots go on. Gives back what is good to know.
-pub async fn stop(from: Option<&Nas>, to: &Nas, c: &Copy, shared: bool) -> Said<String> {
+/// snapshots go on. `keep`: the source goes on with a snapshot each night, and each stays for so many
+/// days. Gives back what is good to know.
+pub async fn stop(from: Option<&Nas>, to: &Nas, c: &Copy, shared: bool, keep: Option<Keep>) -> Said<String> {
     let mut b = open(to).await?;
     let Some(t) = now(&mut b, c).await? else { return Ok(String::new()) };
     if t.went == crate::core::copies::Went::Running {
         return Err("It is being copied now. Wait until that is done.".into());
+    }
+    // (first of all, so that no night is without one)
+    if let (Some(from), Some(_)) = (from, keep) {
+        crate::net::nas::plan_night(&mut *open(from).await?, &t.source, keep).await.map_err(|why| format!("The snapshot schedule could not be kept, so nothing was changed. {why}"))?;
     }
     b.call("replication.delete", json!([t.id])).await?;
     if shared {
@@ -542,7 +552,7 @@ pub async fn take(from: Option<&Nas>, to: &Nas, c: &Copy, shared: bool, id: &str
         return Err(format!("There is a dataset called {id} already. Pick another name."));
     }
     // (first of all, so that the next night does not take back what is changed from now on)
-    let note = stop(from, to, c, shared).await?;
+    let note = stop(from, to, c, shared, None).await?;
     b.call("pool.dataset.update", json!([c.id, { "readonly": "OFF" }])).await.map_err(|e| format!("The copy is not renewed any more, but it is still read-only. {e}"))?;
     if id == c.id {
         return Ok(note);
@@ -834,6 +844,22 @@ mod tests {
         // the user keeps none any more: the backup needs its own again
         let did = run(false, false, json!([SCHEMA, NIGHT]), "FINISHED").await;
         assert_eq!((did.len(), did[0].0.as_str(), &did[0].1[0]["naming_schema"]), (1, "pool.snapshottask.create", &json!(SCHEMA)));
+    }
+
+    #[tokio::test]
+    async fn the_snapshot_schedule_can_stay_without_the_backup() {
+        let c = Copy { id: "pool/backups/nas-photos".into(), ..Default::default() };
+        for keep in [None, Some(Keep { days: 30, hour: 2 })] {
+            let ((a, la), (b, lb)) = (nas(true, "", json!([])).await, nas(false, "", one("FINISHED")).await);
+            assert_eq!(stop(Some(&a), &b, &c, false, keep).await, Ok(String::new()));
+            assert_eq!(names(&lb), ["replication.delete"]);
+            let did = la.lock().unwrap().clone();
+            assert_eq!(did.last().unwrap(), &("pool.snapshottask.delete".to_string(), json!([21, { "fixate_removal_date": true }])));
+            assert_eq!(did.len(), 1 + keep.is_some() as usize);
+            if keep.is_some() {
+                assert_eq!((&did[0].1[0]["naming_schema"], &did[0].1[0]["lifetime_value"]), (&json!(crate::core::health::NIGHT), &json!(30)));
+            }
+        }
     }
 
     #[tokio::test]

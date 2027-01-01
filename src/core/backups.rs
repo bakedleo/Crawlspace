@@ -1,13 +1,13 @@
 //! The page with all backups: the copies of datasets and those of machines, what runs now and how
 //! far it is. What a running backup of Proxmox says in its log is read here, too.
 
-use super::arrange::{One, Order};
 use super::copies::{Copy, Went};
 use super::hardware::Backup;
 use super::machines::{size, Machine};
-use super::pages::of;
-use super::sheet::{ic, section, upper, when, Line, Sheet, BAD, GOOD, IDLE, LOOK};
-use chrono::{DateTime, Local};
+use super::pages::{count, of};
+use super::table::{bar, btn, buttons, cell, col, dim, row, state, Btn, Cell, Col, List, Pick, Row, View};
+use super::sheet::{day, ic, upper, when, Line, BAD, GOOD, IDLE, LOOK};
+use chrono::{DateTime, Local, TimeZone};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -226,15 +226,25 @@ pub struct Host<'a> {
     pub board: Option<Result<&'a Board, &'a str>>,
 }
 
+/// A dataset that is no copy.
+pub struct Set<'a> {
+    /// Its TrueNAS, by its address.
+    pub nas: &'a str,
+    pub id: &'a str,
+    /// It gets a snapshot each night, and when it got the last one, in seconds.
+    pub nightly: bool,
+    pub taken: Option<i64>,
+    pub locked: bool,
+}
+
 pub struct Page<'a> {
     pub hosts: &'a [Host<'a>],
+    pub sets: &'a [Set<'a>],
     /// How many TrueNAS servers are connected, and whether one of them was not read yet.
     pub nas: usize,
     pub reading: bool,
     /// The address of the TrueNAS that has it, its short name, and the copy.
     pub copies: &'a [(&'a str, &'a str, &'a Copy)],
-    /// There are datasets without a backup that can get one.
-    pub more: bool,
     /// The keys of what is being started or stopped.
     pub starting: &'a [String],
     pub stopping: &'a [String],
@@ -242,6 +252,8 @@ pub struct Page<'a> {
     pub unstopped: &'a [String],
     /// Backups that the user stopped (Settings::stopped).
     pub stopped: &'a [String],
+    /// What snapshots of ended backups hold: how many bytes, and how many there are.
+    pub left: (u64, usize),
     pub now: DateTime<Local>,
 }
 
@@ -254,247 +266,238 @@ fn left(s: u64) -> String {
     }
 }
 
-/// The line of a backup that Proxmox makes now. `name`: of the machine that it is at.
-pub fn run_line(host: &str, r: &Run, name: Option<&str>, stopping: bool) -> Line {
-    let key = format!("run {host}/{}", r.id);
-    let n = &r.now;
-    let amount = if n.total > 0 { format!("{}. ", of(n.done, n.total)) } else { String::new() };
-    let rest = n.left.filter(|_| n.percent.is_some_and(|p| p < 100)).map(|s| format!("{}. ", upper(&left(s)))).unwrap_or_default();
-    let sub = if n.waits { "It waits for another backup on this host".to_string() } else { format!("{amount}{rest}Started {} on {}", when(r.started), r.node) };
-    let title = match (name, r.vmid()) {
-        (Some(n), _) => n.to_string(),
-        (None, Some(v)) => format!("VM {v}"),
-        (None, None) => "Backup Job".into(),
-    };
-    let question = if r.only.is_some() { "Stop this backup? What it has made so far goes. The machine stays on, and older backups stay" } else { "Stop this job? The machines that come after this one are not backed up then. Older backups stay" };
-    running(Line::progress(&key, ic::DESKTOP, title, sub, n.percent.map(|p| p as f32 / 100.0)), n.percent, n.waits, question, stopping)
-}
-
-fn copy_line(key: &str, on: &str, c: &Copy, stopping: bool, unstopped: bool) -> Option<Line> {
-    let t = c.task.as_ref().filter(|t| t.went == Went::Running)?;
-    let amount = if t.moved.total > 0 { format!("{}. ", t.moved.text()) } else { String::new() };
-    let sub = format!("{amount}From {} on {} to {on}", t.source, t.host);
-    let sub = if unstopped && !stopping { format!("It could not be stopped and goes on. {sub}") } else { sub };
-    let l = Line::progress(&format!("stop {key}"), ic::SHARE, last(&t.source), sub, t.moved.percent.map(|p| p as f32 / 100.0));
-    Some(running(l, t.moved.percent, false, "Stop copying now? The next backup copies what is missing then. Older versions stay", stopping)).map(|l| l.bad(unstopped && !stopping))
-}
-
-fn running(l: Line, percent: Option<u8>, waits: bool, question: &str, stopping: bool) -> Line {
-    let word = match percent {
-        _ if stopping => "Stopping…".into(),
-        _ if waits => "Waiting".into(),
-        Some(p) => format!("{p}%"),
-        None => "Running".into(),
-    };
-    l.state(LOOK, word).act("Stop").ask(question, "Stop").off(stopping)
-}
-
 fn last(id: &str) -> &str {
     id.rsplit('/').next().unwrap_or(id)
 }
 
-/// The line of a machine in the list.
-fn machine(p: &Page, host: &str, b: &Board, m: &Machine) -> Line {
-    let key = format!("vm {host}/{}", m.vmid);
-    let plan = b.plan(m.vmid);
-    let last = b.last.get(&m.vmid);
-    let now = p.now.timestamp();
-    let planned = match plan {
-        Some(p) if p.ours => format!("Each night at {} to {}", p.when, p.storage),
-        Some(p) => format!("By a job in Proxmox ({}) to {}", p.when, p.storage),
-        None => String::new(),
+fn short(address: &str) -> &str {
+    address.split('.').next().unwrap_or(address)
+}
+
+/// "Today 02:15", or only the day when it is longer ago: for a narrow column.
+fn at(seconds: i64, now: DateTime<Local>) -> Cell {
+    let t = upper(&when(seconds));
+    let days = Local.timestamp_opt(seconds, 0).single().map_or(0, |t| (now.date_naive() - t.date_naive()).num_days());
+    dim(if days > 1 { day(seconds) } else { t }).by(-seconds as f64)
+}
+
+fn never() -> Cell {
+    dim("").by(f64::MAX)
+}
+
+/// A backup that Proxmox makes now: how much of it is done.
+fn progress(n: &Progress, stopping: bool) -> Cell {
+    match n.percent {
+        _ if stopping => state(LOOK, "Stopping…"),
+        _ if n.waits => state(LOOK, "Waiting"),
+        Some(p) => bar(if n.total > 0 { of(n.done, n.total) } else { format!("{p}%") }, p as f32 / 100.0, false),
+        None => state(LOOK, "Running"),
+    }
+}
+
+const STOP_COPY: &str = "Stop this backup? What was sent is kept, and the next one goes on from there.";
+
+fn stop_run(r: &Run) -> &'static str {
+    if r.only.is_some() { "Stop this backup? What it has made so far goes. The machine stays on, and older backups stay." } else { "Stop this job? The machines that come after this one are not backed up then. Older backups stay." }
+}
+
+pub const SETS: &str = "backups of datasets";
+pub const MACHINES: &str = "backups of machines";
+
+fn cols(name: &'static str) -> Vec<Col> {
+    vec![col(name, 0), col("Back Up To", 100).wide(), if name == "Dataset" { col("Last Snapshot", 104).wide() } else { col("Size", 70).right().wide() }, col("Last Backup", 104), col("State", 130), col("", 172).right()]
+}
+
+fn dataset(p: &Page, address: &str, on: &str, c: &Copy, set: Option<&Set>) -> Row {
+    let key = format!("copy {address}/{}", c.id);
+    let (Some(t), name) = (&c.task, c.task.as_ref().map_or(c.name(), |t| last(&t.source))) else {
+        let word = if c.empty { "Not complete" } else { "Ended" };
+        return row(&key, format!("{} on {on}", c.name()), vec![cell(c.name()).icon(ic::SHARE), dim(on), never(), never(), state(IDLE, word), buttons([btn("Resume").off(c.empty && p.nas < 2)])]).opens().chip("Ended", true);
     };
-    let newest = match last {
-        Some(l) => format!("Last {}, {}{}", when(l.at), size(l.size), if plan.is_none() { format!(" on {}", l.id.split(':').next().unwrap_or_default()) } else { String::new() }),
-        None if !b.away.is_empty() => format!("{} does not answer, so nobody knows the last one", b.away.join(" and ")),
-        None => "No backup yet".into(),
-    };
-    let mut sub = [planned, newest].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(". ");
+    let stopping = p.stopping.contains(&format!("stop {key}"));
     let starting = p.starting.contains(&key);
-    let run = b.run_of(m.vmid);
-    // (one that came after the failure counts)
-    let failed = b.ended.get(&m.vmid).filter(|e| last.is_none_or(|l| l.at < e.at)).and_then(|e| Some((e, e.why.as_ref()?)));
-    let stopped = failed.is_some_and(|(e, why)| p.stopped.contains(&e.id) || why.contains("interrupted by signal"));
-    let days = last.map(|l| (now - l.at) / DAY);
-    let (dot, word) = match (plan, days) {
-        _ if run.is_some() => (LOOK, "Running".to_string()),
-        _ if starting => (LOOK, "Starting…".into()),
-        _ if stopped => {
-            sub = format!("It was stopped {}. {sub}", when(failed.map_or(0, |f| f.0.at)));
-            (IDLE, "Stopped".into())
+    let (now, acts) = match t.went {
+        _ if stopping => (state(LOOK, "Stopping…"), vec![]),
+        _ if starting => (state(LOOK, "Starting…"), vec![]),
+        Went::Running => {
+            let m = &t.moved;
+            let text = if m.total > 0 { m.text() } else { m.percent.map_or("Running".into(), |p| format!("{p}%")) };
+            let now = m.percent.map_or(state(LOOK, "Running"), |p| bar(text, p as f32 / 100.0, false));
+            (if p.unstopped.contains(&format!("stop {key}")) { state(BAD, "Could not be stopped") } else { now }, vec![btn("Stop").ask(STOP_COPY, "Stop"), btn("Pause")])
         }
-        _ if failed.is_some() => {
-            let (e, why) = failed.unwrap();
-            sub = format!("It failed {}: {}. {sub}", when(e.at), why.trim().trim_end_matches('.'));
-            (BAD, "Failed".into())
-        }
-        (Some(p), Some(d)) if d >= p.late() => (BAD, format!("{d} days old")),
-        (Some(_), Some(_)) => (GOOD, "Backed up".into()),
-        (Some(_), None) if !b.away.is_empty() => (IDLE, "Not known".into()),
-        (Some(_), None) => (IDLE, "Waiting".into()),
-        (None, Some(_)) => (IDLE, "By hand".into()),
-        (None, None) => (IDLE, "No backup".into()),
+        Went::Good => (state(GOOD, "Up to date"), vec![btn("Back Up Now")]),
+        Went::Bad => (state(BAD, "Failed"), vec![btn("Log"), btn("Try Again")]),
+        Went::Waiting => (state(IDLE, "Waiting"), vec![btn("Back Up Now")]),
+        Went::Stopped => (state(IDLE, t.moved.percent.map_or("Stopped".into(), |p| format!("Stopped at {p}%"))), vec![btn("Resume")]),
+        Went::Off => (state(LOOK, t.moved.percent.filter(|p| *p < 100).map_or("Paused".into(), |p| format!("Paused at {p}%"))), vec![btn("Resume")]),
     };
-    let mut l = Line::row(&key, ic::DESKTOP, &m.name, sub).state(dot, word).bad(dot == BAD);
-    l.opens = !m.container;
-    if !m.container && run.is_none() && !b.stores.is_empty() {
-        l = l.act("Back Up Now").off(starting);
+    let taken = set.and_then(|s| s.taken);
+    row(&key, format!("{name} on {}", short(&t.host)), vec![cell(name).icon(ic::SHARE), dim(on), taken.map_or(never(), |t| at(t, p.now)), t.at.map_or(never(), |t| at(t / 1000, p.now)), now, buttons(acts)])
+        .opens()
+        .picks(set.is_some())
+        .chip("Problems", t.went == Went::Bad)
+        .chip("Running", t.went == Went::Running)
+        .chip("Paused", t.went == Went::Off)
+}
+
+/// The tab Datasets. `picks` and `bulk`: what can be done with several.
+pub fn datasets(p: &Page, picks: Vec<Pick>, bulk: Vec<Btn>, v: &mut View) -> Vec<Line> {
+    let set_of = |c: &Copy| {
+        let t = c.task.as_ref()?;
+        p.sets.iter().find(|s| s.id == t.source && s.nas.split(':').next().unwrap_or_default().eq_ignore_ascii_case(&t.host))
+    };
+    let mut rows: Vec<Row> = p.copies.iter().map(|(a, on, c)| dataset(p, a, on, c, set_of(c))).collect();
+    let has = |s: &Set| p.copies.iter().any(|(_, _, c)| set_of(c).is_some_and(|o| o.nas == s.nas && o.id == s.id));
+    rows.extend(p.sets.iter().filter(|s| !has(s)).map(|s| {
+        let word = if s.locked { "Locked" } else if s.nightly { "Snapshots only" } else { "Off" };
+        row(format!("set {}/{}", s.nas, s.id), format!("{} on {}", last(s.id), short(s.nas)), vec![cell(last(s.id)).icon(ic::SHARE), dim(""), s.taken.map_or(never(), |t| at(t, p.now)), never(), state(IDLE, word), Cell::default()])
+            .opens()
+            .picks(!s.locked)
+            .chip("No Backup", true)
+    }));
+    let empty = match p.nas {
+        0 => ("No TrueNAS Yet".to_string(), "Connect one under Settings".to_string()),
+        _ if p.reading => ("Asking the TrueNAS servers…".into(), String::new()),
+        _ => ("No Datasets Yet".into(), "Add one under Storage".into()),
+    };
+    let mut l = List {
+        key: SETS,
+        cols: cols("Dataset"),
+        chips: vec![("Problems", Some(BAD)), ("Running", Some(LOOK)), ("Paused", Some(LOOK)), ("No Backup", None), ("Ended", None)],
+        rows,
+        picks,
+        bulk,
+        empty,
+        ..Default::default()
+    }
+    .lines(v);
+    if p.left.1 > 0 {
+        l.push(Line::gap("before left"));
+        let mut r = Line::row("left", ic::CAMERA, format!("Leftover snapshots: {}", size(p.left.0)), "From ended backups. What they need to resume stays").act("Clean Up");
+        r.other = "Show".into();
+        r.question = format!("Delete {} that no backup needs any more? This frees {}.", count(p.left.1, "snapshot", "snapshots"), size(p.left.0));
+        r.yes = "Delete".into();
+        l.push(r);
     }
     l
 }
 
-fn dataset(p: &Page, address: &str, on: &str, c: &Copy) -> Line {
-    let key = format!("copy {address}/{}", c.id);
-    let (went, word, about) = c.about(p.now);
-    let dot = match went {
-        Went::Good => GOOD,
-        Went::Running => LOOK,
-        Went::Bad => BAD,
-        Went::Waiting | Went::Stopped | Went::Off => IDLE,
+fn machine(p: &Page, host: &str, b: &Board, m: &Machine) -> Row {
+    let key = format!("vm {host}/{}", m.vmid);
+    let plan = b.plan(m.vmid);
+    let last = b.last.get(&m.vmid);
+    let to = plan.map(|p| p.storage.as_str()).or(last.and_then(|l| l.id.split(':').next())).unwrap_or_default();
+    let run = b.run_of(m.vmid);
+    // (one that came after the failure counts)
+    let failed = b.ended.get(&m.vmid).filter(|e| last.is_none_or(|l| l.at < e.at)).and_then(|e| Some((e, e.why.as_ref()?)));
+    let stopped = failed.is_some_and(|(e, why)| p.stopped.contains(&e.id) || why.contains("interrupted by signal"));
+    let days = last.map(|l| (p.now.timestamp() - l.at) / DAY);
+    let starting = p.starting.contains(&key);
+    let now = match (plan, days) {
+        _ if run.is_some() => progress(&run.unwrap().now, run.is_some_and(|r| p.stopping.contains(&format!("run {host}/{}", r.id)))),
+        _ if starting => state(LOOK, "Starting…"),
+        _ if stopped => state(IDLE, "Stopped"),
+        _ if failed.is_some() => state(BAD, "Failed"),
+        (Some(p), Some(d)) if d >= p.late() => state(BAD, format!("{d} days old")),
+        (Some(_), Some(_)) => state(GOOD, "Up to date"),
+        (Some(_), None) if !b.away.is_empty() => state(IDLE, "Not known"),
+        (Some(_), None) => state(IDLE, "Waiting"),
+        (None, Some(_)) => state(IDLE, "By hand"),
+        (None, None) => state(IDLE, "Off"),
     };
-    let about = if c.task.is_some() { format!("To {on}. {about}") } else { format!("On {on}. {about}") };
-    let word = if p.starting.contains(&key) { "Starting…" } else if went == Went::Running { "Running" } else { word };
-    let l = Line::row(&key, ic::SHARE, c.task.as_ref().map_or(c.name(), |t| last(&t.source)), about.trim_end_matches('.')).state(dot, word).bad(dot == BAD).opens();
-    if c.task.as_ref().is_some_and(|t| !t.off) && went != Went::Running { l.act("Back Up Now").off(p.starting.contains(&key)) } else { l }
+    let bad = now.dot == Some(BAD);
+    let mut acts = vec![];
+    match run {
+        Some(r) => acts.push(btn("Stop").ask(stop_run(r), "Stop").off(p.stopping.contains(&format!("run {host}/{}", r.id)))),
+        None if m.container || b.stores.is_empty() => {}
+        None => acts.push(btn(if bad && failed.is_some() && !stopped { "Try Again" } else { "Back Up Now" }).off(starting)),
+    }
+    let mut r = row(&key, &m.name, vec![cell(&m.name).icon(ic::DESKTOP), dim(to), last.map_or(dim("").by(0.0), |l| dim(size(l.size)).by(l.size as f64)), last.map_or(never(), |l| at(l.at, p.now)), now, buttons(acts)])
+        .below(format!("host {host}"))
+        .picks(!m.container && !b.stores.is_empty())
+        .chip("Problems", bad)
+        .chip("Running", run.is_some())
+        .chip("No Backup", plan.is_none());
+    r.opens = !m.container;
+    r
 }
 
-/// What runs now, each with its Stop.
-pub fn runs(p: &Page) -> Vec<Line> {
-    let mut runs: Vec<Line> = p.copies.iter().filter_map(|(a, on, c)| {
-        let key = format!("copy {a}/{}", c.id);
-        copy_line(&key, on, c, p.stopping.contains(&format!("stop {key}")), p.unstopped.contains(&format!("stop {key}")))
-    }).collect();
+/// The tab Machines.
+pub fn machines(p: &Page, bulk: Vec<Btn>, v: &mut View) -> Vec<Line> {
+    let (mut heads, mut rows) = (vec![], vec![]);
+    for h in p.hosts {
+        let (word, all) = match h.board {
+            None => (state(LOOK, "Connecting…"), vec![]),
+            Some(Err(_)) => (state(BAD, "Not connected"), vec![]),
+            Some(Ok(b)) => {
+                let word = if !b.stores.is_empty() { Cell::default() } else if b.away.is_empty() { state(IDLE, "No storage") } else { state(BAD, "Storage is away") };
+                (word, h.machines.iter().map(|m| machine(p, h.id, b, m)).collect())
+            }
+        };
+        heads.push(row(format!("host {}", h.id), h.name, vec![cell(h.name).icon(ic::SERVER).bold(), Cell::default(), Cell::default(), Cell::default(), word, Cell::default()]));
+        rows.extend(all);
+    }
+    let none = p.hosts.iter().any(|h| matches!(h.board, Some(Ok(b)) if b.stores.is_empty() && b.away.is_empty()));
+    let mut l = List {
+        key: MACHINES,
+        cols: cols("Machine"),
+        chips: vec![("Problems", Some(BAD)), ("Running", Some(LOOK)), ("No Backup", None)],
+        group: "Host",
+        heads,
+        rows,
+        bulk,
+        empty: ("No Proxmox Host Yet".into(), "Connect one under Settings".into()),
+        ..Default::default()
+    }
+    .lines(v);
+    if none {
+        l.push(Line::hint("no store", "Add a storage for backups in Proxmox, such as a backup server, and it appears here."));
+    }
+    l
+}
+
+/// How many have a problem: of the datasets, and of the machines.
+pub fn problems(p: &Page) -> (usize, usize) {
+    let sets = p.copies.iter().filter(|(_, _, c)| c.task.as_ref().is_some_and(|t| t.went == Went::Bad)).count();
+    let vms = p.hosts.iter().filter_map(|h| Some((h, h.board?.ok()?))).flat_map(|(h, b)| h.machines.iter().map(move |m| machine(p, h.id, b, m))).filter(|r| r.chips.contains(&"Problems")).count();
+    (sets, vms)
+}
+
+/// What runs now, for Overview and Activity. Each row: what it is, how far, when it began, Stop.
+pub fn runs(p: &Page) -> Vec<Row> {
+    let line = |key: String, name: String, now: Cell, began: String, ask: &str, stopping: bool| row(key, &name, vec![cell(format!("Backup of {name}")).icon(ic::SHIELD), now, dim(began), buttons([btn("Stop").ask(ask, "Stop").off(stopping)])]);
+    let mut out: Vec<Row> = vec![];
+    for (a, on, c) in p.copies {
+        let Some(t) = c.task.as_ref().filter(|t| t.went == Went::Running) else { continue };
+        let key = format!("stop copy {a}/{}", c.id);
+        let stopping = p.stopping.contains(&key);
+        let now = match t.moved.percent {
+            _ if stopping => state(LOOK, "Stopping…"),
+            _ if p.unstopped.contains(&key) => state(BAD, "It could not be stopped and goes on"),
+            Some(n) => bar(if t.moved.total > 0 { format!("{} to {on}", t.moved.text()) } else { format!("{n}% to {on}") }, n as f32 / 100.0, false),
+            None => state(LOOK, format!("To {on}")),
+        };
+        out.push(line(key, last(&t.source).into(), now, String::new(), STOP_COPY, stopping));
+    }
     for h in p.hosts {
         let Some(Ok(b)) = h.board else { continue };
         for r in &b.runs {
-            let name = r.vmid().and_then(|v| h.machines.iter().find(|m| m.vmid == v)).map(|m| m.name.as_str());
-            runs.push(run_line(h.id, r, name, p.stopping.contains(&format!("run {}/{}", h.id, r.id))));
+            let name = r.vmid().map_or("several machines".into(), |v| h.machines.iter().find(|m| m.vmid == v).map_or(format!("VM {v}"), |m| m.name.clone()));
+            let key = format!("run {}/{}", h.id, r.id);
+            let stopping = p.stopping.contains(&key);
+            let mut now = progress(&r.now, stopping);
+            if let Some(s) = r.now.left.filter(|_| now.part.is_some() && r.now.percent.is_some_and(|p| p < 100)) {
+                now.text += &format!(", {}", left(s));
+            }
+            out.push(line(key, name, now, format!("Started {}", Local.timestamp_opt(r.started, 0).single().map_or(String::new(), |t| t.format("%H:%M").to_string())), stop_run(r), stopping));
         }
     }
-    runs
+    out
 }
 
-/// The rows that the search and Show leave, below the headings that they belong to.
-fn arranged(rows: Vec<(String, Line, i64)>, find: &str, o: &mut Order) -> BTreeMap<String, Vec<Line>> {
-    let find = find.trim().to_lowercase();
-    let all = rows
-        .iter()
-        .map(|(below, l, last)| {
-            let name = l.title.to_lowercase();
-            One {
-                key: l.key.clone(),
-                found: name.contains(&find) || l.sub.to_lowercase().contains(&find),
-                fits: match o.filter() {
-                    "Needs a Look" => l.state == BAD,
-                    "No Backup" => l.state_text == "No backup",
-                    _ => true,
-                },
-                rank: match o.sort() {
-                    // (the ones to look at come first)
-                    "State" => ([BAD, LOOK, IDLE, GOOD].iter().position(|s| *s == l.state).unwrap_or(4) as i64, name),
-                    // (the oldest first, as that is what one looks for)
-                    "Last Backup" => (*last, name),
-                    _ => (0, name),
-                },
-                group: (0, below.clone()),
-                unread: false,
-            }
-        })
-        .collect();
-    let mut rows: Vec<Option<Line>> = rows.into_iter().map(|r| Some(r.1)).collect();
-    o.place(all).into_iter().map(|g| (g.title, g.rows.into_iter().filter_map(|i| rows[i].take()).collect())).collect()
-}
-
-/// The page Backups.
-pub fn page(p: &Page, find: &str, o: &mut Order) -> Sheet {
-    let mut l = vec![];
-    // (with the heading that each is below, and when its last backup was)
-    let mut rows: Vec<(String, Line, i64)> = p.copies.iter().map(|(a, on, c)| (String::new(), dataset(p, a, on, c), c.task.as_ref().and_then(|t| t.at).unwrap_or(0) / 1000)).collect();
-    for h in p.hosts {
-        let Some(Ok(b)) = h.board else { continue };
-        // (without a place, only what there is already is worth a line)
-        let all = h.machines.iter().filter(|m| !b.stores.is_empty() && !m.container || b.last.contains_key(&m.vmid) || b.plan(m.vmid).is_some());
-        rows.extend(all.map(|m| (h.id.to_string(), machine(p, h.id, b, m), b.last.get(&m.vmid).map_or(0, |l| l.at))));
-    }
-    let bad = rows.iter().filter(|r| r.1.state == BAD).count();
-    let had: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
-    let mut rows = arranged(rows, find, o);
-    let mut below = |l: &mut Vec<Line>, id: &str| match rows.remove(id) {
-        Some(all) => l.extend(all),
-        None if had.iter().any(|h| h == id) => l.push(Line::hint(&format!("fits {id}"), "Nothing here fits.")),
-        None => {}
-    };
-    section(&mut l, "Running Now", "");
-    let mut runs = runs(p);
-    let running = runs.len();
-    if runs.is_empty() {
-        runs.push(Line::row("nothing", ic::CHECK, "Nothing Is Running", "A backup shows here how far it is, and can be stopped"));
-    }
-    l.extend(runs);
-
-    section(&mut l, "Datasets", "Copies on another TrueNAS, which nobody can change");
-    if p.more {
-        l.last_mut().unwrap().action = "Add".into();
-    }
-    if p.copies.is_empty() {
-        let (title, sub) = match p.nas {
-            0 => ("No TrueNAS Yet", "Connect two on the Connections page to copy datasets from one to the other"),
-            1 => ("No Second TrueNAS", "Connect another one on the Connections page to copy datasets to it"),
-            _ if p.reading => ("Asking the TrueNAS Servers…", ""),
-            _ => ("No Backups Yet", "Press Add to pick a dataset that is copied each night"),
-        };
-        l.push(Line::row("no copies", ic::SHARE, title, sub));
-    }
-    below(&mut l, "");
-
-    for h in p.hosts {
-        let at = l.len() + 1;
-        section(&mut l, if p.hosts.len() > 1 { h.name } else { "Machines" }, "");
-        // (a server can be called like another section)
-        l[at - 1].key = format!("gap {}", h.id);
-        l[at].key = format!("machines {}", h.id);
-        if p.hosts.len() > 1 {
-            l[at].title = format!("Machines on {}", h.name);
-        }
-        let b = match h.board {
-            None => {
-                l.push(Line::row(&format!("asking {}", h.id), ic::CLOCK, "Asking Proxmox…", ""));
-                continue;
-            }
-            Some(Err(why)) => {
-                l.push(Line::row(&format!("asking {}", h.id), ic::WARNING, "Proxmox Did Not Answer", why.trim_end_matches('.')).bad(true));
-                continue;
-            }
-            Some(Ok(b)) => b,
-        };
-        if b.stores.is_empty() {
-            l.push(if b.away.is_empty() {
-                Line::row(&format!("no store {}", h.id), ic::SHIELD, "No Place for Backups Yet", "Add a storage for backups in Proxmox, such as your backup server, and it appears here")
-            } else {
-                Line::row(&format!("no store {}", h.id), ic::WARNING, format!("{} Does Not Answer", b.away.join(" and ")), "Proxmox can’t reach this storage for backups now").bad(true)
-            });
-        } else {
-            l[at].sub = format!("To {}", b.stores.join(" and "));
-        }
-        below(&mut l, h.id);
-    }
-    let (state, text) = match (bad, running) {
-        (0, 0) => (GOOD, "No problem".to_string()),
-        (0, n) => (LOOK, format!("{n} running")),
-        (1, _) => (BAD, "1 problem".into()),
-        (n, _) => (BAD, format!("{n} problems")),
-    };
-    Sheet { title: "Backups".into(), state, state_text: text, tools: vec!["Check Now".into()], lines: l, ..Default::default() }
-}
-
-/// The datasets that have no backup yet, to pick one. Each: its key, name, and a line about it.
-pub fn pick(all: &[(String, String, String)]) -> Sheet {
-    let mut l = vec![Line::hint("how", "Pick a dataset. The next page asks where its copies go and when.")];
-    if all.is_empty() {
-        l.push(Line::row("none", ic::CHECK, "All Have a Backup", "Encrypted datasets and those that are locked can’t get one here"));
-    }
-    l.extend(all.iter().map(|(key, name, about)| Line::row(&format!("add {key}"), ic::STORAGE, name, about).opens()));
-    Sheet { title: "Add a Dataset".into(), lines: l, ..Default::default() }
+/// The table of what runs now.
+pub fn running(rows: Vec<Row>) -> Line {
+    super::table::plain("running", vec![col("", 210), col("", 0), col("", 100).wide(), col("", 70).right()], rows)
 }
 
 /// The demo: what runs on the first host, and what there is on both.
@@ -580,56 +583,68 @@ mod tests {
         Copy { id: "pool/backups/nas-photos".into(), path: "/mnt/x".into(), used: 5 << 30, task: Some(Task { id: 1, source: "tank/photos".into(), host: "nas.lan".into(), days: 30, hour: 2, went, at: Some(Local::now().timestamp_millis()), whole: true, moved: Moved { percent, sent: 12 << 30, total: 48 << 30 }, ..Default::default() }), ..Default::default() }
     }
 
-    fn line<'a>(s: &'a Sheet, key: &str) -> &'a Line {
-        s.lines.iter().find(|l| l.key == key).unwrap_or_else(|| panic!("{key} in {:#?}", s.lines.iter().map(|l| &l.key).collect::<Vec<_>>()))
+    fn find<'a>(l: &'a [Line], key: &str) -> &'a Row {
+        l.iter().filter_map(|l| l.table.as_ref()).flat_map(|t| &t.rows).find(|r| r.key == key).unwrap_or_else(|| panic!("no {key}"))
     }
 
-    fn shown<'a>(board: &'a Board, machines: &'a [Machine], copies: &'a [(&'a str, &'a str, &'a Copy)], stopping: &'a [String], stopped: &'a [String]) -> Sheet {
-        page(&Page { hosts: &[Host { id: "attic", name: "Attic", machines, board: Some(Ok(board)) }], nas: 2, reading: false, copies, more: true, starting: &[], stopping, unstopped: &[], stopped, now: Local::now() }, "", &mut Order::new(&super::super::arrange::BACKUPS))
+    fn acts(r: &Row) -> Vec<&str> {
+        r.cells.iter().flat_map(|c| &c.buttons).filter(|b| !b.off).map(|b| b.text.as_str()).collect()
+    }
+
+    fn with<R>(board: &Board, machines: &[Machine], copies: &[(&str, &str, &Copy)], sets: &[Set], stopping: &[String], stopped: &[String], make: impl Fn(&Page) -> R) -> R {
+        make(&Page { hosts: &[Host { id: "attic", name: "Attic", machines, board: Some(Ok(board)) }], sets, nas: 2, reading: false, copies, starting: &[], stopping, unstopped: &[], stopped, left: (0, 0), now: Local::now() })
     }
 
     #[test]
     fn what_runs_can_be_stopped() {
-        let now = Local::now().timestamp();
         let hosts = super::super::machines::demo();
-        let (b, c) = (demo("attic", now), copy(Went::Running, Some(25)));
+        let (b, c) = (demo("attic", Local::now().timestamp()), copy(Went::Running, Some(25)));
+        let vms = &hosts[0].reading.machines;
         let copies = [("nas-2.lan", "nas-2", &c)];
-        let s = shown(&b, &hosts[0].reading.machines, &copies, &[], &[]);
-        assert_eq!((s.state, s.state_text.as_str()), (LOOK, "2 running"));
-        let l = line(&s, "stop copy nas-2.lan/pool/backups/nas-photos");
-        assert_eq!((l.action.as_str(), l.state_text.as_str(), l.meters[0].part, l.question.is_empty()), ("Stop", "25%", 0.25, false));
-        let key = format!("run attic/{}", demo_id("pve", 102));
-        let l = line(&s, &key);
-        assert_eq!((l.title.as_str(), l.state_text.as_str(), l.off), ("home-assistant", "20%", false));
-        assert!(l.sub.starts_with("32 of 160 GB. About 9 minutes left. Started "), "{}", l.sub);
-        // it runs, so its own line can't start another one
-        assert_eq!((line(&s, "vm attic/102").action.as_str(), line(&s, "vm attic/101").action.as_str()), ("", "Back Up Now"));
-        assert_eq!((line(&s, "vm attic/101").state_text.as_str(), line(&s, "vm attic/104").state_text.as_str(), line(&s, "vm attic/103").state_text.as_str()), ("Backed up", "By hand", "No backup"));
-        let s = shown(&b, &hosts[0].reading.machines, &copies, &[key.clone()], &[]);
-        assert!(line(&s, &key).off && line(&s, &key).state_text == "Stopping…");
-        // each line has a key of its own
-        let mut keys: Vec<&String> = s.lines.iter().map(|l| &l.key).collect();
-        let n = keys.len();
-        keys.sort();
-        keys.dedup();
-        assert_eq!(keys.len(), n);
+        let all = with(&b, vms, &copies, &[], &[], &[], runs);
+        assert_eq!(all.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), ["stop copy nas-2.lan/pool/backups/nas-photos", &format!("run attic/{}", demo_id("pve", 102))]);
+        assert_eq!((all[0].cells[1].part, acts(&all[0])), (Some(0.25), vec!["Stop"]));
+        assert!(all[1].cells[1].text.starts_with("32 of 160 GB, about 9 minutes left"), "{}", all[1].cells[1].text);
+        let l = with(&b, vms, &copies, &[], &[], &[], |p| machines(p, vec![], &mut View::default()));
+        // it runs, so its own row can't start another one
+        assert_eq!((acts(find(&l, "vm attic/102")), acts(find(&l, "vm attic/101"))), (vec!["Stop"], vec!["Back Up Now"]));
+        assert_eq!(["101", "104", "103"].map(|n| find(&l, &format!("vm attic/{n}")).cells[4].text.clone()), ["Up to date", "By hand", "Off"]);
+        let stopping = [all[1].key.clone()];
+        let all = with(&b, vms, &copies, &[], &stopping, &[], runs);
+        assert!(acts(&all[1]).is_empty() && all[1].cells[1].text == "Stopping…");
+    }
+
+    #[test]
+    fn each_dataset_is_there_once() {
+        let b = Board::default();
+        let c = copy(Went::Off, Some(41));
+        let ended = Copy { id: "pool/backups/nas-old".into(), task: None, ..copy(Went::Good, None) };
+        let set = |id: &'static str, nightly| Set { nas: "nas.lan", id, nightly, taken: None, locked: false };
+        let sets = [set("tank/photos", true), set("tank/games", true), set("tank/tmp", false)];
+        let l = with(&b, &[], &[("nas-2.lan", "nas-2", &c), ("nas-2.lan", "nas-2", &ended)], &sets, &[], &[], |p| datasets(p, vec![], vec![], &mut View::default()));
+        let t = l.iter().find_map(|l| l.table.as_ref()).unwrap();
+        assert_eq!(t.rows.iter().map(|r| (r.cells[0].text.as_str(), r.cells[4].text.as_str(), r.picks)).collect::<Vec<_>>(), [("games", "Snapshots only", true), ("nas-old", "Ended", false), ("photos", "Paused at 41%", true), ("tmp", "Off", true)]);
+        assert_eq!(acts(find(&l, "copy nas-2.lan/pool/backups/nas-photos")), ["Resume"]);
+        let chips = &l[0].chips;
+        assert_eq!(chips.iter().map(|c| (c.title.as_str(), c.count)).collect::<Vec<_>>(), [("All", 4), ("Paused", 1), ("No Backup", 2), ("Ended", 1)]);
     }
 
     #[test]
     fn a_failure_is_told_and_a_stop_is_none() {
-        let now = Local::now().timestamp();
         let hosts = super::super::machines::demo();
-        let b = demo("basement", now);
-        let s = shown(&b, &hosts[1].reading.machines, &[], &[], &[]);
-        assert_eq!((s.state, s.state_text.as_str()), (BAD, "1 problem"));
-        assert!(line(&s, "vm attic/102").sub.contains("backup-server has no space left. Each night at 03:00"));
-        assert_eq!(line(&s, "nothing").title, "Nothing Is Running");
-        let s = shown(&b, &hosts[1].reading.machines, &[], &[], &["x".to_string()]);
-        assert_eq!((s.state, line(&s, "vm attic/102").state_text.as_str()), (GOOD, "Stopped"));
+        let b = demo("basement", Local::now().timestamp());
+        let vms = &hosts[1].reading.machines;
+        let list = |p: &Page| machines(p, vec![], &mut View::default());
+        let l = with(&b, vms, &[], &[], &[], &[], list);
+        assert_eq!((find(&l, "vm attic/102").cells[4].text.as_str(), acts(find(&l, "vm attic/102"))), ("Failed", vec!["Try Again"]));
+        assert_eq!(with(&b, vms, &[], &[], &[], &[], problems), (0, 1));
+        let stopped = ["x".to_string()];
+        let l = with(&b, vms, &[], &[], &[], &stopped, list);
+        assert_eq!(find(&l, "vm attic/102").cells[4].text, "Stopped");
         // a storage that is away is no proof that there is no backup
         let away = Board { away: vec!["pbs".into()], plans: b.plans.clone(), ..Default::default() };
-        let s = shown(&away, &hosts[1].reading.machines, &[], &[], &[]);
-        assert!(line(&s, "no store attic").title == "pbs Does Not Answer" && line(&s, "vm attic/101").state_text == "Not known");
+        let l = with(&away, vms, &[], &[], &[], &[], list);
+        assert_eq!((find(&l, "host attic").cells[4].text.as_str(), find(&l, "vm attic/101").cells[4].text.as_str()), ("Storage is away", "Not known"));
         assert_eq!(b.store_for(101).as_deref(), Some("backup-server"));
         assert_eq!(away.store_for(101), None);
     }

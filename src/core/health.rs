@@ -27,7 +27,8 @@ pub struct Alert {
     pub pool: String,
 }
 
-/// A check of all files in a pool (a scrub), or a drive that is being filled again.
+/// What ZFS tells of a pool: its last check for damaged files (a scrub), or the last time that the
+/// data of a disk was written again (a resilver). Only the newer one of the two is known.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Scrub {
     pub running: bool,
@@ -59,6 +60,8 @@ pub struct Drive {
     /// ONLINE and so on, from its pool.
     pub status: String,
     pub errors: u64,
+    /// The same, apart: read, write and checksum.
+    pub counts: [u64; 3],
     pub size: u64,
     pub serial: String,
     pub model: String,
@@ -161,11 +164,12 @@ fn walk(v: &Value, pool: &str, out: &mut Vec<Drive>) {
         return kids.iter().for_each(|k| walk(k, pool, out));
     }
     let s = &v["stats"];
-    let errors = ["read_errors", "write_errors", "checksum_errors"].iter().filter_map(|k| s[*k].as_u64()).sum();
+    let counts = ["read_errors", "write_errors", "checksum_errors"].map(|k| s[k].as_u64().unwrap_or(0));
+    let errors = counts.iter().sum();
     // (one that is gone has no name any more but that of its place)
     let name = [&v["disk"], &v["device"], &v["name"]].into_iter().map(text).find(|n| !n.is_empty()).unwrap_or_default();
     if !name.is_empty() {
-        out.push(Drive { name, pool: pool.into(), status: text(&v["status"]), errors, ..Default::default() });
+        out.push(Drive { name, pool: pool.into(), status: text(&v["status"]), errors, counts, ..Default::default() });
     }
 }
 
@@ -208,17 +212,32 @@ pub fn temperature(v: &Value, disk: &str) -> Option<i64> {
 }
 
 impl Drive {
-    /// 0 good, 2 problem, 3 not in use; and the word for it.
+    /// 0 good, 2 problem, 3 not in use; and the word for it, the same one as on the TrueNAS.
     pub fn state(&self) -> (i32, String) {
         if self.pool.is_empty() {
             return (3, "Not in use".into());
         }
         match self.status.as_str() {
-            "" | "ONLINE" | "AVAIL" | "INUSE" if self.errors == 0 => (0, "Good".into()),
+            "" | "ONLINE" | "AVAIL" | "INUSE" if self.errors == 0 => (0, "Online".into()),
             "" | "ONLINE" | "AVAIL" | "INUSE" => (2, if self.errors == 1 { "1 error".into() } else { format!("{} errors", self.errors) }),
-            "OFFLINE" => (2, "Off".into()),
-            "REMOVED" | "UNAVAIL" => (2, "Gone".into()),
-            _ => (2, "Broken".into()),
+            "OFFLINE" => (2, "Offline".into()),
+            "REMOVED" => (2, "Removed".into()),
+            "UNAVAIL" => (2, "Unavailable".into()),
+            "DEGRADED" => (2, "Degraded".into()),
+            _ => (2, "Faulted".into()),
+        }
+    }
+
+    /// What that word means, or "".
+    fn meaning(&self) -> &'static str {
+        match self.status.as_str() {
+            _ if self.pool.is_empty() => "",
+            "" | "ONLINE" | "AVAIL" | "INUSE" => "",
+            "OFFLINE" => "It was taken offline on the TrueNAS",
+            "REMOVED" => "It was taken out, or lost its connection",
+            "UNAVAIL" => "The TrueNAS can’t open it",
+            "DEGRADED" => "It has too many errors, but the pool still uses it",
+            _ => "It has too many errors, so the pool no longer uses it",
         }
     }
 
@@ -238,12 +257,15 @@ impl Drive {
         if !self.serial.is_empty() {
             all += &format!("{}Serial number {}", if all.is_empty() { "" } else { ". " }, self.serial);
         }
+        if !self.meaning().is_empty() {
+            all += &format!("{}{}", if all.is_empty() { "" } else { ". " }, self.meaning());
+        }
         all
     }
 }
 
 /// As it is printed on the drive, which counts in thousands.
-fn drive_size(bytes: u64) -> String {
+pub fn drive_size(bytes: u64) -> String {
     let gb = bytes as f64 / 1e9;
     if gb >= 950.0 {
         let tb = gb / 1000.0;
@@ -271,7 +293,7 @@ impl Health {
             let names = drives.iter().map(|d| if d.serial.is_empty() { d.name.clone() } else { format!("{} (serial number {})", d.name, d.serial) }).collect::<Vec<_>>().join(", ");
             let works = match p.status.as_str() {
                 "ONLINE" => "still works",
-                "DEGRADED" => "still works, but another failed disk can mean that files are lost",
+                "DEGRADED" => "is degraded: it still works, but another failed disk can mean that files are lost",
                 _ => "does not work",
             };
             if !drives.is_empty() {
@@ -283,12 +305,27 @@ impl Health {
                     marks.insert(format!("errors {id}"), d.errors);
                     marks.insert(format!("state {id}"), rank(&d.status));
                 }
-                all.push((format!("drive {on} {}", p.name), format!("{on} Has {} with Errors", if many { format!("{} Disks", drives.len()) } else { "a Disk".into() }), format!("{names} in {}. The pool {works}. Replace {} soon", p.name, if many { "them" } else { "it" }), marks));
+                // (all of them in the same state, or just some with a problem)
+                let same = |word: &str| drives.iter().all(|d| d.state().1 == word);
+                let errors = drives.iter().all(|d| d.errors > 0 && d.meaning().is_empty());
+                let which = ["Faulted", "Degraded", "Offline", "Removed", "Unavailable"].into_iter().find(|w| same(w));
+                let what = match (which, many) {
+                    (Some(w), true) => format!("{} {w} Disks", drives.len()),
+                    (Some(w), false) => format!("{} {w} Disk", if w.starts_with(['O', 'U']) { "an" } else { "a" }),
+                    (None, true) if errors => format!("{} Disks with Errors", drives.len()),
+                    (None, true) => format!("{} Disks with Problems", drives.len()),
+                    (None, false) => "a Disk with Errors".into(),
+                };
+                // (one that is only away may have nothing wrong with it)
+                let away = drives.iter().all(|d| ["OFFLINE", "REMOVED", "UNAVAIL"].contains(&d.status.as_str()));
+                let them = if many { "them" } else { "it" };
+                let advice = if away { format!("Connect {them} again or replace {them}") } else { format!("Replace {them} soon") };
+                all.push((format!("drive {on} {}", p.name), format!("{on} Has {what}"), format!("{names} in {}. The pool {works}. {advice}", p.name), marks));
             } else if !p.status.is_empty() && p.status != "ONLINE" {
                 all.push((format!("pool {on} {}", p.name), format!("{} on {on} Has a Problem", p.name), format!("The pool {works}. {}", p.detail).trim().trim_end_matches('.').to_string(), [("pool".to_string(), rank(&p.status)), (p.detail.clone(), 1)].into()));
             }
             if let Some(s) = p.scrub.as_ref().filter(|s| s.errors > 0) {
-                all.push((format!("files {on} {}", p.name), format!("{} on {on} Has Damaged Files", p.name), format!("The last check found {} that could not be repaired. The web page of the TrueNAS names the files", if s.errors == 1 { "1 error".into() } else { format!("{} errors", s.errors) }), [("errors".to_string(), s.errors)].into()));
+                all.push((format!("files {on} {}", p.name), format!("{} on {on} Has Damaged Files", p.name), format!("The last scrub found {} that could not be repaired. The web page of the TrueNAS names the files", if s.errors == 1 { "1 error".into() } else { format!("{} errors", s.errors) }), [("errors".to_string(), s.errors)].into()));
             }
         }
         // (the drives and pools above have said it already)
@@ -318,7 +355,7 @@ impl Health {
 impl Scrub {
     /// Its title, a line about it, a dot and a word.
     pub fn about(&self, when: impl Fn(i64) -> String) -> (String, i32, &'static str) {
-        let what = if self.errors == 0 { "Nothing was damaged".to_string() } else { format!("{} could not be repaired", if self.errors == 1 { "1 error".into() } else { format!("{} errors", self.errors) }) };
+        let what = if self.errors == 0 { "No errors".to_string() } else { format!("{} could not be repaired", if self.errors == 1 { "1 error".into() } else { format!("{} errors", self.errors) }) };
         if self.running {
             return (format!("{}% done. Started {}", self.percent, when(self.start)), 1, "Running");
         }
@@ -329,7 +366,7 @@ impl Scrub {
     }
 }
 
-fn took(seconds: i64) -> String {
+pub fn took(seconds: i64) -> String {
     let (h, m) = (seconds / 3600, seconds / 60);
     match (h, m) {
         (_, ..1) => String::new(),
@@ -388,10 +425,31 @@ pub const NIGHT: &str = "crawlspace-night-%Y-%m-%d_%H-%M";
 pub const STAYS: [u32; 5] = [7, 14, 30, 60, 90];
 pub const STAYS_FIRST: u32 = 14;
 
-/// A dataset of which TrueNAS keeps one each night for Crawlspace, and for how many days.
-pub fn night(task: &Value) -> Option<(String, u32)> {
+/// The nightly snapshots of a dataset: how long each stays, and the hour by the clock of the TrueNAS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Keep {
+    pub days: u32,
+    pub hour: u32,
+}
+
+/// A dataset with nightly snapshots by Crawlspace.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Night {
+    pub dataset: String,
+    pub days: u32,
+    pub hour: u32,
+    /// When the last one was taken, in seconds, or 0.
+    pub at: i64,
+}
+
+pub fn night(task: &Value) -> Option<Night> {
     let many = match task["lifetime_unit"].as_str()? { "WEEK" => 7, "MONTH" => 30, "YEAR" => 365, _ => 1 };
-    (task["naming_schema"] == NIGHT && task["enabled"] == true).then_some((task["dataset"].as_str()?.into(), task["lifetime_value"].as_u64()? as u32 * many))
+    (task["naming_schema"] == NIGHT && task["enabled"] == true).then_some(Night {
+        dataset: task["dataset"].as_str()?.into(),
+        days: task["lifetime_value"].as_u64()? as u32 * many,
+        hour: task["schedule"]["hour"].as_str().and_then(|h| h.parse().ok()).unwrap_or(1),
+        at: date(&task["state"]["datetime"]) / 1000,
+    })
 }
 
 /// What made them, which tells how long they stay.
@@ -416,9 +474,9 @@ impl Made {
 
     pub fn together(self) -> &'static str {
         match self {
-            Made::Nightly => "Each Night for the Backup",
-            Made::Night => "Each Night",
-            _ => "By a Schedule in TrueNAS",
+            Made::Nightly => "Nightly for the Backup",
+            Made::Night => "Nightly",
+            _ => "By a Snapshot Task in TrueNAS",
         }
     }
 }
@@ -491,7 +549,7 @@ pub fn groups(all: &[Version]) -> Vec<(Made, Vec<&Version>)> {
 
 /// What a version holds alone. Two that hold the same share it, and then neither says so.
 pub fn holds(bytes: u64) -> String {
-    if bytes < 1 << 20 { "Holds almost nothing alone".into() } else { format!("Holds {}", size(bytes)) }
+    if bytes < 1 << 20 { "Uses almost nothing".into() } else { format!("Uses {}", size(bytes)) }
 }
 
 /// Where a folder of an SMB share shows the files as they were: by the folder of ZFS, and by the
@@ -505,7 +563,7 @@ pub fn places(host: &str, share: &str, v: &Version) -> Vec<String> {
 /// What the demo shows: one drive of four has errors.
 pub fn demo() -> Health {
     let now = chrono::Utc::now().timestamp_millis();
-    let drive = |name: &str, errors, serial: &str| Drive { name: name.into(), pool: "tank".into(), status: "ONLINE".into(), errors, size: 4_000_787_030_016, serial: serial.into(), model: String::new() };
+    let drive = |name: &str, errors, serial: &str| Drive { name: name.into(), pool: "tank".into(), status: "ONLINE".into(), errors, counts: [0, 0, errors], size: 4_000_787_030_016, serial: serial.into(), model: "Example 4000N".into() };
     Health {
         alerts: vec![
             Alert { id: "1".into(), level: Level::Bad, class: "VolumeStatus".into(), text: "Pool tank: one or more devices has experienced an unrecoverable error.".into(), at: now - 3 * 3_600_000, pool: "tank".into() },
@@ -579,7 +637,7 @@ mod tests {
     #[test]
     fn nightly_ones_without_a_backup() {
         let t = |schema: &str, unit: &str| json!({ "dataset": "tank/photos", "naming_schema": schema, "enabled": true, "lifetime_value": 2, "lifetime_unit": unit });
-        assert_eq!([night(&t(NIGHT, "WEEK")), night(&t(NIGHT, "DAY")), night(&t(crate::core::copies::SCHEMA, "DAY"))], [Some(("tank/photos".into(), 14)), Some(("tank/photos".into(), 2)), None]);
+        assert_eq!([night(&t(NIGHT, "WEEK")), night(&t(NIGHT, "DAY")), night(&t(crate::core::copies::SCHEMA, "DAY"))].map(|n| n.map(|n| (n.dataset, n.days))), [Some(("tank/photos".into(), 14)), Some(("tank/photos".into(), 2)), None]);
         let v = |n: &str| Version { id: format!("tank/photos@{n}"), used: 0, at: 5, held: false };
         assert_eq!([v("crawlspace-night-2027-01-01_01-00").made(), v("crawlspace-2027-01-01_02-00").made(), v("crawlspace-night").made()], [Made::Night, Made::Nightly, Made::Hand]);
         assert_eq!(v("crawlspace-night-2027-01-01_01-00").goes(30), None);
@@ -594,14 +652,14 @@ mod tests {
             json!({ "uuid": "3", "klass": "X", "level": "CRITICAL", "formatted": "Old", "dismissed": true, "datetime": { "$date": 7 } }),
         ];
         let h = read(&alert, &pools(), &disks, 90_000);
-        assert_eq!(h.drives.iter().map(|d| (d.name.as_str(), d.state().1)).collect::<Vec<_>>(), [("sdb", "Good".to_string()), ("sdd", "3 errors".into()), ("sda", "Not in use".into())]);
+        assert_eq!(h.drives.iter().map(|d| (d.name.as_str(), d.state().1)).collect::<Vec<_>>(), [("sdb", "Online".to_string()), ("sdd", "3 errors".into()), ("sda", "Not in use".into())]);
         assert_eq!(h.drives[1].details(temperature(&json!({ "sdd": 41.4 }), "sdd")), "4 TB, 41 °C, in tank. Serial number ZX1");
         assert_eq!(temperature(&json!({ "sdd": null }), "sdd"), None);
         assert_eq!(h.alerts.iter().map(|a| (a.level, a.text.as_str())).collect::<Vec<_>>(), [(Level::Bad, "Device: /dev/sdd, 8 Currently unreadable sectors."), (Level::Note, "A new version is there.")]);
         let all = h.problems("nas");
         assert_eq!(all.iter().map(|p| p.1.as_str()).collect::<Vec<_>>(), ["nas Has a Disk with Errors", "nas Reports a Problem"]);
         assert_eq!(all[0].2, "sdd (serial number ZX1) in tank. The pool still works. Replace it soon");
-        assert_eq!(h.pools[0].scrub.as_ref().unwrap().about(|_| "Today".into()), ("Today, took 9 hours. Nothing was damaged".into(), 0, "Good"));
+        assert_eq!(h.pools[0].scrub.as_ref().unwrap().about(|_| "Today".into()), ("Today, took 9 hours. No errors".into(), 0, "Good"));
         assert_eq!(since(h.up), "a day");
     }
 
@@ -613,6 +671,26 @@ mod tests {
         assert_eq!(on(&[full.clone(), a("2", "VolumeStatus", "x", json!({ "volume": "tank" }), true)]), [("1".to_string(), vec!["space nas tank".to_string()]), ("2".into(), vec!["drive nas tank".into(), "pool nas tank".into()])]);
         assert_eq!(on(&[full, a("3", "ZpoolCapacityWarning", "x", json!({ "volume": "tank" }), false)]), []);
         assert_eq!(on(&[a("4", "ZpoolCapacityWarning", "Space usage for pool \"tank2\" is 90%.", Value::Null, true), a("5", "SMART", "x", json!({ "volume": "tank" }), true)]), []);
+    }
+
+    #[test]
+    fn the_state_of_a_disk_has_the_word_of_the_truenas() {
+        let one = |all: &[(&str, u64)]| {
+            let drives = all.iter().map(|(s, errors)| Drive { name: "sde".into(), pool: "tank".into(), status: s.to_string(), errors: *errors, ..Default::default() }).collect::<Vec<_>>();
+            let h = Health { pools: vec![Pool { name: "tank".into(), status: "DEGRADED".into(), ..Default::default() }], drives, ..Default::default() };
+            let p = h.problems("nas").remove(0);
+            (h.drives[0].state().1, h.drives[0].details(None), p.1, p.2)
+        };
+        let (word, details, title, text) = one(&[("FAULTED", 40)]);
+        assert_eq!((word.as_str(), details.as_str()), ("Faulted", "in tank. It has too many errors, so the pool no longer uses it"));
+        assert_eq!((title.as_str(), text.as_str()), ("nas Has a Faulted Disk", "sde in tank. The pool is degraded: it still works, but another failed disk can mean that files are lost. Replace it soon"));
+        let (word, _, title, text) = one(&[("OFFLINE", 0)]);
+        assert_eq!((word.as_str(), title.as_str()), ("Offline", "nas Has an Offline Disk"));
+        assert!(text.ends_with(". Connect it again or replace it"));
+        let title = |all: &[(&str, u64)]| one(all).2;
+        assert_eq!(title(&[("DEGRADED", 9), ("DEGRADED", 2)]), "nas Has 2 Degraded Disks");
+        assert_eq!(title(&[("ONLINE", 1), ("ONLINE", 2)]), "nas Has 2 Disks with Errors");
+        assert_eq!(title(&[("FAULTED", 1), ("REMOVED", 0)]), "nas Has 2 Disks with Problems");
     }
 
     #[test]

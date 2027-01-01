@@ -125,7 +125,9 @@ pub struct Reading {
     pub health: super::health::Health,
     /// The datasets of which it keeps an older version each night, without a backup, and for how
     /// many days.
-    pub nights: Vec<(String, u32)>,
+    pub nights: Vec<super::health::Night>,
+    /// When a task of TrueNAS took the last snapshot of each dataset, in seconds.
+    pub taken: std::collections::BTreeMap<String, i64>,
 }
 
 /// What a new dataset is for: its rights and how it tells names apart (share_type of TrueNAS).
@@ -587,6 +589,7 @@ pub fn demo() -> Reading {
     Reading {
         version: "25.10".into(),
         nights: vec![],
+        taken: Default::default(),
         copies: vec![],
         datasets: vec![d("apps", 32), d("archive", 1434), d("audio", 86), d("photos", 640), d("videos", 2150)],
         smb: vec![smb(1, "videos", TOGETHER), smb(2, "photos", ALONE)],
