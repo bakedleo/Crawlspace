@@ -20,6 +20,8 @@ pub enum State {
     Busy,
     /// It ended with an error, or ends again each time.
     Failed,
+    /// Its package is not installed any more.
+    Lost,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
@@ -81,6 +83,7 @@ pub enum Power {
     Start,
     Stop,
     Restart,
+    Install,
 }
 
 impl Power {
@@ -90,11 +93,12 @@ impl Power {
             Power::Start => "Start",
             Power::Stop => "Stop",
             Power::Restart => "Restart",
+            Power::Install => "Install Again",
         }
     }
 
     pub fn of(word: &str) -> Option<Power> {
-        [Power::Start, Power::Stop, Power::Restart].into_iter().find(|p| p.word() == word)
+        [Power::Start, Power::Stop, Power::Restart, Power::Install].into_iter().find(|p| p.word() == word)
     }
 
     pub fn busy(self, name: &str) -> String {
@@ -102,6 +106,7 @@ impl Power {
             Power::Start => format!("Starting {name}…"),
             Power::Stop => format!("Stopping {name}…"),
             Power::Restart => format!("Restarting {name}…"),
+            Power::Install => format!("Installing {name} again…"),
         }
     }
 }
@@ -119,11 +124,15 @@ impl App {
             State::Paused => "Paused",
             State::Busy => "Busy",
             State::Failed => "Problem",
+            State::Lost => "Removed",
         }
     }
 
     /// The line under its name, without a full stop.
     pub fn details(&self) -> String {
+        if self.state == State::Lost {
+            return self.why.clone();
+        }
         let mut parts = vec![];
         match self.kind {
             Kind::Service if self.about != self.id => parts.push(self.about.clone()),
@@ -150,6 +159,8 @@ impl App {
 
     pub fn powers(&self) -> &'static [Power] {
         match self.state {
+            State::Lost if self.vanishes => &[],
+            State::Lost => &[Power::Install],
             State::Off | State::Paused => &[Power::Start],
             _ if self.vanishes => &[Power::Restart],
             _ => &[Power::Restart, Power::Stop],
@@ -166,6 +177,32 @@ fn python(what: &str) -> String {
     format!("python3 -I - {what} <<'CRAWLSPACE'\n{}CRAWLSPACE", include_str!("apps.py"))
 }
 
+fn word(kind: Kind) -> &'static str {
+    if kind == Kind::Service { "service" } else { "container" }
+}
+
+/// Only its log, or everything that its page shows.
+pub fn about_script(kind: Kind, id: &str, all: bool) -> String {
+    python(&format!("{} {} {}", if all { "about" } else { "log" }, word(kind), quoted(id)))
+}
+
+pub fn boot_script(kind: Kind, id: &str, on: bool) -> String {
+    python(&format!("boot-{} {} {}", if on { "on" } else { "off" }, word(kind), quoted(id)))
+}
+
+pub fn update_script(id: &str) -> String {
+    python(&format!("update container {}", quoted(id)))
+}
+
+/// Installs again what an upgrade took away.
+pub fn lost_script() -> String {
+    python("install-lost")
+}
+
+pub fn read_details(text: &str) -> Option<Details> {
+    text.lines().find_map(|l| serde_json::from_str(l.strip_prefix("about=")?).ok())
+}
+
 /// Lists them, as lines of a report.
 pub fn list_script() -> String {
     python("list")
@@ -173,8 +210,8 @@ pub fn list_script() -> String {
 
 /// The codes for `why` come from apps.py.
 pub fn power_script(kind: Kind, id: &str, power: Power) -> String {
-    let kind = if kind == Kind::Service { "service" } else { "container" };
-    python(&format!("{} {kind} {}", power.word().to_lowercase(), quoted(id)))
+    let what = if power == Power::Install { "install".into() } else { power.word().to_lowercase() };
+    python(&format!("{what} {} {}", word(kind), quoted(id)))
 }
 
 /// One line of the list. None: it is not one.

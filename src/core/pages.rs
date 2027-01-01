@@ -574,7 +574,7 @@ pub struct OneApp<'a> {
 fn app_state(a: &App) -> (i32, &'static str) {
     let dot = match a.state {
         AppState::On if !a.sick => GOOD,
-        AppState::Failed | AppState::On => BAD,
+        AppState::Failed | AppState::On | AppState::Lost => BAD,
         AppState::Busy => LOOK,
         _ => IDLE,
     };
@@ -607,7 +607,7 @@ pub fn app(o: &OneApp) -> Sheet {
         AppState::On if d.since > 0 && d.since <= now => format!("Running for {}", since((now - d.since) as u64)),
         _ => a.details(),
     };
-    let mut power = Line::row("power", ic::POWER, "Power", sub).bad(a.state == AppState::Failed);
+    let mut power = Line::row("power", ic::POWER, "Power", sub).bad(matches!(a.state, AppState::Failed | AppState::Lost));
     let words: Vec<&str> = a.powers().iter().map(|p: &Power| p.word()).collect();
     power.action = words.first().copied().unwrap_or_default().into();
     power.other = words.get(1).copied().unwrap_or_default().into();
@@ -623,7 +623,7 @@ pub fn app(o: &OneApp) -> Sheet {
             None => Line::row("image", ic::DOWNLOAD, "Version", format!("{}. {yours}. Nobody knows whether there is a newer one", a.about)),
         });
     }
-    if !a.vanishes {
+    if !a.vanishes && a.state != AppState::Lost {
         l.push(Line::switch("boot", ic::SERVER, "Start with the Server", "Also after an update or a power cut", a.boot));
     }
     let uses: Vec<&(String, String, bool)> = o.shares.iter().filter(|(at, ..)| d.uses.iter().any(|u| u == at || u.starts_with(&format!("{at}/")))).collect();

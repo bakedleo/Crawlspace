@@ -5,13 +5,13 @@ use base64::Engine;
 /// Before the work: which packages there are. All of it runs as root in bash on the server.
 pub const BEGIN: &str = r#"d=/var/lib/crawlspace; mkdir -p $d
   packages() { dpkg-query -W -f '${db:Status-Status} ${Package}:${Architecture} ${Version}\n' | sed -n 's/^installed //p' | sort; }
-  packages >$d/before
+  packages >$d/before; apt-mark showmanual >$d/manual 2>/dev/null
   { echo kind=update; echo "start=$(date +%s)"; } >$d/doing"#;
 
 /// The same for work that goes on where the last one ended.
 pub const GO_ON: &str = r#"d=/var/lib/crawlspace; mkdir -p $d
   packages() { dpkg-query -W -f '${db:Status-Status} ${Package}:${Architecture} ${Version}\n' | sed -n 's/^installed //p' | sort; }
-  [ -e $d/doing ] && [ -e $d/before ] || { packages >$d/before; echo "start=$(date +%s)" >$d/doing; }"#;
+  [ -e $d/doing ] && [ -e $d/before ] || { packages >$d/before; apt-mark showmanual >$d/manual 2>/dev/null; echo "start=$(date +%s)" >$d/doing; }"#;
 
 /// After it: what is different. `$code` is how it ended.
 pub const END: &str = r#"packages >$d/after
@@ -20,7 +20,9 @@ pub const END: &str = r#"packages >$d/after
     awk 'NR==FNR{a[$1]=$2;next} !($1 in a){print "new=" $1 " " $2;next} {if(a[$1]!=$2) print "changed=" $1 " " a[$1] " " $2; delete a[$1]} END{for(p in a) print "gone=" p " " a[p]}' $d/before $d/after
     find /etc -xdev \( -name '*.dpkg-dist' -o -name '*.ucf-dist' \) -cnewer $d/before 2>/dev/null | sed 's/\.\(dpkg\|ucf\)-dist$//; s/^/kept=/'
     [ $code = 0 ] || echo "log=$(for f in /var/log/crawlspace-update.log /var/log/crawlspace-upgrade.log; do [ $f -nt $d/before ] && tail -c 20000 $f | tr '\r' '\n' | grep -v -e '^(Reading database' -e '^[[:space:]]*$' | tail -n 40 | cut -c1-300; done | tail -n 60 | base64 -w0)"
-  } >$d/last.new && mv $d/last.new $d/last"#;
+  } >$d/last.new && mv $d/last.new $d/last
+  # (what an upgrade took away, although somebody had installed it by its name)
+  grep -q '^kind=upgrade' $d/last && sed -n 's/^gone=\([^: ]*\).*/\1/p' $d/last | grep -Fx -f $d/manual | grep -Ev '^(lib|linux-|python3|gcc-|cpp-)' >>$d/lost"#;
 
 /// How far it is. Both kinds write what they do to a log.
 pub fn progress_script(upgrade: bool) -> String {

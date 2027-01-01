@@ -407,6 +407,51 @@ impl Difference {
     }
 }
 
+/// Uses the room that a disk got in Proxmox: its last partition, then what is in there.
+pub fn grow_script(slot: &str) -> String {
+    format!("slot={}\n{}", quoted(slot), r#"{
+say() { echo "$*" >&2; }
+disk=$(readlink -e /dev/disk/by-id/*drive-$slot | head -n 1)
+root=$(findmnt -no SOURCE /)
+# (the first disk, if the machine shows no names)
+[ -n "$disk" ] || { [ "${slot%[1-9]*}" = "$slot" ] && disk=/dev/$(lsblk -snro NAME,TYPE "$root" | awk '$2=="disk"{print $1; exit}'); }
+[ -b "$disk" ] || { say "no disk for $slot"; exit 58; }
+name=${disk##*/}
+[ -e /sys/class/block/$name/device/rescan ] && echo 1 >/sys/class/block/$name/device/rescan
+last=$(for p in /sys/class/block/$name/$name*/start; do [ -e $p ] && echo "$(cat $p) $(basename $(dirname $p))"; done | sort -n | tail -n 1 | cut -d' ' -f2)
+at=$disk
+if [ -n "$last" ]; then
+  at=/dev/$last
+  # (it says with 1 that there is nothing to do)
+  said=$(growpart "$disk" "$(cat /sys/class/block/$last/partition)" 2>&1); code=$?
+  say "$said"
+  [ $code = 0 ] || [[ "$said" = *NOCHANGE* ]] || exit 58
+  udevadm settle -t 10
+fi
+grow() {
+  on=$(findmnt -rno TARGET -S "$1" | head -n 1)
+  [ -n "$on" ] || return 0
+  case $(blkid -o value -s TYPE "$1") in
+    ext*) resize2fs "$1" >&2 ;;
+    xfs) xfs_growfs "$on" >&2 ;;
+    btrfs) btrfs filesystem resize max "$on" >&2 ;;
+  esac
+}
+if [ "$(blkid -p -o value -s TYPE "$at")" = LVM2_member ]; then
+  pvresize "$at" >&2 || exit 58
+  group=$(pvs --noheadings -o vg_name "$at" | tr -d ' ')
+  all=$(lvs --noheadings -o lv_path "$group" | tr -d ' ')
+  to=$(lvs --noheadings -o lv_path "$root" 2>/dev/null | tr -d ' ')
+  # (the system's volume, or the only one there)
+  echo "$all" | grep -qxF "$to" || to=$([ "$(echo "$all" | wc -l)" = 1 ] && echo "$all")
+  [ -z "$to" ] || [ "$(vgs --noheadings --nosuffix --units b -o vg_free "$group" | tr -d ' ')" = 0 ] || lvextend -r -l +100%FREE "$to" >&2 || exit 58
+else
+  grow "$at" || exit 58
+fi
+} </dev/null
+"#)
+}
+
 pub const UPDATE_RUNS: i32 = 40;
 
 /// Runs sources.py on the server. Its arguments are fixed words, an id and a shell variable.
@@ -1052,6 +1097,12 @@ pub fn why(code: Option<i32>) -> &'static str {
         Some(50) => "It started, but ended again. Its line under Apps shows what it wrote last.",
         Some(51) => "It is not on the server any more.",
         Some(52) => "The server could not do that. Logs on the About page say why.",
+        Some(53) => "The new version could not be downloaded, so nothing was changed.",
+        Some(54) => "The new version did not run, so the old one is back.",
+        Some(55) => "Other containers use its network, and they would lose it. Update it where you set it up.",
+        Some(56) => "The new version did not run, and the old one did not start again either. Its log below says why.",
+        Some(57) => "Ubuntu could not install it. Logs on the About page say why.",
+        Some(58) => "The disk of the machine is larger, but the server could not use the new room. Logs on the About page say why.",
         Some(46) => "The NAS or the share does not answer, so it can't be taken off cleanly. Nothing was changed. Open the share to remove or replace it by force.",
         Some(48) => "This server can't open the new share, so the old one was left alone. Check that the NAS allows this server.",
         Some(49) => "The old share is off, but the new one could not be mounted. The old line is back in fstab, and nothing can be saved in the folder meanwhile. Try the replacement again.",

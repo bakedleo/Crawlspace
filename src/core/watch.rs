@@ -167,6 +167,12 @@ pub fn apps(on: &str, all: &[super::apps::App], told: &[String], w: &Warn) -> Ve
     let mut out: Vec<Item> = all
         .iter()
         .map(|a| {
+            // (one that somebody removed and whose settings are left is no problem)
+            if a.state == Now::Lost {
+                let taken = a.why.starts_with("An upgrade");
+                let action = if a.vanishes { "" } else { "Install Again" };
+                return Item { state: if taken { State::Bad } else { State::Fine }, title: format!("{} on {on} Is Gone", a.name()), text: full(&a.why), action, ..fine(&format!("app {on} {}", a.id)) };
+            }
             let failed = a.state == Now::Failed || a.sick && a.state == Now::On;
             let why = match a.why.trim() {
                 _ if a.state != Now::Failed => "Its own health check fails.".to_string(),

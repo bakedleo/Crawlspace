@@ -46,6 +46,12 @@ pub enum Job {
     Replace(String, Share, bool),
     /// Starts, stops or restarts what Ubuntu did not bring, by its id.
     App(Kind, String, Power),
+    /// Whether the server starts it when it starts.
+    AppBoot(Kind, String, bool),
+    /// The newest image under the same name, for a container.
+    AppUpdate(String),
+    /// Uses the new room of a disk that Proxmox made larger, by its slot there.
+    GrowDisk(String),
 }
 
 impl Job {
@@ -65,7 +71,15 @@ impl Job {
             Job::PutBack(t, _) => format!("Putting {t} back…"),
             Job::Replace(t, ..) => format!("Changing {t}…"),
             Job::App(kind, id, power) => power.busy(apps::name(id, *kind)),
+            Job::AppBoot(kind, id, _) => format!("Changing {}…", apps::name(id, *kind)),
+            Job::AppUpdate(id) => format!("Updating {id}…"),
+            Job::GrowDisk(_) => "Using the new room of the disk…".into(),
         }
+    }
+
+    /// Only its apps are others after it.
+    pub fn is_app(&self) -> bool {
+        matches!(self, Job::App(..) | Job::AppBoot(..) | Job::AppUpdate(_))
     }
 
     /// Only what is mounted is another one after it, so only that is looked at.
@@ -146,6 +160,12 @@ pub async fn apps(a: &Around) -> Option<Vec<App>> {
     apps::read_list(&root(a, apps::list_script()).await.ok()?)
 }
 
+/// What the page of an app shows besides: only its log, or everything.
+pub async fn details(a: &Around, kind: Kind, id: &str, all: bool) -> Option<apps::Details> {
+    a.watch_out().await.ok()?;
+    apps::read_details(&root(a, apps::about_script(kind, id, all)).await.ok()?)
+}
+
 /// Does the job and checks the server afterwards. After a job on an app or a share it only looks at
 /// those, so the report has nothing else then. The second is what the check found, if it did.
 pub async fn run(job: Job, a: &Around, say: impl Fn(Told) + Send + Sync) -> (Result<(), String>, Option<Report>) {
@@ -172,7 +192,7 @@ pub async fn run(job: Job, a: &Around, say: impl Fn(Told) + Send + Sync) -> (Res
             return (done, None);
         }
     }
-    if let Job::App(..) = job {
+    if job.is_app() {
         let report = apps(a).await.map(|apps| Report { apps: Some(apps), ..Default::default() });
         return (done, report);
     }
@@ -221,6 +241,9 @@ async fn act(job: &Job, a: &Around, say: &(impl Fn(Told) + Send + Sync)) -> Resu
             script
         }
         Job::App(kind, id, power) => apps::power_script(*kind, id, *power),
+        Job::AppBoot(kind, id, on) => apps::boot_script(*kind, id, *on),
+        Job::AppUpdate(id) => apps::update_script(id),
+        Job::GrowDisk(slot) => grow_script(slot),
         Job::Mount(t) => mount_script(t),
         // (it can be there again)
         Job::PutBack(t, _) if a.fstab.lines().any(|l| mounts(l).iter().any(|m| m.target == *t)) => mount_script(t),
@@ -439,6 +462,11 @@ async fn upgrade(a: &Around, to: &str, say: &(impl Fn(Told) + Send + Sync)) -> R
             if let Err(why) = follow(a, update_script(false, true), say).await {
                 log::warn!("{}: updates after the upgrade: {why}", a.target);
             }
+            // (programs that the upgrade took away because their source was off)
+            say(Told::Step("Installing again what the upgrade removed…".into()));
+            if let Err(why) = root(a, apps::lost_script()).await {
+                log::warn!("{}: {why}", a.target);
+            }
         }
         return restart(a, say, 10).await;
     }
@@ -568,6 +596,8 @@ pub fn made_up(r: &mut Report, job: &Job, setup: &Setup) {
         Job::App(kind, id, power) => r.apps.iter_mut().flatten().filter(|a| a.kind == *kind && a.id == *id).for_each(|a| {
             a.state = if *power == Power::Stop { apps::State::Off } else { apps::State::On };
         }),
+        Job::AppBoot(kind, id, on) => r.apps.iter_mut().flatten().filter(|a| a.kind == *kind && a.id == *id).for_each(|a| a.boot = *on),
+        Job::AppUpdate(_) | Job::GrowDisk(_) => {}
         Job::Upgrade(to) => {
             (r.system, r.updates, r.security, r.restart) = (format!("Ubuntu {to}"), Some(0), 0, false);
             r.next.clear();
