@@ -108,6 +108,8 @@ pub struct Node {
     /// How much of its processors is used, from 0 to 1, and how many it has.
     pub cpu: f64,
     pub cpus: u32,
+    /// Updates of the host itself, as far as known.
+    pub updates: u32,
     pub storage_used: u64,
     pub storage: u64,
     /// Each storage that is on drives of its own, not on another server. One that several hosts
@@ -482,7 +484,7 @@ pub fn demo() -> Vec<Host> {
         reading: Reading {
             version: "9.3".into(),
             id: id.into(),
-            nodes: vec![Node { name: "pve".into(), address: None, online: true, memory_used: gb(mem.0), memory: gb(mem.1), cpu: if last == 10 { 0.12 } else { 0.04 }, cpus: if last == 10 { 16 } else { 8 }, storage_used: gb(disk.0), storage: gb(disk.1), stores: vec![] }],
+            nodes: vec![Node { name: "pve".into(), address: None, online: true, memory_used: gb(mem.0), memory: gb(mem.1), cpu: if last == 10 { 0.12 } else { 0.04 }, cpus: if last == 10 { 16 } else { 8 }, storage_used: gb(disk.0), storage: gb(disk.1), updates: 0, stores: vec![] }],
             machines,
             ..Default::default()
         },

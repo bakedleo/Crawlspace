@@ -33,11 +33,16 @@ pub struct Warn {
     pub limit: u32,
     pub shares: bool,
     pub backups: bool,
+    /// Drives, pools and alerts of a TrueNAS.
+    pub health: bool,
+    /// Proxmox hosts that are off.
+    pub hosts: bool,
+    pub apps: bool,
 }
 
 impl Default for Warn {
     fn default() -> Warn {
-        Warn { space: true, limit: 80, shares: true, backups: true }
+        Warn { space: true, limit: 80, shares: true, backups: true, health: true, hosts: true, apps: true }
     }
 }
 
@@ -51,6 +56,22 @@ pub enum State {
     Bad,
 }
 
+/// Where it can be solved.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Place {
+    #[default]
+    Nowhere,
+    /// A TrueNAS, by its address.
+    Nas(String),
+    /// A machine, as "whole/number".
+    Machine(String),
+    /// A copy on a TrueNAS, by its key.
+    Copy(String),
+    /// The page of an app: its machine, whether it is a container, and its id.
+    App(String, bool, String),
+    Connections,
+}
+
 /// One thing that is watched, as it is now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
@@ -59,6 +80,15 @@ pub struct Item {
     pub state: State,
     pub title: String,
     pub text: String,
+    pub place: Place,
+    /// A button that solves it, or "".
+    pub action: &'static str,
+}
+
+impl Item {
+    pub fn at(self, place: Place) -> Item {
+        Item { place, ..self }
+    }
 }
 
 /// Where a space is, for the words.
@@ -83,7 +113,8 @@ pub fn space(kind: Kind, on: &str, s: &Space, w: &Warn) -> Option<Item> {
         Kind::Drive => (format!("{on} Has a Drive That Is {p}% Full"), format!("At {}, {left}. Delete files there, or give the machine a larger disk in Proxmox.", s.name)),
         Kind::Storage => (format!("{} on {on} Is {p}% Full", s.name), format!("{left}. When it is full, its virtual machines stop. Move or delete disks in Proxmox.")),
     };
-    Some(Item { key: format!("space {on} {}", s.name), state, title, text })
+    let action = if kind == Kind::Drive && s.name == "/" { "Make Larger" } else { "" };
+    Some(Item { key: format!("space {on} {}", s.name), state, title, text, place: Place::Nowhere, action })
 }
 
 /// The shares of a server.
@@ -98,7 +129,62 @@ pub fn share(on: &str, m: &Mount, w: &Warn) -> Option<Item> {
         MountState::NotMounted => (State::Bad, format!("{at} should show {from}. Open {on} under Machines and press Mount.")),
         MountState::NoAnswer => (State::Bad, format!("{at} shows {from}, which does not answer. Check that the NAS is on and still lets this server in.")),
     };
-    Some(Item { key: format!("share {on} {at}"), state, title: format!("{on} Lost a Share"), text })
+    Some(Item { key: format!("share {on} {at}"), state, title: format!("{on} Lost a Share"), text, place: Place::Nowhere, action: if m.state == MountState::NotMounted { "Mount" } else { "" } })
+}
+
+/// What a TrueNAS says about its drives and pools. One item for each kind of problem that it could
+/// have, as what is fine has to be known, too: `told` are the keys of earlier warnings.
+pub fn health(on: &str, h: &super::health::Health, told: &[String], w: &Warn) -> Vec<Item> {
+    if !w.health {
+        return vec![];
+    }
+    let mut all: Vec<Item> = h.problems(on).into_iter().map(|(key, title, text)| Item { key, state: State::Bad, title, text: full(&text), place: Place::Nowhere, action: "" }).collect();
+    let ours = |k: &&String| ["drive ", "pool ", "files ", "alert "].iter().any(|p| k.strip_prefix(p).is_some_and(|r| r.strip_prefix(on).is_some_and(|r| r.starts_with(' '))));
+    let over: Vec<Item> = told.iter().filter(ours).filter(|k| !all.iter().any(|i| i.key == **k)).map(|k| fine(k)).collect();
+    all.extend(over);
+    all
+}
+
+fn fine(key: &str) -> Item {
+    Item { key: key.into(), state: State::Fine, title: String::new(), text: String::new(), place: Place::Nowhere, action: "" }
+}
+
+fn full(t: &str) -> String {
+    if t.ends_with(['.', '!', '?']) { t.into() } else { format!("{t}.") }
+}
+
+/// A Proxmox host. `why`: it does not answer, or the rest of its cluster says that it is off.
+pub fn host(name: &str, why: Option<&str>, w: &Warn) -> Option<Item> {
+    w.hosts.then(|| Item { title: format!("{name} Does Not Answer"), text: why.map(full).unwrap_or_default(), state: if why.is_some() { State::Bad } else { State::Fine }, ..fine(&format!("host {name}")) })
+}
+
+/// The apps of a server.
+pub fn apps(on: &str, all: &[super::apps::App], told: &[String], w: &Warn) -> Vec<Item> {
+    use super::apps::State as Now;
+    if !w.apps {
+        return vec![];
+    }
+    let mut out: Vec<Item> = all
+        .iter()
+        .map(|a| {
+            let failed = a.state == Now::Failed || a.sick && a.state == Now::On;
+            let why = match a.why.trim() {
+                _ if a.state != Now::Failed => "Its own health check fails.".to_string(),
+                "" => "It ended with an error.".into(),
+                why => format!("It ended with: {}", full(why)),
+            };
+            Item { state: if failed { State::Bad } else { State::Fine }, title: format!("{} on {on} {}", a.name(), if a.state == Now::Failed { "Has Stopped" } else { "Is Unhealthy" }), text: why, action: "Restart", ..fine(&format!("app {on} {}", a.id)) }
+        })
+        .collect();
+    // (one that was removed fails no more)
+    let gone: Vec<Item> = told.iter().filter(|k| k.strip_prefix("app ").is_some_and(|r| r.strip_prefix(on).is_some_and(|r| r.starts_with(' '))) && !out.iter().any(|i| i.key == **k)).map(|k| fine(k)).collect();
+    out.extend(gone);
+    out
+}
+
+/// Whether it has to be away at two looks: a server, a host or an app that restarts is no news.
+pub fn needs_two(key: &str) -> bool {
+    ["share ", "host ", "app "].iter().any(|p| key.starts_with(p))
 }
 
 /// Which of them to tell about now. `told` is what was told before, and `missing` which shares were
@@ -109,7 +195,7 @@ pub fn news(told: &mut Vec<String>, missing: &mut Vec<String>, now: &[Item]) -> 
         let known = told.contains(&i.key);
         match i.state {
             State::Bad if known => {}
-            State::Bad if i.key.starts_with("share ") && !missing.contains(&i.key) => missing.push(i.key.clone()),
+            State::Bad if needs_two(&i.key) && !missing.contains(&i.key) => missing.push(i.key.clone()),
             State::Bad => {
                 told.push(i.key.clone());
                 out.push(i.clone());
@@ -176,8 +262,32 @@ mod tests {
     }
 
     #[test]
+    fn hosts_apps_and_drives_are_told_and_end() {
+        use crate::core::apps::{App, Kind as K, State as Now};
+        let w = Warn::default();
+        let (mut told, mut missing) = (vec![], vec![]);
+        let app = |state| App { kind: K::Service, id: "sonarr.service".into(), about: String::new(), state, boot: true, why: "The port is in use".into(), group: String::new(), vanishes: false, sick: false, ports: vec![] };
+        let bad = apps("web", &[app(Now::Failed)], &told, &w);
+        assert!(news(&mut told, &mut missing, &bad).is_empty());
+        let now = news(&mut told, &mut missing, &bad);
+        assert_eq!((now[0].title.as_str(), now[0].text.as_str()), ("sonarr on web Has Stopped", "It ended with: The port is in use."));
+        let gone = apps("web", &[], &told, &w);
+        news(&mut told, &mut missing, &gone);
+        assert!(told.is_empty() && missing.is_empty());
+        // (a server whose name only begins the same is another one)
+        assert!(apps("we", &[], &["app web x".into()], &w).is_empty());
+        let h = crate::core::health::demo();
+        let all = health("nas", &h, &told, &w);
+        assert_eq!(news(&mut told, &mut missing, &all).len(), 1);
+        let all = health("nas", &Default::default(), &told, &w);
+        assert!(all.len() == 1 && news(&mut told, &mut missing, &all).is_empty() && told.is_empty());
+        let off: Vec<Item> = host("attic", Some("It is off"), &w).into_iter().collect();
+        assert_eq!((news(&mut told, &mut missing, &off).len(), news(&mut told, &mut missing, &off).len()), (0, 1));
+    }
+
+    #[test]
     fn several_are_one_message() {
-        let i = |n: &str| Item { key: n.into(), state: State::Bad, title: n.into(), text: "x".into() };
+        let i = |n: &str| Item { state: State::Bad, title: n.into(), text: "x".into(), ..fine(n) };
         assert_eq!(message(&[]), None);
         assert_eq!(message(&[i("A")]), Some(("A".into(), "x".into())));
         assert_eq!(message(&[i("A"), i("B")]), Some(("2 Warnings".into(), "A\nB".into())));

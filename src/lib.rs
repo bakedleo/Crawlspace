@@ -9,6 +9,7 @@ pub mod core {
     pub mod hardware;
     pub mod health;
     pub mod history;
+    pub mod pages;
     pub mod icon;
     pub mod keys;
     pub mod machines;
@@ -22,6 +23,7 @@ pub mod core {
     pub mod ubuntu;
     pub mod update;
     pub mod watch;
+    pub mod sheet;
     pub mod weekly;
     pub mod work;
 }

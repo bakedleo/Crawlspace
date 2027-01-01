@@ -160,7 +160,7 @@ impl Copy {
             Went::Good => (Is::Fine, String::new(), String::new()),
             _ => (Is::Near, String::new(), String::new()),
         };
-        Some(Item { key: format!("copy {on} {}", self.id), state, title, text })
+        Some(Item { key: format!("copy {on} {}", self.id), state, title, text, place: Default::default(), action: "" })
     }
 }
 

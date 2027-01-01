@@ -43,6 +43,24 @@ pub struct App {
     /// Its own health check says that something is wrong.
     #[serde(default)]
     pub sick: bool,
+    /// The ports at which it listens for others than the server itself.
+    #[serde(default)]
+    pub ports: Vec<u16>,
+}
+
+/// What the page of one of them shows besides.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct Details {
+    /// Since when it runs, in seconds.
+    pub since: i64,
+    /// The folders of the server that it uses.
+    pub uses: Vec<String>,
+    /// When the image of the container was made, in seconds.
+    pub made: i64,
+    /// Whether its registry has a newer image under the same name. None: nobody knows.
+    pub newer: Option<bool>,
+    pub log: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -521,11 +521,11 @@ pub fn demo(target: &str, setup: &Setup) -> Report {
 }
 
 fn made_up_apps() -> Vec<App> {
-    let app = |kind, id: &str, about: &str, state| App { kind, id: id.into(), about: about.into(), state, boot: true, why: String::new(), group: String::new(), vanishes: false, sick: false };
+    let app = |kind, id: &str, about: &str, state| App { kind, id: id.into(), about: about.into(), state, boot: true, why: String::new(), group: String::new(), vanishes: false, sick: false, ports: vec![] };
     vec![
-        app(Kind::Service, "jellyfin.service", "Jellyfin Media Server", apps::State::On),
+        App { ports: vec![8096], ..app(Kind::Service, "jellyfin.service", "Jellyfin Media Server", apps::State::On) },
         App { group: "photos".into(), ..app(Kind::Container, "photos-database", "postgres:17", apps::State::On) },
-        App { group: "photos".into(), ..app(Kind::Container, "photos-web", "example/photos:2", apps::State::On) },
+        App { group: "photos".into(), ports: vec![8080], ..app(Kind::Container, "photos-web", "example/photos:2", apps::State::On) },
         App { why: "The port 8989 is in use".into(), ..app(Kind::Service, "sonarr.service", "Sonarr Daemon", apps::State::Failed) },
         App { boot: false, ..app(Kind::Container, "speedtest", "example/speedtest", apps::State::Off) },
     ]

@@ -135,6 +135,10 @@ pub struct Settings {
     pub truenas: Vec<Truenas>,
     pub open_change: Option<OpenChange>,
     pub warn: crate::core::watch::Warn,
+    /// How many days to keep the versions from before permissions change, 30 if the user did not pick.
+    /// 0: for good.
+    pub keep_versions: Option<u32>,
+    pub weekly: crate::core::weekly::Weekly,
     /// What was told already, by Item::key.
     pub warned: Vec<String>,
     /// The Ubuntu servers that this PC's key opened, as user@host. Only these are asked in the
@@ -182,6 +186,10 @@ pub struct Updates {
 }
 
 impl Settings {
+    pub fn version_days(&self) -> u32 {
+        self.keep_versions.unwrap_or(30)
+    }
+
     /// Nothing that was known of a TrueNAS counts for another one that gets its name later.
     pub fn forget_nas(&mut self, address: &str) {
         let host = |a: &str| a.split(':').next().unwrap_or_default().to_lowercase();
