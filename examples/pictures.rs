@@ -128,7 +128,7 @@ fn copies(w: &MainWindow, name: &str) {
 
 /// The pages that are made of lines.
 fn sheets(w: &MainWindow, hosts: &[crawlspace::core::machines::Host], name: &str) {
-    use crawlspace::core::pages::{self, Kept, Node, OneApp, Overview};
+    use crawlspace::core::pages::{self, Kept, NodeUpdates, OneApp, Overview};
     use crawlspace::core::{apps, hardware::Wish, health, history, watch, weekly::Weekly};
     let g = w.global::<Sheets>();
     let m = &hosts[0].reading.machines[if hosts[0].reading.machines[0].name == "media-server" { 0 } else { 1 }];
@@ -136,7 +136,8 @@ fn sheets(w: &MainWindow, hosts: &[crawlspace::core::machines::Host], name: &str
     let drive = watch::Space { name: "/".into(), used: 41 << 30, total: 62 << 30 };
     if name.starts_with("machine") {
         g.set_live(view::lines(&g.get_live(), &pages::live(m, Some(&drive), 80).into_iter().collect::<Vec<_>>()).unwrap_or_default());
-        g.set_machine(view::lines(&g.get_machine(), &pages::machine_rows(Some(&look), false)).unwrap_or_default());
+        g.set_machine_hardware(view::lines(&g.get_machine_hardware(), &pages::machine_hardware(Some(&look))).unwrap_or_default());
+        g.set_machine_kept(view::lines(&g.get_machine_kept(), &pages::machine_kept(Some(&look))).unwrap_or_default());
     }
     let nas = crawlspace::core::nas::Reading { version: "25.10.1".into(), ..crawlspace::core::nas::demo() };
     let list = crawlspace::net::ubuntu::demo("alex@media-server", &Default::default()).apps.unwrap();
@@ -155,7 +156,10 @@ fn sheets(w: &MainWindow, hosts: &[crawlspace::core::machines::Host], name: &str
             let (one, two) = (copy("archive", 1434, Went::Good, Moved::default()), copy("photos", 640, Went::Running, Moved { percent: Some(37), sent: 18 << 30, total: 48 << 30 }));
             let other = b::demo("basement", chrono::Utc::now().timestamp());
             let all = [Host { id: "attic", name: "Attic", machines: &hosts[0].reading.machines, board: Some(Ok(&board)) }, Host { id: "basement", name: "Basement", machines: &hosts[1].reading.machines, board: Some(Ok(&other)) }];
-            let s = b::page(&b::Page { hosts: &all, nas: 2, reading: false, copies: &[("truenas-2.home.arpa", "truenas-2", &one), ("truenas-2.home.arpa", "truenas-2", &two)], more: true, starting: &[], stopping: &[], stopped: &[], now: chrono::Local::now() });
+            let mut o = Order::new(&arrange::BACKUPS);
+            let s = b::page(&b::Page { hosts: &all, nas: 2, reading: false, copies: &[("truenas-2.home.arpa", "truenas-2", &one), ("truenas-2.home.arpa", "truenas-2", &two)], more: true, starting: &[], stopping: &[], stopped: &[], now: chrono::Local::now() }, "", &mut o);
+            g.set_finds(true);
+            g.set_ways(view::ways(&o));
             return g.set_backups(view::sheet(&g.get_backups(), &s, ""));
         }
         "backups-add" => {
@@ -164,7 +168,7 @@ fn sheets(w: &MainWindow, hosts: &[crawlspace::core::machines::Host], name: &str
         }
         "backups-machine" => {
             let run = board.runs.first().map(|r| crawlspace::core::backups::run_line("attic", r, Some("Backing Up"), false));
-            let page = pages::kept(&Kept { look: &look, naming: None, storage: 0, can_plan: true, running: run, busy: None });
+            let page = pages::backups(&Kept { look: &look, naming: None, storage: 0, can_plan: true, running: run, busy: None });
             ("Backups", crawlspace::core::sheet::Sheet { title: "Backups of media-server".into(), ..page })
         }
         "overview" | "overview-dismissed" | "sheet-dismissed" => {
@@ -178,20 +182,29 @@ fn sheets(w: &MainWindow, hosts: &[crawlspace::core::machines::Host], name: &str
             }
             let (items, quiet) = if name == "overview" { (items, vec![]) } else { (items[1..].to_vec(), quiet) };
             let spaces = [("truenas.home.arpa".to_string(), "truenas".to_string(), nas.space.clone(), String::new())];
-            let s = pages::overview(&Overview { items: &items, dismissed: &quiet, busy: &[], windows: &[], certificates: &[("a".into(), "files".into()), ("b".into(), "desk".into())], updates: ("13 Updates on 2 Servers".into(), "3 of them for security. Checked 21:05".into(), true), old_shares: ("Old Shares".into(), "2 do not answer. Replace or remove them on all servers at once".into()), weekly: &weekly, hosts, nas: &spaces, history: &history::demo(chrono::Utc::now().timestamp()), limit: 80 });
+            let s = pages::overview(&Overview { running: board.runs.first().map(|r| crawlspace::core::backups::run_line("attic", r, Some("files"), false)).into_iter().collect(), items: &items, dismissed: &quiet, busy: &[], windows: &[], certificates: &[("a".into(), "files".into()), ("b".into(), "desk".into())], updates: ("13 Updates on 2 Servers".into(), "3 of them for security. Checked 21:05".into(), true), old_shares: ("Old Shares".into(), "2 do not answer. Replace or remove them on all servers at once".into()), weekly: &weekly, hosts, nas: &spaces, history: &history::demo(chrono::Utc::now().timestamp()), limit: 80 });
             return g.set_overview(view::sheet(&g.get_overview(), &s, ""));
+        }
+        "settings" | "settings-small" => {
+            let s = pages::settings(&pages::Set { hosts, nas: (2, 2), unifi: Some(Some(true)), weekly: true, autostart: true, look: "Follows Windows, neutral colors".into(), update: "You have the newest version, 0.10.0.".into(), version: "0.10.0", ..Default::default() });
+            return g.set_settings(view::sheet(&g.get_settings(), &s, ""));
+        }
+        "sheet-proxmox" => {
+            let mut host = hosts[0].clone();
+            host.reading.nodes[0].updates = 4;
+            ("Machines", pages::host(&pages::OneHost { host: &host, node: &host.reading.nodes[0], can_ssh: true, limit: 80 }))
         }
         "sheet-hardware" => ("media-server", pages::hardware(&look, "attic", 101, &wish, Some(5222 << 20), Some(&drive), true, None)),
         "sheet-disk" => ("Hardware", pages::disk(&look, "scsi0", (2, 1), true, None)),
         "sheet-number" => ("Hardware", pages::number(&look, 101, "110", Some(true), None)),
         "sheet-host" => ("Hardware", pages::move_to(&look, "attic", (0, 0), None)),
-        "sheet-snapshots" => ("media-server", pages::kept(&Kept { look: &look, naming: Some("before-cleanup"), storage: 0, can_plan: true, running: None, busy: None })),
+        "sheet-snapshots" => ("media-server", pages::snapshots(&Kept { look: &look, naming: Some("before-cleanup"), storage: 0, can_plan: true, running: None, busy: None })),
         "sheet-app" => ("media-server", pages::app(&OneApp { app: photos, details: Some(&apps::demo_details(photos)), host: "media-server.home.arpa", server: "media-server", shares: &[("/mnt/videos".into(), "truenas.home.arpa:/mnt/tank/videos".into(), true)], group: &[list.iter().find(|a| a.id == "photos-database").unwrap()], follow: false, copied: false, busy: None })),
         "sheet-truenas" => ("Shares", pages::nas("truenas.home.arpa", &nas, &[("sda", 34), ("sdb", 35), ("sdc", 34), ("sdd", 41)].into_iter().map(|(n, t)| (n.to_string(), t)).collect(), 80, true, &[], &quiet)),
         "sheet-older" => ("photos", pages::older(678 << 30, 38 << 30, Some(&health::demo_versions("tank/photos")), true, 30, false, &pages::Nights { days: Some(14), backup: None, busy: false })),
         "sheet-weekly" => ("Overview", pages::weekly(&weekly, &[("alex@web".into(), "web".into(), true), ("alex@garage-pi".into(), "garage-pi".into(), false)], true, "The next time is Sunday at 04:00")),
         "sheet-history" => ("Overview", pages::history(&history::demo(chrono::Utc::now().timestamp()))),
-        "sheet-node" => ("Overview", pages::node(&Node { name: "attic", packages: Some(Ok(vec!["pve-manager 9.1.4".into(), "qemu-server 9.1.2".into()])), restart: true, log: &[], busy: None })),
+        "sheet-node" => ("Overview", pages::node(&NodeUpdates { name: "attic", packages: Some(Ok(vec!["pve-manager 9.1.4".into(), "qemu-server 9.1.2".into()])), restart: true, log: &[], busy: None })),
         _ => return,
     };
     g.set_now(view::sheet(&g.get_now(), &s, of));
@@ -295,6 +308,13 @@ fn servers(w: &MainWindow, name: &str) {
         action: "Update Now".into(),
         fstab: "UUID=1 / ext4 defaults 0 1\n# Crawlspace: videos\ntruenas.home.arpa:/mnt/tank/videos /mnt/videos nfs4 ro,nofail,_netdev 0 0".into(),
         shares: ModelRc::new(VecModel::from(shares)), differences: ModelRc::new(VecModel::from(differences)), next: "26.04.1 LTS".into(), about_next: "First a snapshot, then all updates. It takes up to an hour and ends with a restart. Settings files that somebody changed stay. Ubuntu turns off the sources that are not its own: download.docker.com/linux/ubuntu. Crawlspace turns each one on again afterwards, if it has something for the new release".into(), sources: ModelRc::new(VecModel::from(sources)), apps_known: true, apps: ModelRc::new(VecModel::from(apps)), last: "Last Update".into(), last_about: "Today 15:20, took 4 minutes. 23 packages updated, 1 new. 1 changed settings file kept".into(), last_kept: "/etc/ssh/sshd_config".into(), last_packages: "New\nlinux-image-6.8.0-91-generic  6.8.0-91.92\n\nUpdated\ncurl  8.5.0-2ubuntu10.6 to 8.5.0-2ubuntu10.7\nopenssh-server  1:9.6p1-3ubuntu13.13 to 1:9.6p1-3ubuntu13.14".into(),
+        about_apps: "4 run, 1 is off. sonarr: The port 8989 is in use".into(),
+        apps_state: 2,
+        apps_text: "1 problem".into(),
+        about_shares: "videos and old-nas, from truenas and old-nas".into(),
+        shares_state: 2,
+        shares_text: "1 not mounted".into(),
+        weekly: "This server takes part. Sunday at 04:00".into(),
         ..Default::default()
     };
     let had = ModelRc::new(VecModel::from(vec![share("old-nas.home.arpa:/mnt/pool/music, read only", "/mnt/music", 0, "", false), share("old-nas.home.arpa:/mnt/pool/photos", "/mnt/photos", 0, "", false)]));
@@ -328,8 +348,8 @@ fn servers(w: &MainWindow, name: &str) {
         "machine-own" => ServerRow { host: "own".into(), whole: "own".into(), vmid: 0, name: "garage-pi".into(), updates: "1 Update".into(), about_updates: "".into(), next: "".into(), about_setup: "It has all of it".into(), shares: Default::default(), sources: Default::default(), differences: Default::default(), last: "".into(), ..all },
         _ => all,
     });
-    g.set_opened(match name { "add-server" => "add", "standard-setup" => "setup", "ssh-key" => "key", "old-shares" | "old-shares-done" | "old-shares-small" => "old", _ => "" }.into());
-    g.set_inside(match name { "machine-mount" => 1, "machine-fstab" => 2, "machine-share" => 3, "machine-last" | "machine-now" => 4, "machine-network" | "machine-name-held" => 5, "machine-sources" => 6, "machine-setup" => 20, _ => 0 });
+    g.set_opened(match name { "add-server" => "add", "ssh-key" => "key", "old-shares" | "old-shares-done" | "old-shares-small" => "old", _ => "" }.into());
+    g.set_inside(match name { "machine-mount" => 1, "machine-fstab" => 2, "machine-share" => 3, "machine-last" | "machine-now" => 4, "machine-network" | "machine-name-held" => 5, "machine-sources" => 6, "machine-ubuntu" | "machine-ubuntu-small" => 7, "machine-shares" | "machine-had" => 8, "machine-apps" => 9, "machine-setup" => 20, _ => 0 });
 }
 
 /// Its users and groups: the lists, or one of their pages.
@@ -624,7 +644,7 @@ fn main() {
             ("machines-filtered", 0, &hosts, "", 0, 1040, 760),
             ("machines-select", 0, &hosts, "", 0, 1040, 760),
             ("machines-problem", 0, &broken, "", 0, 1040, 760),
-            ("machine", 0, &hosts, "attic/101", 0, 1040, 1600),
+            ("machine", 0, &hosts, "attic/101", 0, 1040, 1100),
             ("machine-small", 0, &hosts, "attic/101", 0, 780, 480),
             ("machine-off", 0, &hosts, "attic/103", 0, 1040, 600),
             ("machine-windows", 0, &hosts, "attic/104", 0, 1040, 600),
@@ -637,18 +657,26 @@ fn main() {
             ("machine-mount", 0, &hosts, "attic/101", 0, 1040, 600),
             ("machine-share", 0, &hosts, "attic/101", 0, 1040, 760),
             ("machine-stuck", 0, &hosts, "attic/101", 0, 1040, 760),
-            ("machine-had", 0, &hosts, "attic/101", 0, 1040, 1700),
+            ("machine-had", 0, &hosts, "attic/101", 0, 1040, 900),
             ("old-shares", 0, &hosts, "", 0, 1040, 760),
             ("old-shares-done", 0, &hosts, "", 0, 1040, 900),
             ("old-shares-small", 0, &hosts, "", 0, 780, 700),
             ("machine-last", 0, &hosts, "attic/101", 0, 1040, 600),
             ("machine-now", 0, &hosts, "attic/101", 0, 1040, 600),
             ("machine-sources", 0, &hosts, "attic/101", 0, 1040, 600),
+            ("machine-ubuntu", 0, &hosts, "attic/101", 0, 1040, 760),
+            ("machine-ubuntu-small", 0, &hosts, "attic/101", 0, 780, 520),
+            ("machine-shares", 0, &hosts, "attic/101", 0, 1040, 600),
+            ("machine-apps", 0, &hosts, "attic/101", 0, 1040, 600),
             ("machine-setup", 0, &hosts, "attic/101", 0, 1040, 480),
             ("machine-fstab", 0, &hosts, "attic/101", 0, 1040, 480),
             ("add-server", 0, &hosts, "", 0, 1040, 480),
-            ("standard-setup", 0, &hosts, "", 0, 1040, 760),
-            ("ssh-key", 0, &hosts, "", 0, 1040, 760),
+            ("machine-defaults", 14, &hosts, "", 0, 1040, 1000),
+            ("first-addresses", 14, &hosts, "", 0, 1040, 600),
+            ("warnings", 15, &hosts, "", 0, 1040, 760),
+            ("settings", 13, &hosts, "", 0, 1040, 760),
+            ("settings-small", 13, &hosts, "", 0, 780, 520),
+            ("ssh-key", 14, &hosts, "", 0, 1040, 760),
             ("apps", 11, &hosts, "", 0, 1040, 760),
             ("apps-grouped", 11, &hosts, "", 0, 1040, 760),
             ("apps-select", 11, &hosts, "", 0, 1040, 760),
@@ -702,6 +730,7 @@ fn main() {
             ("overview", 10, &hosts, "", 0, 1040, 1300),
             ("overview-dismissed", 10, &hosts, "", 0, 1040, 900),
             ("sheet-dismissed", 10, &hosts, "", 0, 1040, 600),
+            ("sheet-proxmox", 0, &hosts, "", 0, 1040, 900),
             ("sheet-hardware", 0, &hosts, "", 0, 1040, 900),
             ("sheet-disk", 0, &hosts, "", 0, 1040, 600),
             ("sheet-number", 0, &hosts, "", 0, 1040, 600),
@@ -805,6 +834,16 @@ fn main() {
             w.set_packages("curl htop".into());
             w.set_security_updates(true);
             w.set_page(page);
+            w.set_addresses(name == "first-addresses");
+            if !hosts.is_empty() {
+                let n = w.global::<Nav>();
+                n.set_problems("3".into());
+                n.set_updates("13 updates".into());
+                n.set_apps("1".into());
+                n.set_backups("Running".into());
+                w.global::<Machines>().set_state(2);
+                w.global::<Machines>().set_state_text("3 problems".into());
+            }
             if !hosts.is_empty() {
                 sheets(&w, hosts, if name == "sheet-small" { "sheet-hardware" } else { name });
             }
@@ -858,7 +897,7 @@ fn main() {
                 let mut pools = view::pools("truenas", &r.space, "", &Default::default());
                 pools.extend(view::pools("truenas-2", &[crawlspace::core::watch::Space { name: "tank".into(), used: 3110 << 30, total: 3725 << 30 }], "", &Default::default()));
                 g.set_pools(ModelRc::new(VecModel::from(pools)));
-                g.set_warnings(ModelRc::new(VecModel::from(vec![WarnRow { title: "web Has a Drive That Is 90% Full".into(), text: "At /, 3 GB of 32 GB are free. Delete files there, or give the machine a larger disk in Proxmox.".into(), key: "x".into(), opens: true }])));
+                g.set_warnings(ModelRc::new(VecModel::from(vec![WarnRow { title: "The Disk of web Is 90% Full".into(), text: "At /, 3 GB of 32 GB are free. Delete files there, or give the machine a larger disk in Proxmox.".into(), key: "x".into(), opens: true }])));
             }
             w.show().unwrap();
             shot.take(w.window(), 384, 560, dark, name);

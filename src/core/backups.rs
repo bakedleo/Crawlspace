@@ -582,7 +582,7 @@ mod tests {
     }
 
     fn shown<'a>(board: &'a Board, machines: &'a [Machine], copies: &'a [(&'a str, &'a str, &'a Copy)], stopping: &'a [String], stopped: &'a [String]) -> Sheet {
-        page(&Page { hosts: &[Host { id: "attic", name: "Attic", machines, board: Some(Ok(board)) }], nas: 2, reading: false, copies, more: true, starting: &[], stopping, stopped, now: Local::now() }, "", &mut Order::new(&super::arrange::BACKUPS))
+        page(&Page { hosts: &[Host { id: "attic", name: "Attic", machines, board: Some(Ok(board)) }], nas: 2, reading: false, copies, more: true, starting: &[], stopping, stopped, now: Local::now() }, "", &mut Order::new(&super::super::arrange::BACKUPS))
     }
 
     #[test]
