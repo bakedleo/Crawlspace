@@ -129,7 +129,28 @@ pub fn target(taken: &[String], pool: &str, host: &str, source: &str) -> String 
     std::iter::once(first.clone()).chain((2..).map(|i| format!("{first}-{i}"))).find(free).unwrap_or(first)
 }
 
+/// Where a copy goes once it is used in place of the first one: beside the other datasets of its
+/// pool, under the name of the first one if that is free. `hosts`: the short names of all TrueNAS,
+/// for a copy that is not renewed any more.
+pub fn own_name(c: &Copy, taken: &[String], hosts: &[String]) -> String {
+    let name = match &c.task {
+        Some(t) => t.source.rsplit('/').next().unwrap_or_default().to_string(),
+        None => hosts.iter().find_map(|h| c.name().strip_prefix(&format!("{}-", h.to_lowercase()))).unwrap_or(c.name()).to_string(),
+    };
+    std::iter::once(name.clone()).chain((2..).map(|i| format!("{name}-{i}"))).find(|n| is_free(&c.at(n), taken)).unwrap_or(name)
+}
+
+/// (ZFS tells upper from lower case, and people and Windows don't)
+pub fn is_free(id: &str, taken: &[String]) -> bool {
+    !taken.iter().any(|t| t.eq_ignore_ascii_case(id))
+}
+
 impl Copy {
+    /// The dataset with this name in the pool of the copy.
+    pub fn at(&self, name: &str) -> String {
+        format!("{}/{name}", self.id.split('/').next().unwrap_or_default())
+    }
+
     pub fn name(&self) -> &str {
         self.id.rsplit('/').next().unwrap_or_default()
     }
@@ -206,6 +227,16 @@ mod tests {
 
     fn row(state: Value) -> Value {
         json!({ "id": 3, "name": task_name("tank/photos", "nas.lan"), "direction": "PULL", "enabled": true, "source_datasets": ["tank/photos"], "target_dataset": "pool/backups/nas-photos", "lifetime_value": 30, "schedule": { "minute": "15", "hour": "3" }, "ssh_credentials": { "id": 1, "attributes": { "host": "NAS.lan" } }, "state": state, "job": null })
+    }
+
+    #[test]
+    fn a_used_copy_gets_the_name_of_the_first_one() {
+        let c = |source: Option<&str>| Copy { id: "pool/backups/nas-media-photos".into(), task: source.map(|s| Task { source: s.into(), ..Default::default() }), ..Default::default() };
+        let taken = |n: &[&str]| n.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(own_name(&c(Some("tank/media/photos")), &[], &[]), "photos");
+        assert_eq!(own_name(&c(Some("tank/photos")), &taken(&["pool/Photos", "pool/photos-2", "tank/photos-3"]), &[]), "photos-3");
+        assert_eq!(own_name(&c(None), &[], &taken(&["other", "nas"])), "media-photos");
+        assert_eq!((own_name(&c(None), &[], &[]), c(None).at("x")), ("nas-media-photos".into(), "pool/x".into()));
     }
 
     #[test]

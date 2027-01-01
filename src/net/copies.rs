@@ -1,7 +1,7 @@
 //! Sets up, changes and ends the copies of datasets on another TrueNAS (core/copies.rs). It uses
 //! TrueNAS's own snapshot and replication tasks, so they go on without this PC.
 
-use crate::core::copies::{no_room, target, task, task_name, Copy, FOLDER, SCHEMA};
+use crate::core::copies::{is_free, no_room, target, task, task_name, Copy, FOLDER, SCHEMA};
 use crate::net::nas::{number, Lent, Nas, Said, Session};
 use base64::Engine;
 use serde_json::{json, Value};
@@ -277,8 +277,9 @@ pub async fn stop(from: Option<&Nas>, to: &Nas, c: &Copy, shared: bool) -> Said<
     })
 }
 
-/// Makes the copy a dataset like any other, for when the first one is gone.
-pub async fn take(from: Option<&Nas>, to: &Nas, c: &Copy, shared: bool) -> Said<String> {
+/// Makes the copy a dataset like any other, for when the first one is gone. `id`: what it is called
+/// then.
+pub async fn take(from: Option<&Nas>, to: &Nas, c: &Copy, shared: bool, id: &str) -> Said<String> {
     let mut b = open(to).await?;
     let ask = json!([[["dataset", "=", c.id]], { "limit": 1 }]);
     let there = match b.rows::<Value>("pool.snapshot.query", ask.clone()).await {
@@ -289,10 +290,28 @@ pub async fn take(from: Option<&Nas>, to: &Nas, c: &Copy, shared: bool) -> Said<
     if there.is_empty() {
         return Err("There is no whole copy yet.".into());
     }
+    // (never into something that is there)
+    let taken = b.rows::<Value>("pool.dataset.query", json!([[], { "extra": { "flat": true, "properties": [] } }])).await?;
+    let taken: Vec<String> = taken.iter().filter_map(|d| d["id"].as_str()).filter(|d| *d != c.id).map(String::from).collect();
+    if !is_free(id, &taken) {
+        return Err(format!("There is a dataset called {id} already. Pick another name."));
+    }
     // (first of all, so that the next night does not take back what is changed from now on)
     let note = stop(from, to, c, shared).await?;
     b.call("pool.dataset.update", json!([c.id, { "readonly": "OFF" }])).await.map_err(|e| format!("The copy is not renewed any more, but it is still read-only. {e}"))?;
-    Ok(note)
+    if id == c.id {
+        return Ok(note);
+    }
+    // (the read-only share of the copy would lead to a folder that is gone)
+    let named = match share(to, c, false).await {
+        // (TrueNAS wants force for every new name, and nothing uses the copy any more)
+        Ok(()) => b.call("pool.dataset.rename", json!([c.id, { "new_name": id, "force": true }])).await.map(|_| ()),
+        Err(why) => Err(why),
+    };
+    Ok(match named {
+        Ok(()) => note,
+        Err(why) => format!("{note} It is still called {}, because the TrueNAS did not give it the new name. {why}", c.id),
+    })
 }
 
 /// Lets people look into the copy by SMB, without changing anything.
@@ -331,7 +350,7 @@ mod tests {
         let log: Log = Arc::default();
         let seen = log.clone();
         let s = server(move |method, p| {
-            if !(method.ends_with(".query") || ["auth.login_ex", "ssh.config", "replication.list_datasets", "core.get_jobs"].contains(&method)) {
+            if !(method.ends_with(".query") || ["auth.login_ex", "core.ping", "ssh.config", "replication.list_datasets", "core.get_jobs"].contains(&method)) {
                 seen.lock().unwrap().push((method.into(), p.clone()));
             }
             if method == fails {
@@ -353,6 +372,7 @@ mod tests {
                 "replication.list_datasets" => json!(["tank", "tank/photos"]),
                 "pool.snapshottask.query" => json!([{ "id": 21, "dataset": "tank/photos", "naming_schema": SCHEMA }, { "id": 22, "dataset": "tank/photos", "naming_schema": "auto-%Y" }]),
                 "pool.snapshot.query" => json!([{ "id": "x" }]),
+                "sharing.smb.query" => json!([]),
                 "pool.snapshot.create" => json!({ "id": "tank/photos@crawlspace-1" }),
                 _ => json!({ "id": 9 }),
             })
@@ -404,16 +424,16 @@ mod tests {
     async fn uses_a_copy_when_the_first_is_gone() {
         let c = Copy { id: "pool/backups/nas-photos".into(), path: "/mnt/pool/backups/nas-photos".into(), task: task(&one("FINISHED")[0]).map(|t| t.1), ..Default::default() };
         let (b, l) = nas(false, "", one("FINISHED")).await;
-        let note = take(None, &b, &c, false).await.unwrap();
+        let note = take(None, &b, &c, false, "pool/photos").await.unwrap();
         assert!(note.contains("could not be reached"), "{note}");
-        assert_eq!(*l.lock().unwrap(), [("replication.delete".to_string(), json!([3])), ("pool.dataset.update".into(), json!([c.id, { "readonly": "OFF" }]))]);
+        assert_eq!(*l.lock().unwrap(), [("replication.delete".to_string(), json!([3])), ("pool.dataset.update".into(), json!([c.id, { "readonly": "OFF" }])), ("pool.dataset.rename".into(), json!([c.id, { "new_name": "pool/photos", "force": true }]))]);
         // the first one answers: its snapshots for this end too, and no others
         let ((a, la), (b, _)) = (nas(true, "", json!([])).await, nas(false, "", one("FINISHED")).await);
-        assert_eq!(take(Some(&a), &b, &c, false).await.unwrap(), "");
+        assert_eq!(take(Some(&a), &b, &c, false, &c.id).await.unwrap(), "");
         assert_eq!(*la.lock().unwrap(), [("pool.snapshottask.delete".to_string(), json!([21, { "fixate_removal_date": true }]))]);
         // not while it is written to
         let (b, l) = nas(false, "", one("RUNNING")).await;
-        assert!(take(None, &b, &c, false).await.unwrap_err().contains("being copied now") && names(&l).is_empty());
+        assert!(take(None, &b, &c, false, &c.id).await.unwrap_err().contains("being copied now") && names(&l).is_empty());
         assert_eq!(task(&one("RUNNING")[0]).unwrap().1.went, Went::Running);
     }
 

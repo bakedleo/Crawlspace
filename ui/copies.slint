@@ -1,5 +1,5 @@
 // Copies of datasets on another TrueNAS: the page that starts one, and the page of one.
-import { ComboBox } from "std-widgets.slint";
+import { ComboBox, LineEdit } from "std-widgets.slint";
 import { Look, Ic, Page, AskRow, EndCard, Gap, Mid, Hint, SettingCard, Heading, Follow } from "shared.slint";
 
 // key: the TrueNAS that has it and the dataset, as "address/id"
@@ -42,6 +42,11 @@ export global Copies {
     callback save();
     callback share(bool);
     callback stop();
+    // what it is called once it is used
+    in-out property <string> new-name;
+    // the pool and the datasets that it can be in
+    in property <[string]> parents;
+    in-out property <int> parent;
     callback use();
     callback close();
 }
@@ -86,6 +91,9 @@ export component CopyPage inherits Page {
     Heading { text: "Get Files Back"; hint: "The copy itself stays as it is"; }
     SettingCard { icon: Ic.desktop; title: "SMB, Read Only"; description: !Copies.there ? "When the first copy is done" : Copies.shared ? "Open " + Copies.share-path + " in Windows and copy what you need. For an older version, right-click a file or folder there and pick Properties, Previous Versions" : "Opens the copy to the people who may see the original"; control-width: 80px; Follow { label: "SMB for the Copy"; enabled: Copies.there && !Copies.busy; on: Copies.shared; switched(on) => { Copies.share(on); } } }
     Gap { }
+    Heading { text: "Use It in Place of the First One"; }
+    SettingCard { icon: Ic.tag; title: "Name"; description: "What it is called from then on"; control-width: 260px; fill: true; LineEdit { accessible-label: "Name of the Dataset"; enabled: !Copies.busy; text <=> Copies.new-name; } }
+    SettingCard { icon: Ic.storage; title: "Inside"; description: "Where it goes, in the same pool. Nothing is copied again"; control-width: 260px; fill: true; ComboBox { accessible-label: "Inside"; enabled: !Copies.busy; model: Copies.parents; current-index <=> Copies.parent; } }
     AskRow {
         icon: Ic.check;
         name: "Use This Copy";

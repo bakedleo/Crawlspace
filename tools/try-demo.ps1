@@ -219,6 +219,8 @@ try {
     Reach "Open Older Versions"
     Press "Open Older Versions"
     [void](Find "Open Each Night for the Backup" 40)
+    Press "Keep One Each Night"
+    [void](Find "Each Stays For" 40)
     Shot "10-older"
     Press "Open Each Night for the Backup"
     Shot "10-older-nightly"
@@ -493,7 +495,7 @@ try {
   Press "Open truenas-archive"
   Press "Use This Copy"
   Press "Use"
-  [void](Find "truenas-archive is a dataset like the others now. Open it here to share it.")
+  [void](Find "archive is a dataset like the others now. Open it here to share it.")
   Press "OK"
   Scroll "Crawlspace" 40 264
   Press "Add a Dataset on truenas.home.arpa"

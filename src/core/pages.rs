@@ -3,7 +3,7 @@
 
 use super::apps::{App, Details, Kind as AppKind, Power, State as AppState};
 use super::hardware::{amounts, snapshot_name, Backup, Certificates, Hardware, Snapshot, Wish, MEMORY, NIGHTS, SIZES};
-use super::health::{holds, keep_text, since, Level, Made, Version, KEEP};
+use super::health::{holds, keep_text, since, Level, Made, Version, KEEP, STAYS};
 use super::history::{About, History};
 use super::machines::{size, Host, Machine};
 use super::nas::Reading;
@@ -255,8 +255,17 @@ pub fn nas(address: &str, r: &Reading, temps: &BTreeMap<String, i64>, limit: u32
 
 // ---------------------------------------------------------------- older versions
 
+/// Whether one is kept each night.
+pub struct Nights {
+    /// For so many days.
+    pub days: Option<u32>,
+    /// The backup keeps them already: the TrueNAS with the copy, and for how many days.
+    pub backup: Option<(String, u32)>,
+    pub busy: bool,
+}
+
 /// `all` is None while they are read. `can_open`: SMB shows the dataset, so files can be taken back.
-pub fn older(used: u64, older: u64, all: Option<&[Version]>, can_open: bool, days: u32, busy: bool) -> Sheet {
+pub fn older(used: u64, older: u64, all: Option<&[Version]>, can_open: bool, days: u32, busy: bool, nights: &Nights) -> Sheet {
     let mut l = vec![];
     let now = used.saturating_sub(older);
     let part = |n: u64| if used == 0 { 0.0 } else { (n as f64 / used as f64) as f32 };
@@ -265,15 +274,26 @@ pub fn older(used: u64, older: u64, all: Option<&[Version]>, can_open: bool, day
         Meter { name: "Only in older versions".into(), text: size(older), part: part(older), bad: false },
     ]));
     l.push(Line::hint("how", if can_open { "Open shows the folder as it was then, in File Explorer. Copy from there what you want back." } else { "Turn SMB on for this dataset to open older versions in File Explorer." }));
+    let about = match (&nights.backup, nights.days) {
+        (Some((on, days)), None) => format!("The backup to {on} keeps one each night already, for {days} days"),
+        _ => "At 01:00 by the clock of the TrueNAS. Brings back what was deleted or changed, but doesn’t help when the pool is lost".into(),
+    };
+    l.push(Line::switch("night", ic::CLOCK, "Keep One Each Night", about, nights.days.is_some()).off(nights.busy || nights.days.is_none() && nights.backup.is_some()));
+    if let Some(days) = nights.days {
+        let mut all: Vec<u32> = STAYS.iter().copied().chain([days]).collect();
+        all.sort_unstable();
+        all.dedup();
+        l.push(Line::choice("nights", ic::CLOCK, "Each Stays For", "Deleted files need their space until then", all.iter().map(|d| format!("{d} Days")).collect(), all.iter().position(|d| *d == days).unwrap_or(0)).off(nights.busy));
+    }
     section(&mut l, "Kept Now", "Deleting one frees what is only in it. Your files now stay as they are");
     match all {
         None => l.push(Line::row("reading", ic::CLOCK, "Reading the Older Versions…", "")),
         Some([]) => l.push(Line::row("none", ic::CHECK, "None", "There are no older versions of this dataset")),
         Some(all) => l.extend(super::health::groups(all).into_iter().map(|(made, g)| match (made, &g[..]) {
-            (Made::Nightly | Made::Schedule, [first, .., last]) => {
+            (Made::Nightly | Made::Night | Made::Schedule, [first, .., last]) => {
                 let sum: u64 = g.iter().map(|v| v.used).sum();
                 let _ = first;
-                Line::row(&format!("group {made:?}"), if made == Made::Nightly { ic::SHIELD } else { ic::CLOCK }, if made == Made::Nightly { "Each Night for the Backup" } else { "By a Schedule in TrueNAS" }, format!("Hold {}. {} versions, the oldest of {}", size(sum), g.len(), day(last.at))).opens()
+                Line::row(&format!("group {made:?}"), if made == Made::Nightly { ic::SHIELD } else { ic::CLOCK }, made.together(), format!("Hold {}. {} versions, the oldest of {}", size(sum), g.len(), day(last.at))).opens()
             }
             (_, g) => version(g[0], days, can_open, busy),
         })),
@@ -291,11 +311,12 @@ fn version(v: &Version, days: u32, can_open: bool, busy: bool) -> Line {
             None => "by Crawlspace. Stays until you delete it".into(),
         },
         Made::Nightly => "for the backup".into(),
+        Made::Night => "kept each night".into(),
         Made::Schedule => "by a schedule in TrueNAS".into(),
         Made::Hand => "made in TrueNAS. Stays until you delete it".into(),
     };
     let by = if v.held { format!("{by}. Something still needs it") } else { by };
-    let row = Line::row(&format!("version {}", v.id), icon, if matches!(made, Made::Nightly | Made::Schedule) { upper(&when(v.at)) } else { v.title() }, format!("{}. {}, {by}", holds(v.used), upper(&when(v.at))));
+    let row = Line::row(&format!("version {}", v.id), icon, if made.comes_and_goes() { upper(&when(v.at)) } else { v.title() }, format!("{}. {}, {by}", holds(v.used), upper(&when(v.at))));
     let row = if v.held { row } else { row.act("Delete").ask(if made == Made::Nightly { "Delete this version? If it is the last one that the backup has too, the next backup copies everything again." } else { "Delete this version? What is only in it is gone for good." }, "Delete") };
     (if can_open { row.other("Open") } else { row }).off(busy)
 }
@@ -304,7 +325,7 @@ fn version(v: &Version, days: u32, can_open: bool, busy: bool) -> Line {
 pub fn versions(made: Made, all: &[Version], days: u32, can_open: bool, busy: bool) -> Sheet {
     let mut all: Vec<&Version> = all.iter().filter(|v| v.made() == made).collect();
     all.sort_by_key(|v| std::cmp::Reverse(v.at));
-    Sheet { title: if made == Made::Nightly { "Each Night for the Backup" } else { "By a Schedule in TrueNAS" }.into(), lines: all.into_iter().map(|v| version(v, days, can_open, busy)).collect(), ..Default::default() }
+    Sheet { title: made.together().into(), lines: all.into_iter().map(|v| version(v, days, can_open, busy)).collect(), ..Default::default() }
 }
 
 // ---------------------------------------------------------------- a machine
@@ -754,7 +775,7 @@ mod tests {
             number(&l, 101, "110", Some(true), None),
             move_to(&l, "attic", (0, 0), None),
             kept(&Kept { look: &l, naming: Some("x y"), storage: 0, can_plan: true, busy: None }),
-            older(640 << 30, 38 << 30, Some(&versions), true, 30, false),
+            older(640 << 30, 38 << 30, Some(&versions), true, 30, false, &Nights { days: Some(14), backup: None, busy: false }),
             weekly(&Weekly::default(), &[("a@b".into(), "b".into(), false)], true, ""),
             nas("nas.lan", &Reading { health: health::demo(), ..Default::default() }, &BTreeMap::new(), 80, true, &[]),
         ];

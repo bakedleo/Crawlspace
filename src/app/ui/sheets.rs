@@ -6,7 +6,7 @@ use super::*;
 use crate::{Servers, Shares, Sheets};
 use crawlspace::core::apps::{App as One_, Details, Kind as AppKind, Power, State as AppState};
 use crawlspace::core::hardware::{affinity, snapshot_name, Wish};
-use crawlspace::core::health::{places, Made, Version, KEEP};
+use crawlspace::core::health::{places, Made, Version, KEEP, STAYS, STAYS_FIRST};
 use crawlspace::core::history::{About, Event, History};
 use crawlspace::core::machines::Machine;
 use crawlspace::core::pages;
@@ -619,7 +619,14 @@ impl App {
                 let can_open = r.smb_of(d).is_some();
                 match at {
                     At::Group(_, _, made) => pages::versions(*made, all.map(Vec::as_slice).unwrap_or_default(), self.settings.version_days(), can_open, busy),
-                    _ => pages::older(d.used, d.older, all.map(Vec::as_slice), can_open, self.settings.version_days(), busy),
+                    _ => {
+                        let nights = pages::Nights {
+                            days: r.nights.iter().find(|n| n.0 == *id).map(|n| n.1),
+                            backup: self.copy_of(nas, id).and_then(|(on, c)| Some((short(on), c.task.as_ref()?.days))),
+                            busy: s.pressed.contains(&(nas.clone(), format!("night {id}"))),
+                        };
+                        pages::older(d.used, d.older, all.map(Vec::as_slice), can_open, self.settings.version_days(), busy, &nights)
+                    }
                 }
             }
             At::Weekly => {
@@ -785,7 +792,7 @@ impl App {
                     self.open_sheet(At::Older(nas, id));
                 }
             }
-            ("group", Some(At::Older(nas, id)), _) => self.open_sheet(At::Group(nas, id, if rest == "Nightly" { Made::Nightly } else { Made::Schedule })),
+            ("group", Some(At::Older(nas, id)), _) => self.open_sheet(At::Group(nas, id, match rest { "Nightly" => Made::Nightly, "Night" => Made::Night, _ => Made::Schedule })),
             ("hardware", None, Some(who)) => self.open_sheet(At::Hardware(who)),
             ("snapshots", None, Some(who)) => self.open_sheet(At::Kept(who)),
             ("disk", Some(At::Hardware(_)), Some(who)) => self.open_sheet(At::Disk(who, rest.into())),
@@ -883,6 +890,14 @@ impl App {
                 self.save();
                 self.tidy_versions();
             }
+            (Some(At::Older(nas, id)), "nights") => {
+                let now = self.dataset(&nas, &id).and_then(|(r, _)| r.nights.iter().find(|n| n.0 == id)).map(|n| n.1);
+                // (as the page lists them)
+                let mut all: Vec<u32> = STAYS.iter().copied().chain(now).collect();
+                all.sort_unstable();
+                all.dedup();
+                return self.keep_nightly(nas, id, all.get(i).copied());
+            }
             (Some(At::Weekly), _) => {
                 let w = &mut self.settings.weekly;
                 match key.split_once(' ') {
@@ -913,6 +928,7 @@ impl App {
                 let to = self.backup_store(&who).filter(|_| on);
                 return self.start_task(&who, Task::Nightly(to));
             }
+            Some(At::Older(nas, id)) => return self.keep_nightly(nas, id, on.then_some(STAYS_FIRST)),
             Some(At::App(target, kind, id)) => return self.app_job(&target, Job::AppBoot(kind, id, on)),
             Some(At::Weekly) => {
                 match key.as_str() {
@@ -1367,6 +1383,26 @@ impl App {
         self.show_sheets();
     }
 
+    /// An older version each night, for so many days, or none any more.
+    fn keep_nightly(&mut self, nas: String, id: String, days: Option<u32>) {
+        let key = (nas.clone(), format!("night {id}"));
+        let Some(one) = self.nas.list.get(&nas).filter(|_| !self.sheets.pressed.contains(&key)) else { return };
+        let (client, now) = (one.client.clone(), one.reading.clone());
+        self.sheets.pressed.push(key.clone());
+        if self.demo {
+            let mut r = now.unwrap_or_default();
+            r.nights.retain(|n| n.0 != id);
+            r.nights.extend(days.map(|d| (id, d)));
+            slint::Timer::single_shot(Duration::from_millis(600), move || done(Done::Nas(key.0.clone(), key.1.clone(), Ok(Box::new(r.clone())))));
+        } else {
+            self.rt.spawn(async move {
+                let r = client.nightly(&id, days).await;
+                done(Done::Nas(key.0, key.1, r.map(Box::new)));
+            });
+        }
+        self.show_sheets();
+    }
+
     fn read_versions(&mut self, nas: &str, id: &str) {
         let key = (nas.to_string(), id.to_string());
         if self.demo {
@@ -1780,6 +1816,16 @@ impl App {
                 let (what, name) = key.split_once(' ').unwrap_or_default();
                 if what == "scrub" {
                     self.record(About::Disk, format!("Started a Check of All Files on {name}"), r.as_ref().err().cloned().unwrap_or_default(), r.is_err());
+                }
+                if what == "night" {
+                    let (id, short_name) = (name.to_string(), name.rsplit('/').next().unwrap_or_default());
+                    let days = r.as_ref().ok().and_then(|r| r.nights.iter().find(|n| n.0 == id)).map(|n| n.1);
+                    let title = match (&r, days) {
+                        (Err(_), _) => format!("Nightly Versions of {short_name}"),
+                        (_, Some(d)) => format!("{short_name} Keeps a Version Each Night for {d} Days"),
+                        _ => format!("{short_name} Keeps No Nightly Versions Any More"),
+                    };
+                    self.record(About::Backup, title, r.as_ref().err().cloned().unwrap_or_default(), r.is_err());
                 }
                 match r {
                     Ok(r) => self.nas.renew(&address, *r),

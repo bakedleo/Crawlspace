@@ -159,7 +159,34 @@ impl App {
             g.set_hour(t.hour as i32);
             g.set_keep(keep(t.days));
         }
+        let name = self.opened().map(|(on, c)| {
+            let hosts: Vec<String> = self.nas.list.keys().map(|a| super::watch::short(a).to_string()).collect();
+            copy::own_name(&c, &self.taken(&on), &hosts)
+        });
+        g.set_new_name(name.unwrap_or_default().into());
+        g.set_parents(view::strings(self.opened().map(|(on, c)| self.parents(&on, &c)).unwrap_or_default().into_iter()));
+        g.set_parent(0);
         self.show_copy();
+    }
+
+    /// Where the opened copy can go: a dataset stays in its pool.
+    fn parents(&self, on: &str, c: &Copy) -> Vec<String> {
+        let pool = c.id.split('/').next().unwrap_or_default();
+        let r = self.nas.list.get(on).and_then(|o| o.reading.as_ref());
+        let inside = r.into_iter().flat_map(|r| r.datasets.iter()).filter(|d| !d.locked && d.is_ours() && d.id.starts_with(&format!("{pool}/")) && d.id.split('/').nth(1) != Some(copy::FOLDER));
+        std::iter::once(pool.to_string()).chain(inside.map(|d| d.id.clone())).collect()
+    }
+
+    /// The dataset that the opened copy becomes.
+    fn becomes(&self) -> Option<String> {
+        use slint::Model;
+        let g = self.main.as_ref()?.global::<Copies>();
+        Some(format!("{}/{}", g.get_parents().row_data(g.get_parent().max(0) as usize)?, g.get_new_name().trim()))
+    }
+
+    /// All datasets that are known there, the copies too.
+    fn taken(&self, on: &str) -> Vec<String> {
+        self.nas.list.get(on).and_then(|o| o.reading.as_ref()).map(|r| r.datasets.iter().map(|d| d.id.clone()).chain(r.copies.iter().map(|c| c.id.clone())).collect()).unwrap_or_default()
     }
 
     pub fn on_copy_click(&mut self, c: Click) {
@@ -229,8 +256,17 @@ impl App {
                     Click::Share(open) => self.two(None, on, String::new(), false, move |_, b| Box::pin(async move { work::share(&b, &copy, open).await.map(|()| String::new()) })),
                     Click::Stop => self.two(from, on, format!("{name} is not renewed any more. It stays as it is."), true, move |a, b| Box::pin(async move { work::stop(a.as_deref(), &b, &copy, shared).await })),
                     _ => {
+                        let name = g.get_new_name().trim().to_string();
+                        let Some(id) = self.becomes() else { return };
+                        let problem = self.nas.list.get(&on).and_then(|o| o.reading.as_ref()).and_then(|r| crawlspace::core::nas::dataset_problem(r, id.rsplit_once('/')?.0, &name));
+                        if let Some(why) = problem {
+                            return g.set_message(why.into());
+                        }
+                        if !copy::is_free(&id, &self.taken(&on)) {
+                            return g.set_message(format!("There is a dataset called {id} already. Pick another name.").into());
+                        }
                         let text = format!("{name} is a dataset like the others now. Open it here to share it.");
-                        self.two(from, on, text, true, move |a, b| Box::pin(async move { work::take(a.as_deref(), &b, &copy, shared).await }))
+                        self.two(from, on, text, true, move |a, b| Box::pin(async move { work::take(a.as_deref(), &b, &copy, shared, &id).await }))
                     }
                 }
             }
@@ -297,7 +333,8 @@ impl App {
         if let Some(i) = r2.copies.iter().position(|c| Some(&c.id) == opened.as_ref()) {
             if text.contains("like the others") {
                 let c = r2.copies.remove(i);
-                r2.datasets.push(crawlspace::core::nas::Dataset { id: c.id, path: c.path, used: c.used, ..Default::default() });
+                let id = self.becomes().unwrap_or(c.id);
+                r2.datasets.push(crawlspace::core::nas::Dataset { path: format!("/mnt/{id}"), id, used: c.used, ..Default::default() });
             } else if ends {
                 r2.copies[i].task = None;
             } else if let Some(t) = &mut r2.copies[i].task {

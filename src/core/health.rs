@@ -330,15 +330,47 @@ pub struct Version {
     pub held: bool,
 }
 
+/// How those are called that Crawlspace has made each night, without a backup. (The ones for a
+/// backup have another name, so that neither of the two ends what the other needs.)
+pub const NIGHT: &str = "crawlspace-night-%Y-%m-%d_%H-%M";
+
+/// How many days these can stay, and how many it is at first.
+pub const STAYS: [u32; 5] = [7, 14, 30, 60, 90];
+pub const STAYS_FIRST: u32 = 14;
+
+/// A dataset of which TrueNAS keeps one each night for Crawlspace, and for how many days.
+pub fn night(task: &Value) -> Option<(String, u32)> {
+    let many = match task["lifetime_unit"].as_str()? { "WEEK" => 7, "MONTH" => 30, "YEAR" => 365, _ => 1 };
+    (task["naming_schema"] == NIGHT && task["enabled"] == true).then_some((task["dataset"].as_str()?.into(), task["lifetime_value"].as_u64()? as u32 * many))
+}
+
 /// What made them, which tells how long they stay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Made {
     Before,
+    /// For the backup.
     Nightly,
+    /// Each night, without a backup.
+    Night,
     /// By a task in TrueNAS.
     Schedule,
     /// By somebody.
     Hand,
+}
+
+impl Made {
+    /// By itself. These are shown together.
+    pub fn comes_and_goes(self) -> bool {
+        matches!(self, Made::Nightly | Made::Night | Made::Schedule)
+    }
+
+    pub fn together(self) -> &'static str {
+        match self {
+            Made::Nightly => "Each Night for the Backup",
+            Made::Night => "Each Night",
+            _ => "By a Schedule in TrueNAS",
+        }
+    }
 }
 
 impl Version {
@@ -363,6 +395,7 @@ impl Version {
         let dated = |rest: &str| rest.len() >= 10 && rest.as_bytes()[..10].iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() });
         match n {
             _ if n.starts_with(BEFORE) => Made::Before,
+            _ if n.strip_prefix("crawlspace-night-").is_some_and(dated) => Made::Night,
             _ if n.strip_prefix("crawlspace-").is_some_and(dated) => Made::Nightly,
             _ if n.strip_prefix("auto-").is_some_and(dated) => Made::Schedule,
             _ => Made::Hand,
@@ -398,7 +431,7 @@ pub fn groups(all: &[Version]) -> Vec<(Made, Vec<&Version>)> {
     let mut out: Vec<(Made, Vec<&Version>)> = vec![];
     for v in all {
         let m = v.made();
-        match out.iter_mut().find(|(o, _)| *o == m && matches!(m, Made::Nightly | Made::Schedule)) {
+        match out.iter_mut().find(|(o, _)| *o == m && m.comes_and_goes()) {
             Some((_, g)) => g.push(v),
             None => out.push((m, vec![v])),
         }
@@ -454,6 +487,15 @@ mod tests {
         vec![json!({ "name": "tank", "status": "ONLINE", "healthy": false, "status_detail": "One or more devices has experienced an error.",
             "scan": { "function": "SCRUB", "state": "FINISHED", "start_time": { "$date": 1_000_000 }, "end_time": { "$date": 33_400_000 }, "percentage": 99.9, "errors": 0 },
             "topology": { "data": [{ "type": "RAIDZ1", "name": "raidz1-0", "children": [disk("sdb", "ONLINE", 0), disk("sdd", "ONLINE", 3)], "stats": {} }], "log": [], "cache": [], "spare": [], "special": [], "dedup": [] } })]
+    }
+
+    #[test]
+    fn nightly_ones_without_a_backup() {
+        let t = |schema: &str, unit: &str| json!({ "dataset": "tank/photos", "naming_schema": schema, "enabled": true, "lifetime_value": 2, "lifetime_unit": unit });
+        assert_eq!([night(&t(NIGHT, "WEEK")), night(&t(NIGHT, "DAY")), night(&t(crate::core::copies::SCHEMA, "DAY"))], [Some(("tank/photos".into(), 14)), Some(("tank/photos".into(), 2)), None]);
+        let v = |n: &str| Version { id: format!("tank/photos@{n}"), used: 0, at: 5, held: false };
+        assert_eq!([v("crawlspace-night-2027-01-01_01-00").made(), v("crawlspace-2027-01-01_02-00").made(), v("crawlspace-night").made()], [Made::Night, Made::Nightly, Made::Hand]);
+        assert_eq!(v("crawlspace-night-2027-01-01_01-00").goes(30), None);
     }
 
     #[test]

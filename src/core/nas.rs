@@ -123,6 +123,9 @@ pub struct Reading {
     /// The public keys of the user that this signs in as, one on each line.
     pub keys: String,
     pub health: super::health::Health,
+    /// The datasets of which it keeps an older version each night, without a backup, and for how
+    /// many days.
+    pub nights: Vec<(String, u32)>,
 }
 
 /// What a new dataset is for: its rights and how it tells names apart (share_type of TrueNAS).
@@ -583,6 +586,7 @@ pub fn demo() -> Reading {
     let nfs = |id, name: &str| Nfs { id, path: format!("/mnt/tank/{name}"), enabled: true, ro: true, networks: vec!["192.168.1.0/24".into()], mapall_user: Some("media".into()), mapall_group: Some("media".into()), ..Default::default() };
     Reading {
         version: "25.10".into(),
+        nights: vec![],
         copies: vec![],
         datasets: vec![d("apps", 32), d("archive", 1434), d("audio", 86), d("photos", 640), d("videos", 2150)],
         smb: vec![smb(1, "videos", TOGETHER), smb(2, "photos", ALONE)],
