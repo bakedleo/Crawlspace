@@ -314,6 +314,18 @@ try {
   Press "Add a Proxmox Server"
   Shot "6-connection-add"
   Press "Cancel"
+  Press "Add a Proxmox Cluster"
+  Fill "DNS Name of Host 1" "pve-a.lan"
+  Fill "DNS Name of Host 2" "pve-b.lan"
+  Press "Add a Host"
+  Fill "DNS Name of Host 3" "pve-c.lan"
+  Press "Move Host 3 Up"
+  Press "Take Out Host 1"       # leaves c and then b
+  $first = (Find "DNS Name of Host 1").GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+  if ($first -ne "pve-c.lan") { throw "the first host is $first" }
+  Shot "6-connection-add-cluster"
+  Press "Cancel"                # asks, because something is typed
+  Press "Leave"
   Press "General"
   [void](Find "pve-photos-1 is photos-1.pve")   # by default
   Fill "Name in Proxmox" "vm-*-#"

@@ -2,7 +2,7 @@
 //! draws the same windows into picture files.
 
 use crawlspace::core::copies::{Copy, Went};
-use crate::{Meter, SheetLine, SheetPage, BulkRow, CopyRow, PoolRow, ConnectionRow, DatasetRow, AccountRow, NumberRow, People, PickRow, WhoRow, NasRow, Shares, FirstIp, HostRow, IconTile, Look, MachineRow, Machines, MainWindow, New, StepRow};
+use crate::{Meter, SheetLine, SheetPage, BulkRow, CopyRow, PoolRow, ConnectionRow, DatasetRow, AccountRow, NumberRow, People, PickRow, WhoRow, NasRow, Shares, FirstIp, HostRow, IconTile, Look, MachineRow, Machines, MainWindow, New, StepRow, HostLine};
 use crawlspace::core::appearance::{Appearance, Palette, ThemeMode};
 use crawlspace::core::icon::{icon_style, render_icon, IconStyle, ICONS};
 use crawlspace::core::create::{Place, Plan, Setup, Step, System};
@@ -12,6 +12,7 @@ use crawlspace::core::accounts::{self, Account, All};
 use crawlspace::core::rights::{Level, Who};
 use crawlspace::core::machines::{keys_of, overview, shown, size, used, Dot, Host, Link, Machine, Part, Progress};
 use crawlspace::core::sheet::{Line, Sheet, Show};
+use crawlspace::core::settings::Peer;
 use crawlspace::core::ssh::KeyState;
 use crawlspace::net::create::Making;
 use std::collections::BTreeMap;
@@ -303,7 +304,13 @@ pub fn connections(old: &ModelRc<ConnectionRow>, hosts: &[Host], new_certificate
         let mut details = match (r.version.as_str(), r.nodes.len()) {
             ("", _) => format!("Proxmox at {}", h.address),
             (v, 0 | 1) => format!("Proxmox {v} at {}", h.address),
-            (v, _) => format!("Proxmox {v}. Cluster {} with {}", r.cluster, listed(r.nodes.iter().map(|n| n.name.as_str()))),
+            (v, _) => {
+                let order: Vec<&str> = r.ways.iter().filter(|w| !w.foreign).map(|w| if w.node.is_empty() { w.address.as_str() } else { w.node.as_str() }).collect();
+                match order[..] {
+                    [first, ref rest @ ..] if !rest.is_empty() => format!("Proxmox {v}. Cluster {}, uses {first} first, then {}", r.cluster, listed(rest.iter().copied())),
+                    _ => format!("Proxmox {v}. Cluster {} with {}", r.cluster, listed(r.nodes.iter().map(|n| n.name.as_str()))),
+                }
+            }
         };
         if now.id != h.id && now.link == Link::Connected {
             details += &format!(". {} does not answer, so Crawlspace uses {}", h.address, now.address);
@@ -345,6 +352,49 @@ pub fn connections(old: &ModelRc<ConnectionRow>, hosts: &[Host], new_certificate
 }
 
 /// "a, b and c"
+/// The hosts of a connection in their order, with what is known of each.
+pub fn host_lines(hosts: &[Peer], h: Option<&Host>) -> Vec<HostLine> {
+    let live = h.filter(|h| h.link == Link::Connected && !h.reading.ways.is_empty());
+    let Some(h) = live else {
+        let about = |p: &Peer| if p.name.is_empty() { String::new() } else { format!("{} in Proxmox", p.name) };
+        return hosts.iter().map(|p| HostLine { address: p.address.as_str().into(), was: p.address.as_str().into(), about: about(p).into(), ..Default::default() }).collect();
+    };
+    let line = |w: &crawlspace::core::machines::Way| {
+        let node = h.reading.nodes.iter().find(|n| n.name == w.node);
+        let (dot, state, about) = match node {
+            _ if w.foreign => (Dot::Problem, "Not used", "It is not in this cluster, so Crawlspace never goes on through it. Take it out".to_string()),
+            _ if w.used => (Dot::Good, "In use", format!("{} in Proxmox", w.node)),
+            Some(n) if n.online => (Dot::Good, "On", format!("{} in Proxmox", w.node)),
+            Some(_) => (Dot::Problem, "Off", format!("{} in Proxmox", w.node)),
+            None => (Dot::Idle, "Not known", "It has not answered yet. Check the name".into()),
+        };
+        HostLine { address: w.address.as_str().into(), was: w.address.as_str().into(), about: about.into(), state: dot as i32, state_text: state.into(), member: node.is_some() }
+    };
+    h.reading.ways.iter().map(line).collect()
+}
+
+/// Puts what is new into the list that is open. While the user changes it, only the states change.
+pub fn renew_hosts(w: &MainWindow, lines: Vec<HostLine>) {
+    let old = w.get_c_hosts();
+    if !w.get_c_hosts_changed() && !old.iter().map(|o| o.address).eq(lines.iter().map(|l| l.address.clone())) {
+        return w.set_c_hosts(ModelRc::new(VecModel::from(lines)));
+    }
+    for (i, o) in old.iter().enumerate() {
+        if let Some(l) = lines.iter().find(|l| l.address == o.was) {
+            let new = HostLine { address: o.address.clone(), ..l.clone() };
+            if new != o {
+                old.set_row_data(i, new);
+            }
+        }
+    }
+}
+
+/// The hosts of a cluster that no way leads to, as DNS does not know them.
+pub fn nameless(h: &Host) -> String {
+    let r = &h.reading;
+    if r.ways.is_empty() { String::new() } else { listed(r.nodes.iter().map(|n| n.name.as_str()).filter(|n| !r.ways.iter().any(|w| w.node == *n))) }
+}
+
 fn listed<'a>(names: impl Iterator<Item = &'a str>) -> String {
     let mut all: Vec<&str> = names.collect();
     match all.pop() {

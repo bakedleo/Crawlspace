@@ -124,7 +124,10 @@ pub enum Click {
     Tidy(tidy::Click),
     CheckAffinity,
     SetAffinity,
-    Add,
+    /// True: a cluster.
+    Add(bool),
+    AddHost,
+    DropHost(usize),
     Save,
     MakeKey,
     Import(import::Click),
@@ -204,7 +207,6 @@ pub fn stop() {
 struct Run {
     number: u64,
     client: Arc<Client>,
-    pins: Arc<Mutex<PinState>>,
     wake: Arc<tokio::sync::Notify>,
     /// Set to forget what DNS and UniFi said before.
     fresh: Arc<std::sync::atomic::AtomicBool>,
@@ -394,13 +396,7 @@ impl App {
                 return;
             }
         };
-        let mut pins = PinState::default();
-        if !c.fingerprint.is_empty() {
-            let name = c.address.split(':').next().unwrap_or_default().to_string();
-            pins.pinned.insert(name, c.fingerprint.clone());
-        }
-        let pins = Arc::new(Mutex::new(pins));
-        let client = Arc::new(Client::new(&c.address, &c.peers, &c.token_id, &secret, pins.clone()));
+        let client = Arc::new(Client::new(c, &secret, Arc::default()));
         let wake = Arc::new(tokio::sync::Notify::new());
         self.next_run += 1;
         let number = self.next_run;
@@ -438,11 +434,17 @@ impl App {
                     push(Cmd::Read(id.clone(), number, r));
                     // soon at first, then less often
                     let wait = if failures == 0 { 4 } else { (5 * failures).min(30) };
-                    let _ = tokio::time::timeout(Duration::from_secs(wait), wake.notified()).await;
+                    let waiting = async {
+                        tokio::select! {
+                            _ = wake.notified() => {}
+                            _ = async { client.look_around().await; std::future::pending::<()>().await } => {}
+                        }
+                    };
+                    let _ = tokio::time::timeout(Duration::from_secs(wait), waiting).await;
                 }
             }
         });
-        self.runs.insert(c.id.clone(), Run { number, client, pins, wake, fresh, task });
+        self.runs.insert(c.id.clone(), Run { number, client, wake, fresh, task });
     }
 
     fn on_read(&mut self, id: String, number: u64, r: Result<Reading, Error>) {
@@ -450,12 +452,12 @@ impl App {
         match r {
             Ok(reading) => {
                 // the certificate of a server that took the token is the right one from now on
-                let address = self.hosts.iter().find(|h| h.id == id).map(|h| h.address.split(':').next().unwrap_or_default().to_string()).unwrap_or_default();
-                let seen = run.pins.lock().unwrap().pinned.get(&address).cloned();
-                if let (Some(fp), Some(c)) = (seen, self.settings.connections.iter_mut().find(|c| c.id == id)) {
-                    if c.fingerprint != fp || c.peers != reading.peers {
-                        c.fingerprint = fp;
+                let hosts = run.client.hosts();
+                if let Some(c) = self.settings.connections.iter_mut().find(|c| c.id == id) {
+                    if c.hosts != hosts || c.fingerprint != hosts[0].fingerprint || c.peers != reading.peers || c.cluster != reading.cluster {
+                        c.set_order(hosts);
                         c.peers = reading.peers.clone();
+                        c.cluster = reading.cluster.clone();
                         self.save();
                     }
                 }
@@ -604,6 +606,11 @@ impl App {
             use slint::Model;
             if let Some(r) = w.get_connections().iter().find(|r| r.id == self.editing.as_str()) {
                 w.set_c_row(r);
+            }
+            if let (true, Some(c)) = (w.get_c_cluster() && w.get_c_form() == 2, self.settings.connections.iter().find(|c| c.id == self.editing)) {
+                let h = self.hosts.iter().find(|h| h.id == c.id);
+                view::renew_hosts(w, view::host_lines(&c.all_hosts(), h));
+                w.set_c_nameless(h.map(view::nameless).unwrap_or_default().into());
             }
             view::unifi(w, self.settings.unifi.as_ref().map(|u| u.address.as_str()), self.unifi_state.as_ref());
             view::first_ips(w, &self.hosts, &self.first_ips(), |k| self.settings.first_ips.contains_key(k));
@@ -1157,6 +1164,12 @@ impl App {
         if let Some(w) = &self.main {
             w.set_c_form(if c.id.is_empty() { 0 } else { 2 });
             w.set_c_replacing(false);
+            let hosts = c.all_hosts();
+            w.set_c_cluster(hosts.len() > 1 || !c.cluster.is_empty());
+            w.set_c_hosts_changed(false);
+            w.set_c_nameless(SharedString::new());
+            let lines = if c.id.is_empty() { vec![] } else { view::host_lines(&hosts, self.hosts.iter().find(|h| h.id == c.id)) };
+            w.set_c_hosts(slint::ModelRc::new(slint::VecModel::from(lines)));
             w.set_c_name(c.name.into());
             w.set_c_address_was(c.address.as_str().into());
             w.set_c_address(c.address.into());
@@ -1282,7 +1295,22 @@ impl App {
 
     fn save_connection(&mut self) -> Result<(), String> {
         let Some(w) = &self.main else { return Ok(()) };
-        let address = clean_address(&w.get_c_address())?;
+        let mut addresses: Vec<String> = vec![];
+        if w.get_c_cluster() {
+            use slint::Model;
+            for (i, h) in w.get_c_hosts().iter().enumerate().filter(|(_, h)| !h.address.trim().is_empty()) {
+                let a = clean_address(&h.address).map_err(|e| format!("Host {}: {e}", i + 1))?;
+                if !addresses.contains(&a) {
+                    addresses.push(a);
+                }
+            }
+            if addresses.is_empty() {
+                return Err("Type the DNS name of at least one host, such as pve1.lan.".into());
+            }
+        } else {
+            addresses.push(clean_address(&w.get_c_address())?);
+        }
+        let address = addresses[0].clone();
         let name = match w.get_c_name().trim() {
             "" => address.clone(),
             n => n.to_string(),
@@ -1300,12 +1328,8 @@ impl App {
         if self.demo {
             return Err("This is the demo. Start Crawlspace without --demo to add your servers.".into());
         }
-        if c.address != address {
-            c.fingerprint.clear();
-            c.peers.clear();
-        }
+        c.put_hosts(&addresses);
         c.name = name;
-        c.address = address;
         if c.id.is_empty() {
             c.id = self.settings.free_id();
             self.settings.connections.push(c.clone());
@@ -1725,8 +1749,9 @@ impl App {
                 self.show_state();
             }
             Click::Trust(id) => {
+                let used = self.runs.get(&id).map(|r| r.client.address());
                 if let Some(c) = self.settings.connections.iter_mut().find(|c| c.id == id) {
-                    c.fingerprint.clear();
+                    c.forget_certificate(&used.unwrap_or(c.address.clone()));
                     let c = c.clone();
                     self.connect(&c);
                     if let Some(h) = self.host(&id) {
@@ -1735,10 +1760,24 @@ impl App {
                 }
                 self.show_state();
             }
-            Click::Add => {
+            Click::Add(cluster) => {
                 self.edit("");
                 if let Some(w) = &self.main {
+                    w.set_c_cluster(cluster);
+                    w.set_c_hosts(slint::ModelRc::new(slint::VecModel::from(vec![Default::default(); 2])));
                     w.set_c_form(1);
+                }
+            }
+            Click::AddHost | Click::DropHost(_) => {
+                use slint::Model;
+                if let Some(w) = &self.main {
+                    let mut all: Vec<crate::HostLine> = w.get_c_hosts().iter().collect();
+                    match c {
+                        Click::DropHost(i) if i < all.len() => drop(all.remove(i)),
+                        _ => all.push(Default::default()),
+                    }
+                    w.set_c_hosts(slint::ModelRc::new(slint::VecModel::from(all)));
+                    w.set_c_hosts_changed(true);
                 }
             }
             Click::CopyCommand(token) => {
@@ -2075,7 +2114,9 @@ fn wire_main(w: &MainWindow) {
     w.on_remove_connection(|id| click(Click::Remove(id.into())));
     w.on_trust_certificate(|id| click(Click::Trust(id.into())));
     w.on_copy_command(|token| click(Click::CopyCommand(token)));
-    w.on_add_connection(|| click(Click::Add));
+    w.on_add_connection(|cluster| click(Click::Add(cluster)));
+    w.on_add_host(|| click(Click::AddHost));
+    w.on_drop_host(|i| click(Click::DropHost(i as usize)));
     care::wire(w);
     nas::wire(w);
     copies::wire(w);

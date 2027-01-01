@@ -117,6 +117,18 @@ pub struct Node {
     pub stores: Vec<crate::core::watch::Space>,
 }
 
+/// A host as a way to the server or its cluster.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Way {
+    pub address: String,
+    /// Its name in the cluster; empty until it is known.
+    pub node: String,
+    /// The one in use.
+    pub used: bool,
+    /// It belongs to another cluster, or to none, so it is never used.
+    pub foreign: bool,
+}
+
 /// One Proxmox server or cluster, as read at one moment.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Reading {
@@ -133,6 +145,8 @@ pub struct Reading {
     pub peers: Vec<crate::core::settings::Peer>,
     /// The host that answered, when it is not the one from the settings.
     pub instead: String,
+    /// The ways to it, the one to use first at the start.
+    pub ways: Vec<Way>,
     /// What the token may not do; see settings::lacking.
     pub lacking: Vec<&'static str>,
 }
