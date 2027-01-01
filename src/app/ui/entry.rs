@@ -23,7 +23,6 @@ pub enum Done {
 
 #[derive(Debug)]
 pub enum Click {
-    Open(String, u32),
     /// The DNS name, the address, whether to restart, and whether to take the name from another.
     Save(String, String, bool, bool),
     Refresh,
@@ -31,15 +30,12 @@ pub enum Click {
 
 pub fn wire(m: &Machines) {
     let send = |c| click(super::Click::Entry(c));
-    m.on_fix(move |id, vmid| send(Click::Open(id.into(), vmid as u32)));
     m.on_fix_now(move |dns, ip, restart, take| send(Click::Save(dns.into(), ip.into(), restart, take)));
-    m.on_refresh(move || send(Click::Refresh));
 }
 
 impl App {
     pub fn on_entry_click(&mut self, c: Click) {
         match c {
-            Click::Open(id, vmid) => self.open_entry(id, vmid),
             Click::Save(dns, ip, restart, take) => self.save_entry(dns, ip, restart, take),
             Click::Refresh => {
                 // (the answers of DNS and UniFi are remembered for some minutes)
@@ -152,6 +148,9 @@ impl App {
                 Ok(()) => {
                     self.fix = None;
                     self.show_entry("", false);
+                    if let Some(g) = self.main.as_ref().map(|w| w.global::<crate::Servers>()).filter(|g| g.get_inside() == 5) {
+                        g.set_inside(0);
+                    }
                     self.notice(if restart { "Saved in UniFi. The machine restarts now." } else { "Saved in UniFi." }, false);
                     self.on_entry_click(Click::Refresh);
                     self.open_entry(id.clone(), vmid);

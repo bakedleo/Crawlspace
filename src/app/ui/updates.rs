@@ -152,7 +152,7 @@ impl App {
                     self.update.ready = None; // an older one was downloaded earlier
                 }
                 if !self.update.asked && self.update.available.as_deref() != Some(&version) {
-                    tray::notify("Crawlspace Update", &format!("Version {version} is available. Open Settings > Updates to install it."));
+                    tray::notify("Crawlspace Update", &format!("Version {version} is available. Open Settings > Crawlspace to install it."));
                 }
                 self.update.available = Some(version);
                 if self.update.install_when_ready {

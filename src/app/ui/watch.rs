@@ -6,7 +6,7 @@ use crate::{Watch, WarnRow};
 use crawlspace::core::copies::Went;
 use crawlspace::core::nas::Reading as Read;
 use crawlspace::core::ubuntu::{Mount, Report};
-use crawlspace::core::watch::{self as eye, Item, Kind, Space, Place, State as Is, Warn};
+use crawlspace::core::watch::{self as eye, Item, Kind, Space, Notify, Place, State as Is};
 use std::collections::BTreeMap;
 
 const NAS_EVERY: Duration = Duration::from_secs(600);
@@ -24,6 +24,8 @@ pub struct State {
     compared: Option<Instant>,
     /// Shares that were away at the last look.
     missing: Vec<String>,
+    /// What waits until no program fills the screen any more.
+    held: Vec<Item>,
     /// What the servers said last, by user@host.
     seen: BTreeMap<String, (Vec<Mount>, Vec<Space>)>,
     /// The apps on them.
@@ -52,10 +54,6 @@ pub enum News {
     Apps(String, Vec<crawlspace::core::apps::App>),
 }
 
-pub fn wire(g: &Watch<'_>) {
-    g.on_edited(|| click(Click::Warn));
-}
-
 pub fn short(address: &str) -> &str {
     let host = address.split(':').next().unwrap_or_default();
     if host.parse::<std::net::IpAddr>().is_ok() { host } else { host.split('.').next().unwrap_or(host) }
@@ -71,7 +69,7 @@ impl App {
         if self.watch.compared.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
             self.watch.compared = Some(now);
             self.warn(HOSTS);
-            self.show_sheets();
+            self.look_at_images(false);
         }
         let at = *self.watch.nas_at.get_or_insert(now + NAS_EVERY);
         // (not under a page that is being worked on)
@@ -179,20 +177,20 @@ impl App {
         let mut all = vec![];
         for (address, r) in self.nas.readings() {
             let here = || Place::Nas(address.clone());
-            all.extend(eye::health(short(address), &r.health, told, w).into_iter().map(|i| i.at(here())));
+            all.extend(eye::health(short(address), &r.health, told).into_iter().map(|i| i.at(here())));
             all.extend(r.space.iter().filter_map(|s| eye::space(Kind::Pool, short(address), s, w)).map(|i| i.at(here())));
-            all.extend(r.copies.iter().filter_map(|c| Some(c.watch(short(address), chrono::Local::now().timestamp_millis(), w)?.at(Place::Copy(format!("{address}/{}", c.id))))));
+            all.extend(r.copies.iter().filter_map(|c| Some(c.watch(short(address), chrono::Local::now().timestamp_millis())?.at(Place::Copy(format!("{address}/{}", c.id))))));
         }
         let shown: Vec<&Host> = machines::shown(&self.hosts).collect();
         // (when nothing at all answers, this PC is not at home, or its own network is off)
         let away = shown.len() + self.nas.list.len() > 1 && shown.iter().all(|h| matches!(h.link, Link::Failed(_))) && self.nas.list.values().all(|o| !o.answers());
         for h in &shown {
             match &h.link {
-                Link::Failed(why) if !away => all.extend(eye::host(&h.name, Some(why), w).map(|i| i.at(Place::Connections))),
+                Link::Failed(why) if !away => all.extend(eye::host(&h.name, Some(why)).map(|i| i.at(Place::Connections))),
                 Link::Connected => {
-                    all.extend(eye::host(&h.name, None, w));
+                    all.extend(eye::host(&h.name, None));
                     if h.reading.nodes.len() > 1 {
-                        all.extend(h.reading.nodes.iter().filter_map(|n| eye::host(&n.name, (!n.online).then_some("The other hosts of its cluster say that it is off, or can't be reached."), w)).map(|i| i.at(Place::Connections)));
+                        all.extend(h.reading.nodes.iter().filter_map(|n| eye::host(&n.name, (!n.online).then_some("The other hosts of its cluster say that it is off, or can't be reached."))).map(|i| i.at(Place::Connections)));
                     }
                 }
                 _ => {}
@@ -210,11 +208,11 @@ impl App {
                 let here = || Place::Machine(key.clone());
                 // (the disk of one that is not on Proxmox can't be made larger from here)
                 all.extend(drives.iter().filter_map(|d| eye::space(Kind::Drive, &s.name, d, w)).map(|i| Item { action: if s.id == care::OWN { "" } else { i.action }, ..i.at(here()) }));
-                all.extend(mounts.iter().filter_map(|m| eye::share(&s.name, m, w)).map(|i| i.at(here())));
+                all.extend(mounts.iter().filter_map(|m| eye::share(&s.name, m)).map(|i| i.at(here())));
             }
             if let Some(apps) = self.apps_of(&s.target) {
                 let kind = |k: &str| apps.iter().find(|a| k == format!("app {} {}", s.name, a.id)).map(|a| Place::App(key.clone(), a.kind == crawlspace::core::apps::Kind::Container, a.id.clone()));
-                all.extend(eye::apps(&s.name, apps, told, w).into_iter().map(|i| { let at = kind(&i.key).unwrap_or_default(); i.at(at) }));
+                all.extend(eye::apps(&s.name, apps, told).into_iter().map(|i| { let at = kind(&i.key).unwrap_or_default(); i.at(at) }));
             }
         }
         all
@@ -253,18 +251,53 @@ impl App {
         if self.settings.warned != before || changed {
             self.save();
         }
-        if let Some((title, text)) = eye::message(&news).filter(|_| !self.demo) {
-            log::info!("warned: {} at once", news.len());
+        self.tell_problems(news, &now);
+        self.show_watch(&now);
+    }
+
+    /// Notifications of Windows. What can wait does so while a program fills the screen.
+    fn tell_problems(&mut self, news: Vec<Item>, now: &[Item]) {
+        let w = &self.settings.warn;
+        if self.demo || w.about == Notify::Nothing {
+            self.watch.held.clear();
+            return;
+        }
+        self.watch.held.extend(news);
+        // (some are over by now)
+        self.watch.held.retain(|h| now.iter().any(|i| i.key == h.key && i.state == Is::Bad));
+        if self.watch.held.is_empty() {
+            return;
+        }
+        let full = w.quiet && sys::is_full_screen();
+        let (tell, held): (Vec<Item>, Vec<Item>) = std::mem::take(&mut self.watch.held).into_iter().partition(|i| !full || i.is_critical());
+        self.watch.held = held;
+        if let Some((title, text)) = eye::message(&tell) {
+            log::info!("warned: {} at once", tell.len());
             tray::notify(&title, &text);
         }
-        self.show_watch(&now);
+    }
+
+    /// Something that the user started failed.
+    pub(super) fn tell_problem(&self, title: &str, text: &str) {
+        let w = &self.settings.warn;
+        if !self.demo && w.about != Notify::Nothing && !(w.quiet && sys::is_full_screen()) {
+            tray::notify(title, text);
+        }
+    }
+
+    /// Something that took long is done.
+    pub(super) fn finished(&self, title: &str, text: &str) {
+        let w = &self.settings.warn;
+        if !self.demo && w.about == Notify::All && !(w.quiet && sys::is_full_screen()) {
+            tray::notify(title, text);
+        }
     }
 
     fn show_watch(&self, now: &[Item]) {
         self.show_sheets();
         let Some(w) = &self.panel else { return };
         let g = w.global::<Watch>();
-        let rows: Vec<_> = self.nas.spaces().flat_map(|(address, space, problem)| view::pools(short(address), space, problem, &self.settings.warn)).collect();
+        let rows: Vec<_> = self.nas.spaces().flat_map(|(address, space, problem)| view::pools(short(address), space, problem, self.settings.warn.limit)).collect();
         if let Some(all) = view::renew(&g.get_pools(), rows, |a, b| a.name == b.name && a.on == b.on, |_, r| r) {
             g.set_pools(all);
         }
@@ -281,35 +314,5 @@ impl App {
         if let Some(all) = view::renew(&g.get_warnings(), rows, |a, b| a.key == b.key, |_, r| r) {
             g.set_warnings(all);
         }
-    }
-
-    pub fn show_warn_settings(&self) {
-        let Some(w) = &self.main else { return };
-        let (g, s) = (w.global::<Watch>(), &self.settings.warn);
-        g.set_space(s.space);
-        g.set_shares(s.shares);
-        g.set_backups(s.backups);
-        g.set_health(s.health);
-        g.set_hosts(s.hosts);
-        g.set_apps(s.apps);
-        g.set_limit(eye::LIMITS.iter().position(|l| *l == s.limit).unwrap_or(1) as i32);
-    }
-
-    pub fn save_warn_settings(&mut self) {
-        let Some(w) = &self.main else { return };
-        let g = w.global::<Watch>();
-        let new = Warn { space: g.get_space(), limit: eye::LIMITS[(g.get_limit().max(0) as usize).min(eye::LIMITS.len() - 1)], shares: g.get_shares(), backups: g.get_backups(), health: g.get_health(), hosts: g.get_hosts(), apps: g.get_apps() };
-        // (switched on again: what is wrong then is told anew)
-        let was = &self.settings.warn;
-        let health = (new.health, was.health);
-        for ((on, was), key) in [((new.space, was.space), "space "), ((new.shares, was.shares), "share "), ((new.backups, was.backups), "copy "), (health, "drive "), (health, "pool "), (health, "files "), (health, "alert "), ((new.hosts, was.hosts), "host "), ((new.apps, was.apps), "app ")] {
-            if on && !was {
-                self.settings.warned.retain(|k| !k.starts_with(key));
-                self.settings.dismissed.retain(|d| !d.key.starts_with(key));
-            }
-        }
-        self.settings.warn = new;
-        self.save();
-        self.warn("");
     }
 }

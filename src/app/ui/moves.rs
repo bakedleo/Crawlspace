@@ -1,8 +1,8 @@
 //! The old shares of all servers on one page: what each server had, and what it gets instead.
 
-use super::care::{Care, OWN};
+use super::care::Care;
 use super::*;
-use crate::{MovedRow, OldRow, Servers, ShareRow};
+use crate::{MovedRow, OldRow, Servers};
 use crawlspace::core::moves::{self, Choice, Do, Kept, Now, Old};
 use crawlspace::core::settings::NasShare;
 use crawlspace::core::ubuntu::{Mount, Report};
@@ -58,11 +58,16 @@ impl App {
         moves::old(self.settings.kept.iter().filter(|k| there.contains(&k.server)).filter_map(|k| Some((k.clone(), self.state_of(k)?))).collect())
     }
 
-    /// The ones that are not there any more, for the page of a server.
-    pub fn had(&self, target: &str) -> Vec<ShareRow> {
-        let row = |k: &Kept| ShareRow { source: format!("{}{}", k.source, if k.read_only { ", read only" } else { "" }).into(), target: k.target.as_str().into(), ..Default::default() };
-        let mut all: Vec<ShareRow> = self.settings.kept.iter().filter(|k| k.server == target && matches!(self.state_of(k), Some(Now::Off | Now::Unknown))).map(row).collect();
-        all.sort_by(|a, b| a.target.cmp(&b.target));
+    /// The ones that are not there any more, for the page of a server: the folder, from where it
+    /// came, and what is known of it.
+    pub fn had(&self, target: &str) -> Vec<(String, String, String)> {
+        let why = |n: Now| if n == Now::Off { "Taken off" } else { "The server does not answer" };
+        let row = |k: &Kept| {
+            let n = self.state_of(k).filter(|n| matches!(n, Now::Off | Now::Unknown))?;
+            Some((k.target.clone(), format!("{}{}", k.source, if k.read_only { ", read only" } else { "" }), why(n).to_string()))
+        };
+        let mut all: Vec<_> = self.settings.kept.iter().filter(|k| k.server == target).filter_map(row).collect();
+        all.sort();
         all
     }
 
@@ -72,22 +77,9 @@ impl App {
         self.show_servers();
     }
 
-    /// The card in the list of machines, and the page when it is open.
-    pub fn show_old(&self) {
-        let Some(w) = &self.main else { return };
-        let g = w.global::<Servers>();
-        let old = self.old_now();
-        // (of a server that did not say yet it is only known what it had)
-        let look = |n: Now| old.iter().filter(|o| o.on.iter().any(|s| s.1 == n)).count();
-        let (dead, strange, off) = (look(Now::Dead), look(Now::Strange), look(Now::Off));
-        let title = match (dead + strange, off) {
-            (0, 0) if self.moves.now.is_none() => String::new(),
-            _ => "Old Shares".into(),
-        };
-        let part = |n: usize, what: &str| (n > 0).then(|| format!("{n} {what}"));
-        let about = [part(dead, "not mounted or without an answer"), part(strange, "on no connected TrueNAS"), part(off, "taken off")].into_iter().flatten().collect::<Vec<_>>().join(", ");
-        g.set_old_title(title.into());
-        g.set_old_about(if about.is_empty() { "What was done with them".into() } else { format!("{about}. Replace or remove them on all servers at once").into() });
+    /// There are shares to replace or remove, so the page Machines has a button for them.
+    pub fn has_old(&self) -> bool {
+        self.moves.now.is_some() || self.old_now().iter().any(|o| o.on.iter().any(|s| matches!(s.1, Now::Dead | Now::Strange)))
     }
 
     pub fn open_old(&mut self) {
@@ -280,10 +272,5 @@ impl App {
         g.set_move_note(format!("{done} of {} done. It goes on while you use other pages.", self.moves.results.len()).into());
         g.set_moving(now.is_some());
         g.set_old_ready(self.moves.choices.iter().any(|c| *c > 0));
-    }
-
-    /// Whether Proxmox may turn a server off and on, because it is stuck.
-    pub fn is_stuck(&self, id: &str, c: &Care) -> bool {
-        id != OWN && c.is_stuck()
     }
 }
