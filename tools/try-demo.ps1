@@ -89,7 +89,10 @@ function Choose($name, $keys) {
 }
 # With the mouse, as its menu opens where that is.
 function RightClick($name) {
-  $b = (Find $name).Current.BoundingRectangle
+  $e = Find $name
+  $b = $e.Current.BoundingRectangle
+  # (the window can be larger than the screen, and the mouse can't go there)
+  for ($n = 0; $n -lt 10 -and $b.Y + $b.Height -gt 700; $n++) { Scroll "Crawlspace" -1 264; $b = (Find $name).Current.BoundingRectangle }
   [void][W]::SetCursorPos([int]($b.X + 200), [int]($b.Y + $b.Height / 2))
   Start-Sleep -Milliseconds 200
   [W]::mouse_event(8, 0, 0, 0, [UIntPtr]::Zero); [W]::mouse_event(16, 0, 0, 0, [UIntPtr]::Zero)
@@ -400,375 +403,396 @@ try {
     Shot "10-delete-dataset"
     Press "Cancel"
   }
-  Press "Machines"
-  Press "media-server"          # its power button: asks first
-  Shot "2-question"
-  Press "Shut Down"
-  Shot "3-shutting-down"
-  Start-Sleep 4
-  Shot "4-stopped"
-  Press "media-server"          # on again: does not ask
-  Start-Sleep 4
-  Press "Open media-server"     # its page, and back
-  [void](Find "SSH and Console")
-  Shot "4-machine"
-  Press "Back"
-  Press "Select"                # several at once: asks with their names
-  Press "home-assistant"
-  Press "desk"
-  Shot "4-select"
-  Press "Restart Selected"
-  [void](Find "Restart home-assistant and desk?")
-  Shot "4-select-question"
-  Press "Restart"
-  Gone "Select All"
-  Press "Settings"
-  Shot "5-settings"
-  Press "Open Machine Defaults"
-  Shot "5-standard-setup"
-  Press "Open SSH Key of This PC"
-  Shot "5-ssh-key"
-  [System.Windows.Forms.Clipboard]::SetText("PuTTY-User-Key-File-3: ssh-ed25519")
-  Press "Paste Key"
-  [void](Find "This is a key of PuTTY (.ppk), which Windows' own ssh can't read. Open it in PuTTYgen, pick Conversions > Export OpenSSH key, and import that file.")
-  Press "Copy Private Key"      # only text, not for the clipboard history, and gone after a while
-  $held = [System.Windows.Forms.Clipboard]::GetDataObject()
-  if ($held.GetData("UnicodeText") -notlike "a made-up private key*") { throw "the private key was not copied" }
-  foreach ($f in "ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard") { if ($held.GetFormats() -notcontains $f) { throw "the clipboard has no $f" } }
-  Start-Sleep 6
-  if ([System.Windows.Forms.Clipboard]::ContainsText()) { throw "the private key is still in the clipboard" }
-  Press "Settings"
-  Press "Open Connections"
-  Press "Add a TrueNAS"
-  [void](Find "Use nas-3.home.arpa")
-  Shot "6-connect-truenas"
-  Press "Cancel"
-  Shot "6-connections"
-  Press "Open Attic"            # opens on the saved values
-  Press "Replace Token"
-  Fill "Name" "Loft"
-  Shot "6-connection-edit"
-  Press "Back"                  # asks, because the name is not saved
-  Press "Leave"
-  Press "Add a Proxmox Host"
-  Shot "6-connection-add"
-  Press "Cancel"
-  Press "Add a Proxmox Cluster"
-  Fill "DNS Name of Host 1" "pve-a.lan"
-  Fill "DNS Name of Host 2" "pve-b.lan"
-  Press "Add a Host"
-  Fill "DNS Name of Host 3" "pve-c.lan"
-  Press "Move Host 3 Up"
-  Press "Take Out Host 1"       # leaves c and then b
-  $first = (Find "DNS Name of Host 1").GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
-  if ($first -ne "pve-c.lan") { throw "the first host is $first" }
-  Shot "6-connection-add-cluster"
-  Press "Back"                  # asks, because something is typed
-  Press "Leave"
-  Press "Settings"
-  Press "Open Machine Defaults"
-  [void](Find "pve-photos-1 is photos-1.pve")   # by default
-  Fill "Name in Proxmox" "vm-*-#"
-  Fill "Name in DNS" "*-#.home.arpa"
-  [void](Find "vm-photos-1 is photos-1.home.arpa")
-  Shot "6-general"
-  Press "Settings"
-  Press "Open Updates"
-  Press "Check Now"
-  Shot "6-updates"
-  Press "Machines"
-  [void](Find "Put Key on web")
-  Shot "6-machines"
-  Press "Open media-server"
-  Press "Update Now media-server"
-  Press "Open What It Does Now"
-  Shot "6-ubuntu-server-now"
-  [void](Find "Packages" 80)    # the same page then says what was done
-  Shot "6-ubuntu-server-done"
-  Press "Back"
-  [void](Find "Restart media-server")
-  Shot "6-ubuntu-server"
-  Press "Open Apps"             # an app of the server: off, and on again
-  Press "Stop jellyfin"
-  [void](Find "Start jellyfin" 40)
-  Shot "6-ubuntu-server-apps"
-  Press "Start jellyfin"
-  [void](Find "Stop jellyfin" 40)
-  Press "Back"
-  Press "Open Mounted Shares"
-  Press "Mount a Share"
-  Choose "Share" "{DOWN}{ENTER}"       # the first one that it does not have yet
-  Shot "6-ubuntu-server-pick"
-  Press "Mount"
-  [void](Find "Mount a Share" 40)
-  Reach "/mnt/backup"
-  Reach "Mount a Share"
-  Press "Mount a Share"
-  Choose "Share" "{DOWN 14}{ENTER}"   # the last one: to type it
-  Fill "NAS" "truenas.home.arpa"
-  Fill "Path on the NAS" "/mnt/tank/photos"
-  Fill "Name on the Server" "photos"
-  Press "Mount"
-  [void](Find "Mount a Share" 40)
-  Reach "/mnt/photos"
-  Shot "6-ubuntu-server-share"
-  Reach "Open /mnt/old-nas"
-  Press "Open /mnt/old-nas"
-  Shot "6-ubuntu-server-change"
-  Press "Remove /mnt/old-nas"   # Crawlspace did not add it, so the question says that
-  [void](Find "Take /mnt/old-nas off this server? Crawlspace did not add it.")
-  Shot "6-ubuntu-server-remove"
-  Press "Remove"
-  Gone "Open /mnt/old-nas"
-  Reach "Add Again /mnt/old-nas"   # it stays in the list of what the server had
-  Shot "6-ubuntu-server-had"
-  Press "Overview"
-  Reach "Open Old Shares"
-  Press "Open Old Shares"       # another one instead, from the page for all servers
-  Choose "Instead of 192.168.1.9:/volume1/video" "{DOWN 3}{ENTER}"
-  Shot "6-old-shares"
-  Press "Apply to All Servers"
-  [void](Find "Done" 40)
-  Shot "6-old-shares-done"
-  Press "Back"
-  Press "Machines"
-  Press "Open media-server"
-  Press "Open Mounted Shares"
-  Reach "Open /mnt/old-nas"
-  Press "Open /mnt/old-nas"
-  Reach "Force Remove /mnt/old-nas"
-  Press "Force Remove /mnt/old-nas"
-  Shot "6-ubuntu-server-force"
-  Press "Force Remove"
-  Gone "Open /mnt/old-nas"
-  Press "Back"
-  Press "Open Ubuntu 24.04.3 LTS"
-  Shot "6-ubuntu-server-page"
-  Press "Upgrade media-server"
-  Press "Upgrade"               # asked once more
-  Gone "Upgrade media-server"
-  [void](Find "Open Last Upgrade")
-  Reach "Open Package Sources"
-  Press "Open Package Sources"
-  Press "Turn On packages.example.com/apt"
-  Gone "Turn On packages.example.com/apt"
-  Shot "6-ubuntu-server-sources"
-  Press "Shares"
-  Shot "6-shares"
-  Press "Open archive"
-  Press "SMB for archive"       # the switch only plans it
-  Reach "Share It by SMB"           # at the top of the page
-  Press "Save"
-  [void](Find "archive is changed." 40)
-  Press "OK"
-  Press "Open videos"           # open to the whole network until now
-  Reach "Open NFS Options"
-  Press "Open NFS Options"
-  Choose "Who Can Connect" "{UP}{ENTER}"
-  Shot "6-shares-closing"
-  Press "Back"
-  Reach "Remove an NFS Share"           # at the top of the page
-  Press "Cancel"
-  Press "Open videos"
-  Press "NFS for videos"        # off: the server lets go of it first
-  Reach "Take It Off media-server"           # at the top of the page
-  Shot "6-shares-open"
-  Press "Save"
-  [void](Find "videos is changed." 60)
-  Press "OK"
-  Press "Open videos"
-  Press "NFS for videos"
-  [void](Find "None yet, so no server can open it. Press Add to mount it on one, or pick it on the page of a server.")
-  [void](Find "No server can use it until you add one")
-  Press "Cancel"                # forgets the switch
-  Scroll "Crawlspace" -40 264
-  Press "Open backup"
-  [void](Find "NFS Shares Found")
-  Press "Take Over the NFS Shares of backup"
-  Reach "Let the Servers Read and Change All the Files"           # at the top of the page
-  Shot "6-shares-take-over"
-  Press "Save"
-  [void](Find "backup is changed." 40)
-  Press "OK"
-  Scroll "Crawlspace" 40 264
-  Press "Open audio"            # who gets in is added
-  Press "Add People"
-  Press "sam"
-  Shot "6-shares-add"
-  Press "Add People"
-  [void](Find "sam in audio")
-  Press "Save"
-  [void](Find "audio is changed." 40)
-  Press "OK"
-  Press "Select"
-  Press "audio"
-  Press "photos"
-  Press "Change Selected"
-  [void](Find "SMB for 2 Datasets")
-  Shot "6-shares-several"
-  Press "Back"
-  Press "Select"                # all of one TrueNAS, and people for all of them
-  Press "All of truenas.home.arpa"
-  Press "All of truenas.home.arpa"       # and none again
-  [void](Find "Pick the datasets that you want to change together.")
-  Press "archive"
-  Press "audio"
-  Press "Reset Permissions Selected"
-  [void](Find "Nobody can open archive from Windows then. Press Add to let somebody in.")
-  Press "Add People"
-  Press "alex"
-  Press "Add People"
-  [void](Find "alex in 2 Datasets")
-  Gone "Nobody can open archive from Windows then. Press Add to let somebody in."
-  Shot "6-shares-reset-several"
-  Press "Reset the Permissions of 2 Datasets"
-  [void](Find "The permissions of archive and audio are reset. alex can read them. A snapshot from before is on the TrueNAS." 40)
-  Press "OK"
-  Press "Open archive"
-  [void](Find "alex in archive")
-  Press "Back"
-  Press "Open apps"             # nobody yet: the same as before with one click
-  Press "Use the Access of Your Last Reset"
-  [void](Find "alex in apps")
-  Press "Cancel"
-  Press "Open archive"
-  Reach "Open Reset Permissions"
-  Press "Open Reset Permissions"
-  Shot "6-shares-reset"
-  Press "Reset the Permissions of archive"
-  [void](Find "The permissions of archive are reset. alex can read it. A snapshot from before is on the TrueNAS." 40)
-  Press "OK"
-  Scroll "Crawlspace" 40 264
-  Press "Set Up SSH to truenas.home.arpa"
-  [void](Find "Open SSH to truenas.home.arpa")
-  Press "OK"
-  Press "Open photos"
-  Press "Open Backup"
-  [void](Find "The dataset has 640 GB, and only 615 GB are free there.")
-  Press "Cancel"                # back to the dataset
-  Press "Back"
-  Scroll "Crawlspace" 40 264
-  Press "Open audio"
-  Press "Open Backup"
-  Choose "Every Night At" "{DOWN}{ENTER}"
-  Shot "6-backup-start"
-  Press "Start the Backup"
-  [void](Find "audio is being copied to truenas-2.home.arpa now, and each night at 03:00 from now on. The first time takes a while.")
-  Press "OK"
-  Scroll "Crawlspace" -40 264
-  Shot "6-backup-copies"
-  Press "Open truenas-archive"
-  Shot "6-backup-copy"
-  Scroll "Crawlspace" -40 264
-  Press "Stop Backing Up"       # asks once more
-  Press "Stop"
-  [void](Find "truenas-archive is not renewed any more. It stays as it is.")
-  Press "OK"
-  Scroll "Crawlspace" -40 264
-  Press "Open truenas-archive"
-  Press "Use This Copy"
-  Press "Use"
-  [void](Find "archive is a dataset like the others now. Open it here to share it.")
-  Press "OK"
-  Scroll "Crawlspace" 40 264
-  Press "Add a Dataset on truenas.home.arpa"
-  Fill "Name of the Dataset" "music"
-  Press "Create the Dataset"
-  [void](Find "Open music")
-  Press "Users and Groups"
-  Press "Add a Person"
-  Fill "User Name" "kim"
-  Press "Add to a Group"
-  Press "guests"
-  Press "Add to Groups"
-  Press "Add the Person"
-  [void](Find "Type a password for signing in from Windows.")
-  Fill "Password of the Person" "a made-up password"
-  Press "Add the Person"
-  [void](Find "kim is added.")
-  Press "OK"
-  [void](Find "Open kim")
-  Press "Add a Group"
-  Fill "Name of the Group" "readers"
-  Press "Add People"
-  Press "kim"
-  Press "Add People"
-  Press "Add the Group"
-  [void](Find "The group readers is added.")
-  Press "OK"
-  Shot "6-people"
-  Press "Open sam"              # missing on the second TrueNAS
-  Fill "Password of the Person" "another one"
-  Shot "6-people-missing"
-  Press "Save the Person"
-  [void](Find "sam is changed.")
-  Press "OK"
-  Press "Open readers"
-  Shot "6-people-group"
-  Reach "Delete the group readers"
-  Press "Delete the group readers"   # asks once more
-  Press "Delete"
-  [void](Find "The group readers is deleted.")
-  Press "OK"
-  Press "Open Numbers of Deleted Accounts"
-  Shot "6-people-numbers"
-  Press "Free 5000"
-  [void](Find "None Left")
-  Press "Back"
-  Press "Machines"
-  Press "Add a Machine on Attic"
-  Start-Sleep 1
-  Shot "8-new-machine"
-  Press "Add the Machine"       # nothing filled in yet: says what is missing
-  Shot "8-new-machine-empty"
-  Fill "Name" "photos"
-  Fill "VM Number" "101"
-  [void](Find "The VM number 101 is taken already.")
-  Fill "VM Number" "150"
-  [void](Find "150 is free.")
-  Scroll "Crawlspace" -3 264
-  Press "Runs on Processors"
-  Scroll "Crawlspace" -2 264
-  Press "Processor 4"
-  Press "Processor 5"
-  Shot "8-new-machine-filled"
-  Scroll "Crawlspace" -40 264
-  Choose "App" "{DOWN 2}{ENTER}"
-  Scroll "Crawlspace" -40 264
-  Fill "NAS" "truenas.home.arpa"
-  Fill "Path on the NAS" "/mnt/tank/videos"
-  Fill "Name on the Server" "videos"
-  Press "Add Share"
-  [void](Find "Share videos")
-  Shot "8-new-machine-share"
-  Press "Add the Machine"
-  Start-Sleep 1
-  Shot "9-making"
-  [void](Find "vm-photos-1 Is Ready" 90)
-  [void](Find "Open Jellyfin")
-  Shot "9-made"
-  Press "Close"
-  Reach "Open vm-photos-1"      # in the list
-  Shot "9-list"
-  Scroll "Crawlspace" 40 264
-  Press "Delete test-old"
-  Press "Delete"
-  [void](Find "test-old and its disks are deleted.")
-  Press "OK"
-  Reach "Open Remote Desktop to desk"
-  Press "Open Remote Desktop to desk"      # the demo's Windows does not answer
-  [void](Find "Remote Desktop does not answer at desk.home.arpa. Turn it on in that Windows: Settings > System > Remote Desktop. Windows Home does not have it.")
-  Shot "9-remote-desktop"
-  Press "OK"
-  Reach "Open test-bench"
-  Press "Open test-bench"
-  Scroll "Crawlspace" -40 264
-  Press "Delete test-bench"
-  Fill "Name to Confirm" "test-bench"
-  Shot "9-remove"
-  Press "Delete for Good"
-  [void](Find "test-bench and its disks are deleted.")
-  Shot "9-removed"
+  Part "power" {
+    Press "Machines"
+    Press "media-server"          # its power button: asks first
+    Shot "2-question"
+    Press "Shut Down"
+    Shot "3-shutting-down"
+    Start-Sleep 4
+    Shot "4-stopped"
+    Press "media-server"          # on again: does not ask
+    Start-Sleep 4
+    Press "Open media-server"     # its page, and back
+    [void](Find "SSH and Console")
+    Shot "4-machine"
+    Press "Back"
+    Press "Select"                # several at once: asks with their names
+    Press "home-assistant"
+    Press "desk"
+    Shot "4-select"
+    Press "Restart Selected"
+    [void](Find "Restart home-assistant and desk?")
+    Shot "4-select-question"
+    Press "Restart"
+    Gone "Select All"
+  }
+  Part "connections" {
+    Shot "5-settings"
+    Press "Open Machine Defaults"
+    Shot "5-standard-setup"
+    Press "Open SSH Key of This PC"
+    Shot "5-ssh-key"
+    [System.Windows.Forms.Clipboard]::SetText("PuTTY-User-Key-File-3: ssh-ed25519")
+    Press "Paste Key"
+    [void](Find "This is a key of PuTTY (.ppk), which Windows' own ssh can't read. Open it in PuTTYgen, pick Conversions > Export OpenSSH key, and import that file.")
+    Press "Copy Private Key"      # only text, not for the clipboard history, and gone after a while
+    $held = [System.Windows.Forms.Clipboard]::GetDataObject()
+    if ($held.GetData("UnicodeText") -notlike "a made-up private key*") { throw "the private key was not copied" }
+    foreach ($f in "ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard") { if ($held.GetFormats() -notcontains $f) { throw "the clipboard has no $f" } }
+    Start-Sleep 6
+    if ([System.Windows.Forms.Clipboard]::ContainsText()) { throw "the private key is still in the clipboard" }
+    Press "Back"
+    Press "Back"
+    Press "Open Connections"
+    Press "Add a TrueNAS"
+    [void](Find "Use nas-3.home.arpa")
+    Shot "6-connect-truenas"
+    Press "Cancel"
+    Shot "6-connections"
+    Press "Open Attic"            # opens on the saved values
+    Press "Replace Token"
+    Fill "Name" "Loft"
+    Shot "6-connection-edit"
+    Press "Back"                  # asks, because the name is not saved
+    Press "Leave"
+    Press "Add a Proxmox Host"
+    Shot "6-connection-add"
+    Press "Cancel"
+    Press "Add a Proxmox Cluster"
+    Fill "DNS Name of Host 1" "pve-a.lan"
+    Fill "DNS Name of Host 2" "pve-b.lan"
+    Press "Add a Host"
+    Fill "DNS Name of Host 3" "pve-c.lan"
+    Press "Move Host 3 Up"
+    Press "Take Out Host 1"       # leaves c and then b
+    $first = (Find "DNS Name of Host 1").GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+    if ($first -ne "pve-c.lan") { throw "the first host is $first" }
+    Shot "6-connection-add-cluster"
+    Press "Back"                  # asks, because something is typed
+    Press "Leave"
+    Press "Back"
+    Press "Open Machine Defaults"
+    [void](Find "pve-photos-1 is photos-1.pve")   # by default
+    Fill "Name in Proxmox" "vm-*-#"
+    Fill "Name in DNS" "*-#.home.arpa"
+    [void](Find "vm-photos-1 is photos-1.home.arpa")
+    Shot "6-general"
+    Press "Back"
+    Press "Open Updates"
+    Press "Check Now"
+    Shot "6-updates"
+  }
+  Part "ubuntu" {
+    Press "Machines"
+    [void](Find "Put Key on web")
+    Shot "6-machines"
+    Press "Open media-server"
+    Press "Update Now media-server"
+    Press "Open What It Does Now"
+    Shot "6-ubuntu-server-now"
+    [void](Find "Packages" 80)    # the same page then says what was done
+    Shot "6-ubuntu-server-done"
+    Press "Back"
+    [void](Find "Restart media-server")
+    Shot "6-ubuntu-server"
+    Press "Open Apps"             # an app of the server: off, and on again
+    Press "Stop jellyfin"
+    [void](Find "Start jellyfin" 40)
+    Shot "6-ubuntu-server-apps"
+    Press "Start jellyfin"
+    [void](Find "Stop jellyfin" 40)
+    Press "Back"
+    Press "Open Mounted Shares"
+    Press "Mount a Share"
+    Choose "Share" "{DOWN}{ENTER}"       # the first one that it does not have yet
+    Shot "6-ubuntu-server-pick"
+    Press "Mount"
+    [void](Find "Mount a Share" 40)
+    Reach "/mnt/backup"
+    Reach "Mount a Share"
+    Press "Mount a Share"
+    Choose "Share" "{DOWN 14}{ENTER}"   # the last one: to type it
+    Fill "NAS" "truenas.home.arpa"
+    Fill "Path on the NAS" "/mnt/tank/photos"
+    Fill "Name on the Server" "photos"
+    Press "Mount"
+    [void](Find "Mount a Share" 40)
+    Reach "/mnt/photos"
+    Shot "6-ubuntu-server-share"
+    Reach "Open /mnt/old-nas"
+    Press "Open /mnt/old-nas"
+    Shot "6-ubuntu-server-change"
+    Press "Remove /mnt/old-nas"   # Crawlspace did not add it, so the question says that
+    [void](Find "Take /mnt/old-nas off this server? Crawlspace did not add it.")
+    Shot "6-ubuntu-server-remove"
+    Press "Remove"
+    Gone "Open /mnt/old-nas"
+    Reach "Add Again /mnt/old-nas"   # it stays in the list of what the server had
+    Shot "6-ubuntu-server-had"
+    Press "Overview"
+    Reach "Open Old Shares"
+    Press "Open Old Shares"       # another one instead, from the page for all servers
+    Choose "Instead of 192.168.1.9:/volume1/video" "{DOWN 3}{ENTER}"
+    Shot "6-old-shares"
+    Press "Apply to All Servers"
+    [void](Find "Done" 40)
+    Shot "6-old-shares-done"
+    Press "Back"
+    Press "Machines"
+    Press "Open media-server"
+    Press "Open Mounted Shares"
+    Reach "Open /mnt/old-nas"
+    Press "Open /mnt/old-nas"
+    Reach "Force Remove /mnt/old-nas"
+    Press "Force Remove /mnt/old-nas"
+    Shot "6-ubuntu-server-force"
+    Press "Force Remove"
+    Gone "Open /mnt/old-nas"
+    Press "Back"
+    Press "Open Ubuntu 24.04.3 LTS"
+    Shot "6-ubuntu-server-page"
+    Press "Upgrade media-server"
+    Press "Upgrade"               # asked once more
+    Gone "Upgrade media-server"
+    [void](Find "Open Last Upgrade")
+    Reach "Open Package Sources"
+    Press "Open Package Sources"
+    Press "Turn On packages.example.com/apt"
+    Gone "Turn On packages.example.com/apt"
+    Shot "6-ubuntu-server-sources"
+  }
+  Part "shares" {
+    Press "Shares"
+    Shot "6-shares"
+    Press "Open archive"
+    Press "SMB for archive"       # the switch only plans it
+    Reach "Share It by SMB"           # at the top of the page
+    Press "Save"
+    [void](Find "archive is changed." 40)
+    Press "OK"
+    Press "Open videos"           # open to the whole network until now
+    Reach "Open NFS Options"
+    Press "Open NFS Options"
+    Choose "Who Can Connect" "{UP}{ENTER}"
+    Shot "6-shares-closing"
+    Press "Back"
+    Reach "Remove an NFS Share"           # at the top of the page
+    Press "Cancel"
+    Press "Open videos"
+    Press "NFS for videos"        # off: the server lets go of it first
+    Reach "Take It Off media-server"           # at the top of the page
+    Shot "6-shares-open"
+    Press "Save"
+    [void](Find "videos is changed." 60)
+    Press "OK"
+    Press "Open videos"
+    Press "NFS for videos"
+    [void](Find "None yet, so no server can open it. Press Add to mount it on one, or pick it on the page of a server.")
+    [void](Find "No server can use it until you add one")
+    Press "Cancel"                # forgets the switch
+    Scroll "Crawlspace" -40 264
+    Press "Open backup"
+    [void](Find "NFS Shares Found")
+    Press "Take Over the NFS Shares of backup"
+    Reach "Let the Servers Read and Change All the Files"           # at the top of the page
+    Shot "6-shares-take-over"
+    Press "Save"
+    [void](Find "backup is changed." 40)
+    Press "OK"
+    Scroll "Crawlspace" 40 264
+    Press "Open audio"            # who gets in is added
+    Press "Add People"
+    Press "sam"
+    Shot "6-shares-add"
+    Press "Add People"
+    [void](Find "sam in audio")
+    Press "Save"
+    [void](Find "audio is changed." 40)
+    Press "OK"
+  }
+  Part "several-shares" {
+    Press "Shares"
+    Press "Select"
+    Press "audio"
+    Press "photos"
+    Press "Change Selected"
+    [void](Find "SMB for 2 Datasets")
+    Shot "6-shares-several"
+    Press "Back"
+    Press "Select"                # all of one TrueNAS, and people for all of them
+    Press "All of truenas.home.arpa"
+    Press "All of truenas.home.arpa"       # and none again
+    [void](Find "Pick the datasets that you want to change together.")
+    Press "archive"
+    Press "audio"
+    Press "Reset Permissions Selected"
+    [void](Find "Nobody can open archive from Windows then. Press Add to let somebody in.")
+    Press "Add People"
+    Press "alex"
+    Press "Add People"
+    [void](Find "alex in 2 Datasets")
+    Gone "Nobody can open archive from Windows then. Press Add to let somebody in."
+    Shot "6-shares-reset-several"
+    Press "Reset the Permissions of 2 Datasets"
+    [void](Find "The permissions of archive and audio are reset. alex can read them. A snapshot from before is on the TrueNAS." 40)
+    Press "OK"
+    Press "Open archive"
+    [void](Find "alex in archive")
+    Press "Back"
+    Press "Open apps"             # nobody yet: the same as before with one click
+    Press "Use the Access of Your Last Reset"
+    [void](Find "alex in apps")
+    Press "Cancel"
+    Press "Open archive"
+    Reach "Open Reset Permissions"
+    Press "Open Reset Permissions"
+    Shot "6-shares-reset"
+    Press "Reset the Permissions of archive"
+    [void](Find "The permissions of archive are reset. alex can read it. A snapshot from before is on the TrueNAS." 40)
+    Press "OK"
+  }
+  Part "dataset-backup" {
+    Press "Shares"
+    Scroll "Crawlspace" 40 264
+    Press "Set Up SSH to truenas.home.arpa"
+    [void](Find "Open SSH to truenas.home.arpa")
+    Press "OK"
+    Press "Open photos"
+    Press "Open Backup"
+    [void](Find "The dataset has 640 GB, and only 615 GB are free there.")
+    Press "Cancel"                # back to the dataset
+    Press "Back"
+    Scroll "Crawlspace" 40 264
+    Press "Open audio"
+    Press "Open Backup"
+    Choose "Every Night At" "{DOWN}{ENTER}"
+    Shot "6-backup-start"
+    Press "Start the Backup"
+    [void](Find "audio is being copied to truenas-2.home.arpa now, and each night at 03:00 from now on. The first time takes a while.")
+    Press "OK"
+    Scroll "Crawlspace" -40 264
+    Shot "6-backup-copies"
+    Press "Open truenas-archive"
+    Shot "6-backup-copy"
+    Scroll "Crawlspace" -40 264
+    Press "Stop Backing Up"       # asks once more
+    Press "Stop"
+    [void](Find "truenas-archive is not renewed any more. It stays as it is.")
+    Press "OK"
+    Scroll "Crawlspace" -40 264
+    Press "Open truenas-archive"
+    Press "Use This Copy"
+    Press "Use"
+    [void](Find "archive is a dataset like the others now. Open it here to share it.")
+    Press "OK"
+    Scroll "Crawlspace" 40 264
+    Press "Add a Dataset on truenas.home.arpa"
+    Fill "Name of the Dataset" "music"
+    Press "Create the Dataset"
+    [void](Find "Open music")
+  }
+  Part "people" {
+    Press "Users and Groups"
+    Press "Add a Person"
+    Fill "User Name" "kim"
+    Press "Add to a Group"
+    Press "guests"
+    Press "Add to Groups"
+    Press "Add the Person"
+    [void](Find "Type a password for signing in from Windows.")
+    Fill "Password of the Person" "a made-up password"
+    Press "Add the Person"
+    [void](Find "kim is added.")
+    Press "OK"
+    [void](Find "Open kim")
+    Press "Add a Group"
+    Fill "Name of the Group" "readers"
+    Press "Add People"
+    Press "kim"
+    Press "Add People"
+    Press "Add the Group"
+    [void](Find "The group readers is added.")
+    Press "OK"
+    Shot "6-people"
+    Press "Open sam"              # missing on the second TrueNAS
+    Fill "Password of the Person" "another one"
+    Shot "6-people-missing"
+    Press "Save the Person"
+    [void](Find "sam is changed.")
+    Press "OK"
+    Press "Open readers"
+    Shot "6-people-group"
+    Reach "Delete the group readers"
+    Press "Delete the group readers"   # asks once more
+    Press "Delete"
+    [void](Find "The group readers is deleted.")
+    Press "OK"
+    Press "Open Numbers of Deleted Accounts"
+    Shot "6-people-numbers"
+    Press "Free 5000"
+    [void](Find "None Left")
+    Press "Back"
+  }
+  Part "new-machine" {
+    Press "Machines"
+    Press "Add a Machine on Attic"
+    Start-Sleep 1
+    Shot "8-new-machine"
+    Press "Add the Machine"       # nothing filled in yet: says what is missing
+    Shot "8-new-machine-empty"
+    Fill "Name" "photos"
+    Fill "VM Number" "101"
+    [void](Find "The VM number 101 is taken already.")
+    Fill "VM Number" "150"
+    [void](Find "150 is free.")
+    Scroll "Crawlspace" -3 264
+    Press "Runs on Processors"
+    Scroll "Crawlspace" -2 264
+    Press "Processor 4"
+    Press "Processor 5"
+    Shot "8-new-machine-filled"
+    Scroll "Crawlspace" -40 264
+    Choose "App" "{DOWN 2}{ENTER}"
+    Scroll "Crawlspace" -40 264
+    Fill "NAS" "truenas.home.arpa"
+    Fill "Path on the NAS" "/mnt/tank/videos"
+    Fill "Name on the Server" "videos"
+    Press "Add Share"
+    [void](Find "Share videos")
+    Shot "8-new-machine-share"
+    Press "Add the Machine"
+    Start-Sleep 1
+    Shot "9-making"
+    [void](Find "vm-photos-1 Is Ready" 90)
+    [void](Find "Open Jellyfin")
+    Shot "9-made"
+    Press "Close"
+    Reach "Open vm-photos-1"      # in the list
+    Shot "9-list"
+  }
+  Part "delete-machine" {
+    Press "Machines"
+    Scroll "Crawlspace" 40 264
+    Press "Delete test-old"
+    Press "Delete"
+    [void](Find "test-old and its disks are deleted.")
+    Press "OK"
+    Reach "Open Remote Desktop to desk"
+    Press "Open Remote Desktop to desk"      # the demo's Windows does not answer
+    [void](Find "Remote Desktop does not answer at desk.home.arpa. Turn it on in that Windows: Settings > System > Remote Desktop. Windows Home does not have it.")
+    Shot "9-remote-desktop"
+    Press "OK"
+    Reach "Open test-bench"
+    Press "Open test-bench"
+    Scroll "Crawlspace" -40 264
+    Press "Delete test-bench"
+    Fill "Name to Confirm" "test-bench"
+    Shot "9-remove"
+    Press "Delete for Good"
+    [void](Find "test-bench and its disks are deleted.")
+    Shot "9-removed"
+  }
   # a click on the tray icon, as Windows reports it
   $tray = [W]::FindWindowW("CrawlspaceTray", "CrawlspaceTray")
   if ($tray -eq [IntPtr]::Zero) { throw "no tray window" }

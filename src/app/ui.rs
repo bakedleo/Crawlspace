@@ -1812,6 +1812,7 @@ impl App {
                         self.open_servers();
                     }
                     12 => self.open_backups(),
+                    13 => self.show_sheets(),
                     8 => self.open_people(),
                     7 => {
                         self.open_people();
