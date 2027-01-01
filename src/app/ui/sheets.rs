@@ -288,7 +288,22 @@ async fn work(m: &Ground, t: &Task, address: String, say: &(dyn Fn(&str) + Send 
                 m.move_disk(slot, to).await?;
             }
         }
-        Task::Number(n) => return m.renumber(*n, say).await,
+        Task::Number(n) => {
+            let nightly = m.look(&[]).await.ok().and_then(|l| l.nightly);
+            let mut note = m.renumber(*n, say).await?;
+            // (the plan names the machine by its number)
+            if let Some((to, _)) = nightly {
+                say("Setting up its nightly backup…");
+                let (new, old) = (root(address.clone(), format!("backup {n} on {to}"), 120, |_| {}).await, root(address, format!("backup {} off", m.vmid), 120, |_| {}).await);
+                if let Err(why) = old {
+                    log::info!("old plan of {}: {why}", m.vmid);
+                }
+                if let Err(why) = new {
+                    note += &format!("{}Its nightly backup is off now, turn it on again. {why}", if note.is_empty() { "" } else { ". " });
+                }
+            }
+            return Ok(note);
+        }
         Task::Move(to, storage) => m.migrate(to, storage.as_deref()).await?,
         Task::Take(name) => m.take(name).await?,
         Task::Drop(name) => m.drop_snapshot(name).await?,
@@ -1617,17 +1632,21 @@ impl App {
         }
         self.settings.weekly.done.insert(target.into(), weekly::Done { at: chrono::Utc::now().timestamp(), text, failed: r.is_err() });
         self.sheets.weekly.retain(|t| t != target);
-        if r.is_err() {
+        if r.is_err() && *job == Job::Restart {
             let left = std::mem::take(&mut self.sheets.weekly);
             for t in &left {
-                self.settings.weekly.done.insert(t.clone(), weekly::Done { at: chrono::Utc::now().timestamp(), text: "Not updated, because another server failed first".into(), failed: true });
+                self.settings.weekly.done.insert(t.clone(), weekly::Done { at: chrono::Utc::now().timestamp(), text: "Not updated, because another server did not come back first".into(), failed: true });
             }
             let name = self.servers().into_iter().find(|s| s.target == target).map_or(target.to_string(), |s| s.name);
             if !self.demo {
                 tray::notify("The Weekly Updates Stopped", &format!("{name}: {}", r.as_ref().err().cloned().unwrap_or_default()));
             }
         } else if self.sheets.weekly.is_empty() && !self.demo {
-            tray::notify("The Weekly Updates Are Done", "All servers that it takes care of are up to date.");
+            let w = &self.settings.weekly;
+            match w.done.values().filter(|d| d.failed && d.at >= w.last).count() {
+                0 => tray::notify("The Weekly Updates Are Done", "All servers that it takes care of are up to date."),
+                n => tray::notify("The Weekly Updates Are Done", &format!("{n} server{} not updated. The page Weekly Updates says why.", if n == 1 { " was" } else { "s were" })),
+            }
         }
         self.save();
         false

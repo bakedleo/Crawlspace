@@ -629,7 +629,9 @@ impl App {
                 let weekly = self.sheets.weekly.contains(&target);
                 let restarts = weekly && matches!(job, Job::Update | Job::Restart) && self.weekly_done(&target, &job, &done);
                 if job == Job::Update && !restarts || job == Job::Restart && weekly {
-                    self.next_update(done.is_ok());
+                    // (in the weekly round one that is off or fails does not hold up the others, only
+                    // one that did not come back)
+                    self.next_update(done.is_ok() || weekly && job == Job::Update);
                 }
                 if let Some(r) = seen {
                     self.keep_shares(&target, &r);
