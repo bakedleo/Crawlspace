@@ -33,10 +33,14 @@ export component MainWindow inherits Window {
     changed going => { if (root.going >= 0) { root.go(root.going); Nav.going = -1; } }
     // to a page of the menu, and there to its list. Asks first if something is not saved
     public function visit(to: int) {
+        root.end-search();
         if (Nav.dirty) { Nav.to = to; Nav.asking = true; } else { root.go(to); }
     }
+    // (a page does not show while something is typed in the search)
+    function end-search() { if (Sheets.find != "") { Sheets.find = ""; Sheets.searched(); } }
     // the page of a machine, from the list or from the tray panel
     public function visit-machine(key: string) {
+        root.end-search();
         if (Nav.dirty) { Nav.to = 0; Nav.asking = true; return; }
         Sheets.close();
         Servers.opened = "";

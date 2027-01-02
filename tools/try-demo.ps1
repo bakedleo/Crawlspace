@@ -178,7 +178,7 @@ try {
     Press "Shut Down"              # asks first
     Press "Cancel"
     Press "Snapshots and Backup"
-    Press "Take Snapshot Snapshots"
+    Press "Take Snapshot"
     Shot "2-machine-snapshots"
     Press "Cancel"
     Press "Hardware"
@@ -196,11 +196,20 @@ try {
     [System.Windows.Forms.SendKeys]::SendWait("^f")
     Start-Sleep -Milliseconds 300
     [System.Windows.Forms.SendKeys]::SendWait("jelly")
-    [void](Find "Open jellyfin on media-server")
+    [void](Find "Open jellyfin")
     Shot "3-search"
     Gone "Add Machine"
     [System.Windows.Forms.SendKeys]::SendWait("{ESC}")
     [void](Find "Add Machine")
+  }
+  Part "search" {
+    [System.Windows.Forms.SendKeys]::SendWait("^f")
+    Start-Sleep -Milliseconds 300
+    [System.Windows.Forms.SendKeys]::SendWait("jelly")
+    [void](Find "Open jellyfin")
+    Press "Backups"                # an entry of the menu ends the search
+    [void](Find "Open archive on truenas")
+    Gone "Open jellyfin"
   }
   Part "apps" {
     Press "Apps"
@@ -217,10 +226,15 @@ try {
     Press "Pause archive on truenas"
     [void](Find "Resume archive on truenas" 40)
     Shot "5-backups-paused"
+    Start-Sleep 2                  # (the pause is still being saved for a moment)
     Press "Resume archive on truenas"
-    [void](Find "Back Up Now archive on truenas" 60)
+    [void](Find "Stop archive on truenas" 40)
     Press "Open archive on truenas"
     [void](Find "Protection")
+    Press "Stop Last Backup"       # (one that runs can't be ended), asks first
+    Press "Stop"
+    [void](Find "Resume Last Backup" 40)
+    Start-Sleep 2
     Press "End Last Backup"
     Shot "5-backup-end"
     Press "Cancel"
