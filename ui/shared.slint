@@ -401,7 +401,7 @@ export component AskRow inherits RowCard {
     in property <string> yes: root.action;
     // its name for a screen reader, when the same one can be in the list twice
     in property <string> spoken: root.name;
-    in property <string> label: root.action + " " + root.spoken;
+    in property <string> label: root.spoken == "" ? root.action : root.action + " " + root.spoken;
     in property <bool> ready: true;
     // it is the main button of the page
     in property <bool> first;
@@ -427,7 +427,7 @@ export component AskRow inherits RowCard {
         }
     } }
     if root.asking: Mid { Button { small: true; text: "Cancel"; clicked => { root.asking = false; } } }
-    if root.other != "" && !root.asking: Mid { Button { small: true; text: root.other; accessible-label: root.other + " " + root.spoken; enabled: root.ready || root.other == "Cancel"; clicked => { root.other-act(); } } }
+    if root.other != "" && !root.asking: Mid { Button { small: true; text: root.other; accessible-label: root.spoken == "" ? root.other : root.other + " " + root.spoken; enabled: root.ready || root.other == "Cancel"; clicked => { root.other-act(); } } }
 }
 
 // The last card of a page: what it is about goes. action: "Delete" when it is really gone, "Remove"

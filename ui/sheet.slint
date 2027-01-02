@@ -447,7 +447,7 @@ component LineView inherits VerticalLayout {
         label: root.l.text != "" ? root.l.text : root.l.action + " " + root.l.title;
         ready: !root.l.off;
         act => { Sheets.act(root.l.key, root.l.action); }
-        if root.l.other != "": Mid { Button { small: true; text: root.l.other; accessible-label: root.l.other + " " + root.l.title; clicked => { Sheets.act(root.l.key, root.l.other); } } }
+        if root.l.other != "": Mid { Button { small: true; text: root.l.other; accessible-label: root.l.title == "" ? root.l.other : root.l.other + " " + root.l.title; clicked => { Sheets.act(root.l.key, root.l.other); } } }
     }
     if root.l.show == 2: SettingCard { top: root.l.top; bottom: root.l.bottom; title: root.l.title; description: root.l.sub; fill: true; Pick { label: root.l.title; enabled: !root.l.off; model: root.l.choices; index: root.l.choice; picked(i) => { Sheets.picked(root.l.key, i); } } }
     if root.l.show == 3: SettingCard { top: root.l.top; bottom: root.l.bottom; title: root.l.title; description: root.l.sub; Follow { label: root.l.title; enabled: !root.l.off; on: root.l.on; switched(on) => { Sheets.switched(root.l.key, on); } } }
