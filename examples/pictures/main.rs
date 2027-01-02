@@ -408,11 +408,11 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use slint::{ModelRc, VecModel};
+    use slint::ModelRc;
 
     #[test]
     fn lists_change_in_place() {
-        let all = view::renew(&ModelRc::new(VecModel::default()), vec![(1, 'a'), (2, 'b'), (3, 'c')], |a, b| a.0 == b.0, |_, r| r).unwrap();
+        let all = view::renew(&ModelRc::default(), vec![(1, 'a'), (2, 'b'), (3, 'c')], |a, b| a.0 == b.0, |_, r| r).unwrap();
         let now = |rows: Vec<(i32, char)>| {
             assert!(view::renew(&all, rows.clone(), |a, b| a.0 == b.0, |_, r| r).is_none());
             assert_eq!(all.iter().collect::<Vec<_>>(), rows);
