@@ -381,6 +381,8 @@ fn main() {
             }
             app::theme::DARK.with(|d| d.set(dark));
             ui::stop();
+            // (what the demo before it still had to do is not done in this one)
+            run(30_000);
             // (the names that begin with "first" start without any server)
             ui::start(!name.starts_with("first"), true, rt.handle().clone());
             run(4000);
