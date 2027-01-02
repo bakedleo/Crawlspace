@@ -48,3 +48,85 @@ settings-new-machines | Page 14
 settings-notifications | Page 15
 settings-crawlspace | Page 3
 search | Page 10 | Find media
+
+# What can be done. Drawn in light only, as a check.
+do-ended-resume | Page 12 | Open copy | Press backup : End | Press end : End Backup | Wait 3000 | Page 12 | Press copy : Resume | Wait 4000 | Not Ended
+do-make | Page 0 | Top Add Machine | Wait 500 | Name photos | Save | Wait 1500
+do-made | Page 0 | Top Add Machine | Wait 500 | Name photos | Save | Wait 60000 | Page 20 | See photos | Not days old
+do-app-made | Page 11 | Top Add App | Wait 500 | App 2 | Name photos | Save | Wait 60000
+do-app-back | Page 11 | Top Add App | Wait 500 | Back | Wait 300 | See Add App
+do-dataset-made | Page 7 | Top Add Dataset | Name music | Save | Wait 3000 | Page 7 | See music
+do-user-made | Page 8 | Press head Users : Add User | Name robin | Save | Wait 3000 | Page 8 | See robin
+do-group-made | Page 8 | Press head Groups : Add Group | Name kids | Save | Wait 3000 | Page 8 | See kids
+do-ended | Page 12 | Open copy | Press backup : End | Press end : End Backup | Wait 3000 | Page 12 | See Ended
+do-ended-page | Page 12 | Open copy | Press backup : End | Press end : End Backup | Wait 3000 | Page 12 | Open copy | Wait 500
+do-ended-use | Page 12 | Open copy | Press backup : End | Press end : End Backup | Wait 3000 | Page 12 | Open copy | Press use : Use | Wait 3000
+do-ended-delete | Page 12 | Open copy | Press backup : End | Press end : End Backup | Wait 3000 | Page 12 | Open copy | Press delete copy : Delete | Wait 3000 | Page 12 | Not Ended
+do-start-backup | Page 7 | Open dataset truenas.home.arpa/tank/apps | Tab Snapshots and Backup | Choose keep : 2 | Press start : Start | Wait 4000
+do-bulk-apply | Page 7 | Check dataset truenas.home.arpa/tank/audio | Check dataset truenas.home.arpa/tank/apps | Bulk Snapshots and Backup | Bulk Apply | Wait 5000
+do-vm-manyday | Page 20 | Check vm attic/103 | Bulk Back Up Each Night | Wait 3000
+do-bulk-update | Page 16 | Check node attic | Check machine attic/101 | Bulk Update | Wait 2500
+do-hour | Page 18 | Choose night hour : 3 | Wait 3000
+do-days | Page 18 | Choose night days : 0 | Wait 1000
+do-useall | Page 18 | Choose night days : 0 | Wait 1000 | Press night other : Use for All | Wait 4000 | Not Not on This
+do-network | Page 0 | Open machine attic/101 | Tab Manage | Press network : Change | Wait 1500
+do-scrub-now | Page 19 | Press scrub truenas.home.arpa : Scrub Now | Wait 2000 | See Scrub 0%
+do-delete-set | Page 7 | Open dataset truenas.home.arpa/tank/audio | Tab Manage | Press delete : Delete | Wait 5000
+do-snapdel | Page 0 | Open machine attic/101 | Tab Snapshots and Backup | Press snapshot before : Delete | Wait 2500
+do-restore | Page 0 | Open machine attic/103 | Tab Snapshots and Backup | Press backup backup : Restore | Wait 2500
+do-nightoff | Page 0 | Open machine attic/101 | Tab Snapshots and Backup | Choose nightly : 0 | Wait 2500
+do-alertsee | Page 10 | Open item backup
+do-appmake | Page 10 | Press item space web : Make Larger | Wait 800
+do-add-update | Page 16 | Press node attic : Update | Wait 3000
+do-pause | Page 12 | Open copy | Press backup : Pause | Wait 2000 | See Paused
+do-pause-list | Page 12 | Open copy | Press backup : Pause | Wait 2000 | Page 12 | See Paused
+do-resume | Page 12 | Open copy | Press backup : Pause | Wait 2000 | Press backup : Resume | Wait 2000 | Not Paused
+do-backup-now | Page 12 | Press copy : Back Up Now | Wait 3000 | See Stop
+do-stop | Page 12 | Press copy : Back Up Now | Wait 3000 | Press copy : Stop | Wait 3000 | See Resume
+do-end | Page 12 | Open copy | Press backup : End | Wait 500
+do-pick-off | Page 12 | Open copy | Choose keep : 0 | Wait 1000
+do-nightly | Page 7 | Open dataset truenas.home.arpa/tank/videos | Tab Snapshots and Backup | Choose keep : 1 | Wait 2000
+do-add-backup | Page 7 | Open dataset truenas.home.arpa/tank/videos | Tab Snapshots and Backup | Choose keep : 2 | Wait 1000
+do-bulk-protect | Page 7 | Check dataset truenas.home.arpa/tank/audio | Check dataset truenas.home.arpa/tank/photos | Bulk Snapshots and Backup | Wait 500
+do-bulk-access | Page 7 | Check dataset truenas.home.arpa/tank/audio | Check dataset truenas.home.arpa/tank/photos | Bulk Access | Wait 1000
+do-take | Page 7 | Open dataset truenas.home.arpa/tank/videos | Tab Snapshots and Backup | Press head Snapshots : Take Snapshot | Wait 2000
+do-pause-all | Page 12 | Top Pause All | Wait 2000 | See Paused
+do-start | Page 0 | Press machine attic/103 : Start | Wait 4000 | Not Off
+do-shutdown | Page 0 | Open machine attic/101 | Top Shut Down | Wait 4000 | See Off
+do-bulk-apps | Page 11 | Check app | Bulk Stop | Wait 3000
+do-delete | Page 0 | Open machine attic/103 | Tab Manage | Press delete : Delete | Wait 1500
+do-number | Page 0 | Open machine attic/101 | Tab Manage | Press number : Change | Wait 500
+do-move | Page 0 | Open machine attic/101 | Tab Manage | Press host : Move | Wait 500
+do-disk | Page 0 | Open machine attic/101 | Tab Hardware | Open disk | Wait 500
+do-snapshot | Page 0 | Open machine attic/101 | Press snapshot : Take Snapshot | Wait 500
+do-vmbackup | Page 20 | Press vm attic/101 : Back Up Now | Wait 2500
+do-vmstop | Page 20 | Press vm attic/102 : Stop | Wait 4000 | See Stopped
+do-week | Page 18 | Switch week on : on | Wait 500
+do-scrub | Page 18 | Choose month scrub : 1 | Wait 1000
+do-about | Page 15 | Choose notify about : 1 | Wait 500
+do-clear | Page 17 | Top Clear | Wait 500
+do-update-all | Page 16 | Top Update All | Wait 2000
+do-update-end | Page 16 | Press machine attic/101 : Update | Wait 9000
+do-hardware | Page 0 | Open machine attic/101 | Tab Hardware | Choose cpus : 1 | Wait 200
+do-unsaved | Page 0 | Open machine attic/101 | Tab Hardware | Choose cpus : 1 | Page 7
+do-dismiss-alert | Page 19 | Press alert truenas.home.arpa 2 : Dismiss | Wait 500
+do-find | Page 10 | Find videos | Open dataset
+do-find-setting | Page 10 | Find scrub
+do-group | Page 0 | Group | Sort Memory
+do-chip | Page 0 | Chip Off
+do-mount | Page 0 | Open machine attic/101 | Tab Mounted Shares | Press head : Mount a Share | Wait 500
+do-repair | Page 8 | Press user sam : Repair | Wait 500
+
+# The first start, without any server.
+first-connections | Page 2
+first-overview | Page 10
+first-machines | Page 0
+first-storage | Page 7
+first-pools | Page 19
+first-people | Page 8
+first-backups | Page 12
+first-backups-machines | Page 20
+first-apps | Page 11
+first-updates | Page 16
+first-activity | Page 17
+first-search | Page 10 | Find web

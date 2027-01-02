@@ -339,7 +339,12 @@ impl List {
         v.picked.retain(|k| self.rows.iter().any(|r| r.key == *k && r.picks));
         v.held.retain(|k, _| self.rows.iter().any(|r| r.key == *k));
         if self.rows.is_empty() && self.heads.is_empty() {
-            return if self.empty.0.is_empty() { vec![] } else { vec![Line::row(&format!("empty {}", self.key), super::sheet::ic::INFO, &self.empty.0, &self.empty.1)] };
+            if self.empty.0.is_empty() {
+                return vec![];
+            }
+            let l = Line::row(&format!("no {}", self.key), super::sheet::ic::INFO, &self.empty.0, &self.empty.1);
+            // (nothing is connected that it could be about)
+            return vec![if self.empty.1.starts_with("Connect ") { l.act("Connections").first() } else { l }];
         }
         let sort = self.cols.iter().position(|c| c.sorts && c.title == v.saved.sort).or(self.cols.iter().position(|c| c.sorts)).unwrap_or(0);
         let count = |w: &str| self.rows.iter().filter(|r| r.chips.contains(&w)).count();

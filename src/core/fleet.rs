@@ -182,7 +182,7 @@ pub fn machines(hosts: &[&Host], own: &[Own], known: All, limit: u32, bulk: Vec<
         heads,
         rows,
         bulk,
-        empty: ("No Server Yet".into(), "Connect a Proxmox host under Settings, and its machines appear here".into()),
+        empty: ("No Server Yet".into(), "Connect a Proxmox host, and its machines appear here".into()),
         ..Default::default()
     }
     .lines(v)
@@ -444,7 +444,7 @@ pub fn apps(all: &[Seen], away: &[Away], bulk: Vec<Btn>, v: &mut View) -> Vec<Li
         heads: heads.into_values().collect(),
         rows: all.iter().map(|s| app_row(s, true)).collect(),
         bulk,
-        empty: ("No Apps Yet".into(), "Programs that you installed on your Ubuntu servers and their Docker containers appear here by themselves".into()),
+        empty: ("No Apps Yet".into(), "Installed programs and Docker containers appear here by themselves".into()),
         ..Default::default()
     }
     .lines(v);

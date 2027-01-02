@@ -311,7 +311,16 @@ fn click(w: &MainWindow, d: &Do) -> Result<(), String> {
         Save if w.global::<People>().get_form() != 0 => w.global::<People>().invoke_save(),
         Save if !w.global::<Shares>().get_new_name().is_empty() => w.global::<Shares>().invoke_make_dataset(),
         Save => g.invoke_save(true),
-        Back => w.invoke_press_back(),
+        // (the page that hears it is there only once it was drawn)
+        Back => {
+            let win = LAST.with(|l| l.borrow().clone().unwrap());
+            win.set_size(PhysicalSize::new(1120, 760));
+            win.request_redraw();
+            win.draw_if_needed(|r| {
+                r.render(&mut vec![Rgb8Pixel::default(); 1120 * 760], 1120);
+            });
+            w.invoke_press_back()
+        }
         Wait(ms) => run(*ms),
         See(t) => {
             if !text(w).contains(t.as_str()) {
@@ -365,6 +374,9 @@ fn main() {
     for dark in [false, true].into_iter().filter(|d| !d || !light) {
         for (name, size, steps) in pages() {
             if only.as_ref().is_some_and(|o| !o.split(',').any(|o| name.contains(o))) {
+                continue;
+            }
+            if dark && (name.starts_with("do-") || name.starts_with("first")) {
                 continue;
             }
             app::theme::DARK.with(|d| d.set(dark));

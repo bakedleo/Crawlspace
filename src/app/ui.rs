@@ -1079,7 +1079,7 @@ impl App {
             }
             let (demo, on) = (self.demo, self.making_on.clone());
             if let Some(h) = self.host(&on).filter(|_| demo) {
-                machines::demo_made(h, &m.plan);
+                machines::demo_made(h, &m.plan, m.vmid.unwrap_or_default());
             }
             if let Some(vmid) = m.vmid.filter(|_| !self.making.as_ref().is_some_and(|b| b.finished()) && self.new_page().is_some_and(|n| n.get_backup() && n.get_can_backup())) {
                 self.plan_backup = Some((on, vmid));
@@ -2128,7 +2128,7 @@ fn click(c: Click) {
 fn demo_step(mut m: Making) {
     slint::Timer::single_shot(Duration::from_millis(1200), move || {
         m.done += 1;
-        m.vmid = Some(m.vmid.unwrap_or(104));
+        m.vmid = Some(m.vmid.or(m.plan.vmid).unwrap_or(105));
         push(Cmd::Making(Box::new(m.clone())));
         if !m.finished() {
             demo_step(m);

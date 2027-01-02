@@ -439,7 +439,7 @@ impl App {
                 let all: Vec<fleet::Seen> = servers.iter().flat_map(|s| self.seen_apps(s)).collect();
                 let away: Vec<fleet::Away> = servers.iter().filter(|s| self.apps_of(&s.target).is_none()).map(|s| self.away(s)).collect();
                 let bulk = self.app_bulk();
-                Sheet { buttons: vec![btn("Add App").first()], lines: self.view(fleet::APPS, |v| fleet::apps(&all, &away, bulk, v)), ..Default::default() }
+                Sheet { buttons: vec![btn("Add App").first().off(self.hosts.is_empty())], lines: self.view(fleet::APPS, |v| fleet::apps(&all, &away, bulk, v)), ..Default::default() }
             }
             16 => {
                 let (all, up) = (self.updates(), self.upgrades());

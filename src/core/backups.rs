@@ -361,7 +361,7 @@ pub fn datasets(p: &Page, picks: Vec<Pick>, bulk: Vec<Btn>, v: &mut View) -> Vec
             .chip("No Backup", true)
     }));
     let empty = match p.nas {
-        0 => ("No TrueNAS Yet".to_string(), "Connect one under Settings".to_string()),
+        0 => ("No TrueNAS Yet".to_string(), "Connect one, and its datasets appear here".to_string()),
         _ if p.reading => ("Asking the TrueNAS servers…".into(), String::new()),
         _ => ("No Datasets Yet".into(), "Add one under Storage".into()),
     };
@@ -451,7 +451,7 @@ pub fn machines(p: &Page, bulk: Vec<Btn>, v: &mut View) -> Vec<Line> {
         heads,
         rows,
         bulk,
-        empty: ("No Proxmox Host Yet".into(), "Connect one under Settings".into()),
+        empty: ("No Proxmox Host Yet".into(), "Connect one, and its machines appear here".into()),
         ..Default::default()
     }
     .lines(v);
