@@ -1,6 +1,7 @@
 //! A page as plain data: its lines, and what each of them can do. The pages in core/pages.rs are
 //! made of it, and the window draws whatever there is, so a new page needs no drawing of its own.
 
+use super::table::{Btn, Chip, Pick, Table};
 use chrono::{Local, TimeZone};
 
 /// Symbols of Segoe Fluent Icons, as in ui/shared.slint.
@@ -25,7 +26,17 @@ pub mod ic {
     pub const WARNING: &str = "\u{E7BA}";
     pub const CHIP: &str = "\u{E950}";
     pub const PULSE: &str = "\u{E9D9}";
+    pub const APPS: &str = "\u{E71D}";
+    /// A container.
+    pub const BOX: &str = "\u{E7B8}";
+    pub const PLUG: &str = "\u{E968}";
+    pub const GEAR: &str = "\u{E713}";
+    pub const COLOR: &str = "\u{E790}";
     pub const CLOCK: &str = "\u{E823}";
+    pub const PERSON: &str = "\u{E77B}";
+    pub const PEOPLE: &str = "\u{E716}";
+    pub const HOME: &str = "\u{E80F}";
+    pub const FILE: &str = "\u{E8A5}";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -41,6 +52,26 @@ pub enum Show {
     /// What a program wrote.
     Log,
     Gap,
+    /// A table of core/table.rs, and the line above it: what filters it, or what can be done with
+    /// those that are picked.
+    Table,
+    Chips,
+    Bar,
+    Tiles,
+    /// It goes for good: `text` is the name to type first.
+    Confirm,
+}
+
+/// A Proxmox host or a TrueNAS on the overview.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Tile {
+    pub key: String,
+    pub icon: &'static str,
+    pub title: String,
+    pub sub: String,
+    pub state: i32,
+    pub state_text: String,
+    pub meters: Vec<Meter>,
 }
 
 /// How much of something is used.
@@ -88,6 +119,11 @@ pub struct Line {
     /// What is typed, or the log.
     pub text: String,
     pub meters: Vec<Meter>,
+    pub table: Option<Box<Table>>,
+    pub chips: Vec<Chip>,
+    pub buttons: Vec<Btn>,
+    pub picks: Vec<Pick>,
+    pub tiles: Vec<Tile>,
 }
 
 impl Line {
@@ -97,6 +133,12 @@ impl Line {
 
     pub fn row(key: &str, icon: &'static str, title: impl Into<String>, sub: impl Into<String>) -> Line {
         Line::of(Show::Row, key, icon, title, sub)
+    }
+
+    /// A row with a bar at its bottom, for something that is going on. `part`: how much is done,
+    /// from 0 to 1. None: nobody knows, so there is no bar.
+    pub fn progress(key: &str, icon: &'static str, title: impl Into<String>, sub: impl Into<String>, part: Option<f32>) -> Line {
+        Line { meters: part.map(|part| Meter { part, ..Default::default() }).into_iter().collect(), ..Line::row(key, icon, title, sub) }
     }
 
     pub fn heading(key: &str, title: impl Into<String>, hint: impl Into<String>) -> Line {
@@ -129,6 +171,15 @@ impl Line {
 
     pub fn meters(key: &str, icon: &'static str, title: impl Into<String>, meters: Vec<Meter>) -> Line {
         Line { meters, ..Line::of(Show::Meters, key, icon, title, "") }
+    }
+
+    pub fn tiles(key: &str, tiles: Vec<Tile>) -> Line {
+        Line { tiles, ..Line::of(Show::Tiles, key, "", "", "") }
+    }
+
+    /// `name`: what has to be typed, or "" when it can't be done.
+    pub fn confirm(key: &str, title: impl Into<String>, about: impl Into<String>, name: &str) -> Line {
+        Line { text: name.into(), ..Line::of(Show::Confirm, key, ic::BIN, title, about) }
     }
 
     pub fn act(mut self, button: &str) -> Line {
@@ -178,7 +229,11 @@ pub struct Sheet {
     pub title: String,
     pub state: i32,
     pub state_text: String,
-    pub tools: Vec<String>,
+    /// Its buttons beside the title.
+    pub buttons: Vec<Btn>,
+    /// A tab for each part of it, and the one that is shown.
+    pub tabs: Vec<Tab>,
+    pub tab: usize,
     /// The main button at the bottom, or "", and a second one.
     pub save: String,
     pub also: String,
@@ -187,6 +242,18 @@ pub struct Sheet {
     pub dirty: bool,
     pub note: String,
     pub lines: Vec<Line>,
+}
+
+/// A part of a page: what it is called, how many things are in it, and a dot.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Tab {
+    pub title: String,
+    pub count: String,
+    pub dot: Option<i32>,
+}
+
+pub fn tab(title: &str, count: usize, dot: Option<i32>) -> Tab {
+    Tab { title: title.into(), count: if count > 0 { count.to_string() } else { String::new() }, dot }
 }
 
 /// A heading with a gap above it.

@@ -1,15 +1,17 @@
 //! The app itself: what it knows, what clicks do, and its two windows. Everything here runs on
 //! the UI thread; network work runs in tokio tasks that report back with `push`.
 
+use crate::app::frame::{self, bring_to_front, hwnd_of, panel_frame, pressed_outside, HWND};
 use crate::app::{sys, theme, tray, view};
 use crate::{Look, Machines, MainWindow, Nav, New, PanelWindow};
 use crawlspace::core::appearance::{ThemeMode, DEFAULT_SCHEME};
 use crawlspace::core::create::{self, Place};
 use crawlspace::core::icon::ICONS;
-use crawlspace::core::machines::{self, overview, Action, Host, Link, Progress, Reading};
+use crawlspace::core::machines::{self, Action, Host, Link, Progress, Reading};
 use crawlspace::core::pattern::Pattern;
 use crawlspace::core::settings::{clean_address, proxmox_command, split_token, Connection, Settings};
 use crawlspace::core::ssh::{self, KeyState};
+use crawlspace::core::table::View;
 use crawlspace::net::create::{make, set_affinity, Making, Ssh};
 use crawlspace::net::names::{self, Dns, Located, Names};
 use crawlspace::net::unifi::{Reservation, Unifi};
@@ -17,20 +19,21 @@ use crawlspace::net::proxmox::{Client, Error};
 use crawlspace::net::tls::PinState;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::*;
 
+mod backups;
 mod care;
 mod moves;
 mod entry;
 mod import;
+mod menu;
 mod copies;
 mod nas;
 mod people;
+mod schedule;
 mod sheets;
 mod tidy;
 mod updates;
@@ -85,6 +88,7 @@ pub enum Cmd {
     AffinitySet(Result<(), String>),
     Tidy(tidy::Done),
     Sheet(sheets::Done),
+    Backups(backups::Done),
     Click(Click),
 }
 
@@ -98,7 +102,6 @@ pub enum Click {
     CheckUpdates,
     InstallUpdate,
     Licenses,
-    HostSsh(String),
     Ssh(String, u32),
     Desktop(String, u32),
     Console(String, u32),
@@ -124,18 +127,17 @@ pub enum Click {
     Tidy(tidy::Click),
     CheckAffinity,
     SetAffinity,
-    Add,
+    /// True: a cluster.
+    Add(bool),
+    AddHost,
+    DropHost(usize),
     Save,
     MakeKey,
     Import(import::Click),
     CopyKey,
     CopyPrivateKey,
     UserEdited,
-    PutKey(String, u32),
-    Pick(care::Pick),
     Autostart(bool),
-    /// What to warn about was changed.
-    Warn,
     Appearance,
     Icon(i32),
     Link(String),
@@ -189,6 +191,7 @@ pub fn start(demo: bool, show_main: bool, rt: tokio::runtime::Handle) {
     let first = app.hosts.is_empty();
     APP.with(|a| *a.borrow_mut() = Some(app));
     push(Cmd::Tick);
+    APP.with(|a| a.borrow().as_ref().unwrap().ticks.start(slint::TimerMode::Repeated, Duration::from_secs(2), || push(Cmd::Tick)));
     if show_main || first || demo {
         push(Cmd::Click(Click::OpenMain(if first { 2 } else { 10 })));
     }
@@ -200,11 +203,16 @@ pub fn stop() {
     tray::remove();
 }
 
+/// The main window, for the pictures of examples/pictures.
+#[allow(dead_code)]
+pub fn main_window() -> Option<slint::Weak<MainWindow>> {
+    APP.with(|a| a.borrow().as_ref()?.main.as_ref().map(|w| w.as_weak()))
+}
+
 /// A task that keeps reading one server.
 struct Run {
     number: u64,
     client: Arc<Client>,
-    pins: Arc<Mutex<PinState>>,
     wake: Arc<tokio::sync::Notify>,
     /// Set to forget what DNS and UniFi said before.
     fresh: Arc<std::sync::atomic::AtomicBool>,
@@ -219,6 +227,8 @@ impl Drop for Run {
 
 struct App {
     demo: bool,
+    /// Every two seconds: looks whether it is time for something.
+    ticks: slint::Timer,
     rt: tokio::runtime::Handle,
     file: PathBuf,
     settings: Settings,
@@ -249,6 +259,7 @@ struct App {
     /// The same for all that it lets the app do as root.
     root: HashMap<String, ssh::Root>,
     sheets: sheets::State,
+    backups: backups::State,
     /// The connections whose token the server refuses.
     bad_token: Vec<String>,
     /// What is known of the Ubuntu servers, by user@host.
@@ -257,10 +268,8 @@ struct App {
     watch: watch::State,
     /// The ones that wait for their updates, by connection and number.
     updating: Vec<(String, u32)>,
-    /// The machines that are picked in the list, as "whole" and number, while some can be.
-    picked: Option<std::collections::BTreeSet<(String, u32)>>,
-    /// The apps that are picked on their page: user@host, whether it is a container, and its id.
-    picked_apps: Option<std::collections::BTreeSet<care::Which>>,
+    /// How each list is sorted, grouped and filtered, and what is picked in it, by its key.
+    views: RefCell<BTreeMap<String, View>>,
     /// What is still to be done with them. Each server does one after another.
     app_queue: Vec<(care::Which, crawlspace::core::apps::Power)>,
     /// Those of the last click that did not work.
@@ -279,7 +288,11 @@ struct App {
     making: Option<Making>,
     /// The connection of the server that `making` is about.
     making_on: String,
+    /// A machine that gets its nightly backup once Proxmox lists it.
+    plan_backup: Option<(String, u32)>,
     panel_shown: Option<Instant>,
+    /// Where Back leads from the page of a machine, if that is not the list.
+    came: Option<sheets::Came>,
     panel_hidden: Option<Instant>,
     /// Since when the panel has a window of Windows, and which one was in front of it last.
     panel_ready: Option<Instant>,
@@ -305,6 +318,7 @@ impl App {
         }
         theme::set_appearance(&settings.appearance);
         let pattern = Arc::new(Mutex::new(settings.names.clone()));
+        let lists = settings.lists.clone();
         let mut app = App {
             demo,
             rt,
@@ -330,13 +344,13 @@ impl App {
             affinity: HashMap::new(),
             root: HashMap::new(),
             sheets: Default::default(),
+            backups: Default::default(),
             bad_token: vec![],
             care: HashMap::new(),
             moves: Default::default(),
             watch: Default::default(),
             updating: vec![],
-            picked: None,
-            picked_apps: None,
+            views: RefCell::new(lists.iter().map(|(k, v)| (k.clone(), View::of(Some(v)))).collect()),
             app_queue: vec![],
             app_failed: vec![],
             secret: None,
@@ -349,13 +363,16 @@ impl App {
             wanted: Default::default(),
             making: None,
             making_on: String::new(),
+            plan_backup: None,
             panel_shown: None,
+            came: None,
             panel_hidden: None,
             panel_ready: None,
             panel_front: 0,
             editing: String::new(),
             copied: None,
             styled: Cell::new(true),
+            ticks: Default::default(),
         };
         app.sheets.history = if demo { crawlspace::core::history::demo(chrono::Utc::now().timestamp()) } else { crawlspace::core::history::History::load(&sys::config_dir().join("history.json")) };
         if !demo {
@@ -403,13 +420,7 @@ impl App {
                 return;
             }
         };
-        let mut pins = PinState::default();
-        if !c.fingerprint.is_empty() {
-            let name = c.address.split(':').next().unwrap_or_default().to_string();
-            pins.pinned.insert(name, c.fingerprint.clone());
-        }
-        let pins = Arc::new(Mutex::new(pins));
-        let client = Arc::new(Client::new(&c.address, &c.peers, &c.token_id, &secret, pins.clone()));
+        let client = Arc::new(Client::new(c, &secret, Arc::default()));
         let wake = Arc::new(tokio::sync::Notify::new());
         self.next_run += 1;
         let number = self.next_run;
@@ -447,11 +458,17 @@ impl App {
                     push(Cmd::Read(id.clone(), number, r));
                     // soon at first, then less often
                     let wait = if failures == 0 { 4 } else { (5 * failures).min(30) };
-                    let _ = tokio::time::timeout(Duration::from_secs(wait), wake.notified()).await;
+                    let waiting = async {
+                        tokio::select! {
+                            _ = wake.notified() => {}
+                            _ = async { client.look_around().await; std::future::pending::<()>().await } => {}
+                        }
+                    };
+                    let _ = tokio::time::timeout(Duration::from_secs(wait), waiting).await;
                 }
             }
         });
-        self.runs.insert(c.id.clone(), Run { number, client, pins, wake, fresh, task });
+        self.runs.insert(c.id.clone(), Run { number, client, wake, fresh, task });
     }
 
     fn on_read(&mut self, id: String, number: u64, r: Result<Reading, Error>) {
@@ -459,12 +476,12 @@ impl App {
         match r {
             Ok(reading) => {
                 // the certificate of a server that took the token is the right one from now on
-                let address = self.hosts.iter().find(|h| h.id == id).map(|h| h.address.split(':').next().unwrap_or_default().to_string()).unwrap_or_default();
-                let seen = run.pins.lock().unwrap().pinned.get(&address).cloned();
-                if let (Some(fp), Some(c)) = (seen, self.settings.connections.iter_mut().find(|c| c.id == id)) {
-                    if c.fingerprint != fp || c.peers != reading.peers {
-                        c.fingerprint = fp;
+                let hosts = run.client.hosts();
+                if let Some(c) = self.settings.connections.iter_mut().find(|c| c.id == id) {
+                    if c.hosts != hosts || c.fingerprint != hosts[0].fingerprint || c.peers != reading.peers || c.cluster != reading.cluster {
+                        c.set_order(hosts);
                         c.peers = reading.peers.clone();
+                        c.cluster = reading.cluster.clone();
                         self.save();
                     }
                 }
@@ -481,7 +498,8 @@ impl App {
                     h.reading = reading;
                     self.put_typed();
                 }
-                if self.main.as_ref().is_some_and(|w| matches!(w.get_page(), 0 | 10 | 11) && w.window().is_visible()) {
+                self.plan_new_backup();
+                if self.main.as_ref().is_some_and(|w| matches!(w.get_page(), 0 | 10 | 11 | 16) && w.window().is_visible()) {
                     // one that has just started
                     self.check_keys(false);
                     self.check_servers(false);
@@ -594,10 +612,8 @@ impl App {
 
     /// Puts the machines and their states into the open windows and the tray icon.
     fn show_state(&self) {
-        let (dot, text) = overview(&self.hosts);
-        tray::set_status(dot, &text);
         if let Some(w) = &self.panel {
-            view::machines(&w.global::<Machines>(), &self.hosts, |_, _| Default::default());
+            view::machines(&w.global::<Machines>(), &self.hosts);
             w.global::<Machines>().set_unifi(self.unifi.is_some());
         }
         if let Some(w) = &self.main {
@@ -614,14 +630,23 @@ impl App {
             if let Some(r) = w.get_connections().iter().find(|r| r.id == self.editing.as_str()) {
                 w.set_c_row(r);
             }
+            if let (true, Some(c)) = (w.get_c_cluster() && w.get_c_form() == 2, self.settings.connections.iter().find(|c| c.id == self.editing)) {
+                let h = self.hosts.iter().find(|h| h.id == c.id);
+                view::renew_hosts(w, view::host_lines(&c.all_hosts(), h));
+                w.set_c_nameless(h.map(view::nameless).unwrap_or_default().into());
+            }
             view::unifi(w, self.settings.unifi.as_ref().map(|u| u.address.as_str()), self.unifi_state.as_ref());
             view::first_ips(w, &self.hosts, &self.first_ips(), |k| self.settings.first_ips.contains_key(k));
         }
         self.close_gone();
         self.show_keys();
         self.show_servers();
-        self.show_unfinished();
         self.show_sheets();
+    }
+
+    /// The user comes to a list, so nothing moves under them when its rows find their places anew.
+    fn arrange_again(&self) {
+        self.views.borrow_mut().values_mut().for_each(View::again);
     }
 
     /// Leaves the page of a machine that is gone, for the list.
@@ -690,7 +715,8 @@ impl App {
             wire_main(&w);
             wire_machines(&w.global::<Machines>());
             wire_new(&w);
-            watch::wire(&w.global::<crate::Watch>());
+            let (back, keys) = (w.as_weak(), w.as_weak());
+            frame::listen(w.window(), move || back.unwrap().invoke_press_back(), move || keys.unwrap().invoke_take_keys());
             self.main = Some(w);
             self.edit("");
         }
@@ -709,7 +735,9 @@ impl App {
         w.set_dns_pattern(self.settings.names.dns.as_str().into());
         w.set_pattern_hint(view::pattern_hint(&self.settings.names).into());
         view::appearance(w, &self.settings.appearance);
-        self.show_warn_settings();
+        if hidden {
+            self.arrange_again();
+        }
         self.show_updates();
         self.show_state();
         self.restyle();
@@ -720,7 +748,7 @@ impl App {
         self.restyle();
         bring_to_front(self.main.as_ref().unwrap().window());
         // (a page that was there before does not say that it is shown)
-        if matches!(page, 0 | 10 | 11) && hidden {
+        if matches!(page, 0 | 10 | 11 | 16) && hidden {
             self.open_servers();
         }
     }
@@ -748,8 +776,7 @@ impl App {
             w.global::<crate::Servers>().set_opened(SharedString::new());
             w.global::<New>().set_open(true);
         }
-        self.picked = None;
-        self.show_unfinished();
+        self.show_sheets();
     }
 
     /// The page of a machine, with what UniFi has for it.
@@ -763,17 +790,23 @@ impl App {
             Some((h.id.clone(), vmid))
         });
         let Some((id, vmid)) = found else { return };
+        let from = self.come_from();
         self.open_main(0);
         let Some(w) = &self.main else { return };
+        w.global::<crate::Sheets>().set_find(SharedString::new());
         w.invoke_visit_machine(key.into());
         if w.global::<Nav>().get_asking() {
             return;
         }
+        w.set_came_from(from.as_ref().map(|f| f.title.as_str()).unwrap_or_default().into());
+        self.came = from;
+        self.close_sheets();
         self.fix = None;
         self.show_entry("", false);
-        self.show_servers();
+        self.sheets.machine_tab.clear();
+        self.entered();
         self.look_at(&(id.clone(), vmid));
-        self.show_sheets();
+        self.show_state();
         if self.unifi.is_some() && id != care::OWN {
             self.open_entry(id, vmid);
         }
@@ -797,6 +830,8 @@ impl App {
         w.set_setting_affinity(false);
         w.set_cleaning(0);
         w.set_app(0);
+        w.set_for_app(false);
+        w.set_size(1);
         self.show_shares(&w);
         w.set_mac(create::mac_of(random()).into());
         w.set_waiting("Asking your servers what they offer…".into());
@@ -807,7 +842,7 @@ impl App {
             machines::shown(&self.hosts).filter(|h| h.link == Link::Connected).filter_map(|h| Some((h.id.clone(), h.name.clone(), self.runs.get(&h.id)?.client.clone()))).collect();
         self.rt.spawn(async move {
             let mut places = vec![];
-            let mut why = "No server is connected. See the Connections page.".to_string();
+            let mut why = "No host is connected. Look at Settings > Connections.".to_string();
             for (id, name, client) in asked {
                 match client.places(&id, &name).await {
                     Ok(p) => places.extend(p),
@@ -851,6 +886,10 @@ impl App {
     fn picked_place(&self) {
         let Some((w, p)) = self.place() else { return };
         view::place(&w, p, &self.settings.ssh_user, self.settings.storages.get(&p.key()));
+        w.invoke_resize(w.get_size());
+        let stores = self.can_back_up(&p.host);
+        w.set_can_backup(stores);
+        w.set_backup(stores && self.settings.night.machines);
         self.check_number();
         self.show_affinity();
         w.set_ip(SharedString::new());
@@ -858,7 +897,7 @@ impl App {
         w.set_ip_note(SharedString::new());
         let Some(first) = self.first_ip(&p.key()) else {
             w.set_ip_bad(w.get_unifi());
-            return w.set_ip_note("No address is suggested, because this host has no first IP address on the General page.".into());
+            return w.set_ip_note("No address is suggested, because this host has no first address under Settings > New Machines.".into());
         };
         if self.demo {
             return push(Cmd::Suggested(p.key(), Some(first), None));
@@ -974,7 +1013,7 @@ impl App {
             problem = problem.or(Some(w.get_vmid_note().into()));
         }
         if w.get_affinity() && plan.affinity.is_empty() {
-            problem = problem.or(Some("Pick the processors it may run on, or turn Processor Affinity off.".into()));
+            problem = problem.or(Some("Pick the processors it may run on, or turn Runs on Processors off.".into()));
         }
         let mut affinity_key = String::new();
         if !self.demo && problem.is_none() && !plan.affinity.is_empty() {
@@ -982,7 +1021,7 @@ impl App {
                 Ok((file, _)) => affinity_key = file.to_string_lossy().into_owned(),
                 Err(e) => {
                     log::error!("key for affinity: {e}");
-                    problem = Some("Windows could not make the key that sets the affinity. Logs on the About page say why.".into());
+                    problem = Some("Windows could not make the key that sets the affinity. The logs under Settings > Crawlspace say why.".into());
                 }
             }
         }
@@ -1024,7 +1063,7 @@ impl App {
             let server = self.hosts.iter().find(|h| h.id == self.making_on).map_or("the server", |h| h.name.as_str());
             view::making(&w.global::<New>(), m, server);
         }
-        view::making_row(&w.global::<Machines>(), self.making.as_ref().filter(|m| !m.finished()));
+        self.show_sheets();
     }
 
     fn on_making(&mut self, m: Making) {
@@ -1040,25 +1079,39 @@ impl App {
             }
             let (demo, on) = (self.demo, self.making_on.clone());
             if let Some(h) = self.host(&on).filter(|_| demo) {
-                machines::demo_made(h, &m.plan);
+                machines::demo_made(h, &m.plan, m.vmid.unwrap_or_default());
+            }
+            if let Some(vmid) = m.vmid.filter(|_| !self.making.as_ref().is_some_and(|b| b.finished()) && self.new_page().is_some_and(|n| n.get_backup() && n.get_can_backup())) {
+                self.plan_backup = Some((on, vmid));
+                self.plan_new_backup();
             }
         }
         if m.finished() {
-            self.record(crawlspace::core::history::About::Machine, format!("Created {}", m.plan.name), match (&m.no_app, m.no_shares.is_empty()) {
+            self.record(crawlspace::core::history::About::Machine, "Created", &m.plan.name, match (&m.no_app, m.no_shares.is_empty()) {
                 (Some(_), _) => "Its app is not installed",
                 (_, false) => "Not all of its shares are mounted",
                 _ => "",
             }, false);
         } else if let Some(why) = &m.failed {
-            self.record(crawlspace::core::history::About::Machine, format!("Creating {}", m.plan.name), why.to_string(), true);
+            self.record(crawlspace::core::history::About::Machine, "Creating a Machine", &m.plan.name, why.to_string(), true);
         }
         if m.finished() && !self.new_page().is_some_and(|n| n.get_open()) {
             self.notice(&format!("{} is ready.", m.plan.name), false);
+            self.finished(&format!("{} Is Ready", m.plan.name), "");
         }
         self.making = Some(m.clone());
         self.note_unfinished(&m);
         self.show_making();
         self.show_state();
+    }
+
+    /// The new machine gets its nightly backup as soon as Proxmox lists it.
+    fn plan_new_backup(&mut self) {
+        let Some(who) = self.plan_backup.clone().filter(|who| self.hosts.iter().any(|h| h.id == who.0 && h.machine(who.1).is_some())) else { return };
+        if let Some(to) = self.store_for(&who.0, who.1) {
+            self.plan_backup = None;
+            self.start_task(&who, sheets::Task::Nightly(Some(to)));
+        }
     }
 
     fn open_made(&mut self) {
@@ -1142,13 +1195,13 @@ impl App {
         }
         let Some(h) = self.panel.as_ref().and_then(|w| hwnd_of(w.window())) else { return };
         let since = *self.panel_ready.get_or_insert_with(Instant::now);
-        let front = unsafe { GetForegroundWindow() };
+        let front = frame::front();
         if pressed_outside(h) {
             return self.hide_panel();
         }
         if since.elapsed() < Duration::from_millis(1500) {
             if front != h {
-                let _ = unsafe { SetForegroundWindow(h) };
+                frame::to_front(h);
             }
             self.panel_front = front.0 as isize;
         } else if front != h && front.0 as isize != self.panel_front {
@@ -1166,6 +1219,12 @@ impl App {
         if let Some(w) = &self.main {
             w.set_c_form(if c.id.is_empty() { 0 } else { 2 });
             w.set_c_replacing(false);
+            let hosts = c.all_hosts();
+            w.set_c_cluster(hosts.len() > 1 || !c.cluster.is_empty());
+            w.set_c_hosts_changed(false);
+            w.set_c_nameless(SharedString::new());
+            let lines = if c.id.is_empty() { vec![] } else { view::host_lines(&hosts, self.hosts.iter().find(|h| h.id == c.id)) };
+            w.set_c_hosts(slint::ModelRc::new(slint::VecModel::from(lines)));
             w.set_c_name(c.name.into());
             w.set_c_address_was(c.address.as_str().into());
             w.set_c_address(c.address.into());
@@ -1291,7 +1350,22 @@ impl App {
 
     fn save_connection(&mut self) -> Result<(), String> {
         let Some(w) = &self.main else { return Ok(()) };
-        let address = clean_address(&w.get_c_address())?;
+        let mut addresses: Vec<String> = vec![];
+        if w.get_c_cluster() {
+            use slint::Model;
+            for (i, h) in w.get_c_hosts().iter().enumerate().filter(|(_, h)| !h.address.trim().is_empty()) {
+                let a = clean_address(&h.address).map_err(|e| format!("Host {}: {e}", i + 1))?;
+                if !addresses.contains(&a) {
+                    addresses.push(a);
+                }
+            }
+            if addresses.is_empty() {
+                return Err("Type the DNS name of at least one host, such as pve1.lan.".into());
+            }
+        } else {
+            addresses.push(clean_address(&w.get_c_address())?);
+        }
+        let address = addresses[0].clone();
         let name = match w.get_c_name().trim() {
             "" => address.clone(),
             n => n.to_string(),
@@ -1309,12 +1383,8 @@ impl App {
         if self.demo {
             return Err("This is the demo. Start Crawlspace without --demo to add your servers.".into());
         }
-        if c.address != address {
-            c.fingerprint.clear();
-            c.peers.clear();
-        }
+        c.put_hosts(&addresses);
         c.name = name;
-        c.address = address;
         if c.id.is_empty() {
             c.id = self.settings.free_id();
             self.settings.connections.push(c.clone());
@@ -1359,11 +1429,7 @@ impl App {
     fn open_ssh(&mut self, id: &str, vmid: u32) {
         let Some(t) = self.target(id, vmid) else {
             // no user name yet: that is asked for in the standard setup
-            self.open_main(0);
-            if let Some(w) = self.main.as_ref().filter(|w| !w.global::<Nav>().get_asking()) {
-                w.global::<crate::Servers>().set_opened("setup".into());
-            }
-            return;
+            return self.open_main(14);
         };
         self.hide_panel();
         if self.demo {
@@ -1400,7 +1466,7 @@ impl App {
         if let Err(e) = sys::remote_desktop(&name) {
             log::error!("Remote Desktop: {e}");
             self.open_main(0);
-            self.notice("Remote Desktop did not start on this PC. Logs on the About page say why.", true);
+            self.notice("Remote Desktop did not start on this PC. The logs under Settings > Crawlspace say why.", true);
         }
     }
 
@@ -1424,7 +1490,7 @@ impl App {
         let text = std::fs::read_to_string(&key).unwrap_or_default();
         let Some(script) = ssh::put_key_script(&self.settings.ssh_user, &t, &text, &sys::key_files()) else {
             log::error!("the .pub file holds no key");
-            self.key_error = "The file of the public key can't be used. Logs on the About page say why.".into();
+            self.key_error = "The file of the public key can't be used. The logs under Settings > Crawlspace say why.".into();
             return self.show_keys();
         };
         if let Err(e) = sys::powershell(&script) {
@@ -1511,6 +1577,7 @@ impl App {
                 self.check_panel();
                 self.watch();
                 self.sheets_tick();
+                self.backups_tick();
                 if self.copied.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
                     self.copied = None;
                     if let Some(w) = &self.main {
@@ -1545,6 +1612,7 @@ impl App {
                 self.show_state();
             }
             Cmd::Watch(news) => self.on_watch(news),
+            Cmd::Backups(d) => self.on_backup(d),
             Cmd::Care(target, news) => self.on_care(target, news),
             Cmd::Unifi(address, r) => {
                 let Some(u) = self.settings.unifi.as_mut().filter(|u| u.address == address) else { return };
@@ -1569,10 +1637,10 @@ impl App {
                     w.set_ip(ip.map(|i| i.to_string()).unwrap_or_default().into());
                     w.set_ip_bad(ip.is_none());
                     let note = match (ip, unifi) {
-                        (Some(_), Some(Ok(()))) => "A suggestion: it is free in UniFi, and nothing answers there.".to_string(),
-                        (Some(_), Some(Err(why))) => format!("A suggestion, but without a look into UniFi. {why}"),
-                        (Some(_), None) => "A suggestion: DNS has no name for it and nothing answers there. A reservation without a name can't be seen.".into(),
-                        (None, _) => "No free address was found in the range of this host. Type one, or change where the range starts on the General page.".into(),
+                        (Some(_), Some(Ok(()))) => "Free in UniFi, and nothing answers there".to_string(),
+                        (Some(_), Some(Err(why))) => format!("Not compared with UniFi. {why}"),
+                        (Some(_), None) => "No DNS name and no answer there. Reserve it in your router for the MAC address".into(),
+                        (None, _) => "No free address was found in the range of this host. Type one, or change where the range starts under Settings > New Machines.".into(),
                     };
                     w.set_ip_note(note.into());
                 }
@@ -1586,11 +1654,16 @@ impl App {
             Cmd::NumberChecked(host, typed, free) => {
                 if let Some((w, _)) = self.place().filter(|(w, p)| p.host == host && w.get_vmid_typed() && w.get_vmid().trim() == typed) {
                     w.set_vmid_bad(!free);
-                    w.set_vmid_note(if free { format!("{typed} is free.") } else { format!("The VM ID {typed} is taken already.") }.into());
+                    w.set_vmid_note(if free { format!("{typed} is free.") } else { format!("The VM number {typed} is taken already.") }.into());
                 }
             }
             Cmd::Entry(d) => self.on_entry(d),
-            Cmd::Nas(d) => self.on_nas(d),
+            Cmd::Nas(d) => {
+                self.on_nas(d);
+                if self.mark_stopped() {
+                    self.show_nas();
+                }
+            }
             Cmd::People(d) => self.on_people(d),
             Cmd::Update(m) => self.on_update(m),
             Cmd::UpdateTick => self.update_tick(),
@@ -1634,7 +1707,7 @@ impl App {
                     Ok(()) => String::new(),
                     Err(e) => {
                         log::error!("key: {e}");
-                        "The key could not be made. Logs on the About page say why.".into()
+                        "The key could not be made. The logs under Settings > Crawlspace say why.".into()
                     }
                 };
                 self.check_keys(true);
@@ -1670,7 +1743,6 @@ impl App {
                 f if f.exists() => sys::open_in_notepad(&f),
                 _ => sys::open_url("https://github.com/bakedleo/Crawlspace/blob/main/LICENSE"),
             },
-            Click::HostSsh(name) => self.open_host(&name),
             Click::Ssh(id, vmid) => self.open_ssh(&id, vmid),
             Click::Desktop(id, vmid) => self.open_desktop(&id, vmid),
             Click::Console(id, vmid) => {
@@ -1702,23 +1774,37 @@ impl App {
                 let _ = slint::quit_event_loop();
             }
             Click::PageShown(page) => {
+                self.arrange_again();
+                self.came = None;
+                self.notice("", false);
+                self.entered();
                 match page {
-                    0 => self.open_servers(),
-                    10 => {
+                    0 | 10 | 16 => {
                         self.look_certificates(false);
                         self.open_servers();
-                        self.show_sheets();
+                        if page != 0 {
+                            self.look_at_images(false);
+                            self.ask_nodes(false);
+                        }
                     }
                     11 => {
                         self.look_at_all_apps();
                         self.open_servers();
+                    }
+                    12 | 20 => {
+                        self.sheets.bulk = (if self.all_places().is_empty() { 1 } else { 2 }, 0);
+                        self.open_backups();
                     }
                     8 => self.open_people(),
                     7 => {
                         self.open_people();
                         self.check_servers(false);
                     }
-                    2 => {
+                    19 => {
+                        self.read_nas();
+                        self.read_all_temperatures();
+                    }
+                    2 | 18 => {
                         self.read_nas();
                         self.check_unifi();
                         for id in self.settings.connections.iter().map(|c| c.id.clone()).collect::<Vec<_>>() {
@@ -1727,6 +1813,7 @@ impl App {
                     }
                     _ => {}
                 }
+                self.show_sheets();
             }
             Click::Edit(id) => self.edit(&id),
             Click::Remove(id) => {
@@ -1734,8 +1821,9 @@ impl App {
                 self.show_state();
             }
             Click::Trust(id) => {
+                let used = self.runs.get(&id).map(|r| r.client.address());
                 if let Some(c) = self.settings.connections.iter_mut().find(|c| c.id == id) {
-                    c.fingerprint.clear();
+                    c.forget_certificate(&used.unwrap_or(c.address.clone()));
                     let c = c.clone();
                     self.connect(&c);
                     if let Some(h) = self.host(&id) {
@@ -1744,10 +1832,24 @@ impl App {
                 }
                 self.show_state();
             }
-            Click::Add => {
+            Click::Add(cluster) => {
                 self.edit("");
                 if let Some(w) = &self.main {
+                    w.set_c_cluster(cluster);
+                    w.set_c_hosts(slint::ModelRc::new(slint::VecModel::from(vec![Default::default(); 2])));
                     w.set_c_form(1);
+                }
+            }
+            Click::AddHost | Click::DropHost(_) => {
+                use slint::Model;
+                if let Some(w) = &self.main {
+                    let mut all: Vec<crate::HostLine> = w.get_c_hosts().iter().collect();
+                    match c {
+                        Click::DropHost(i) if i < all.len() => drop(all.remove(i)),
+                        _ => all.push(Default::default()),
+                    }
+                    w.set_c_hosts(slint::ModelRc::new(slint::VecModel::from(all)));
+                    w.set_c_hosts_changed(true);
                 }
             }
             Click::CopyCommand(token) => {
@@ -1766,10 +1868,10 @@ impl App {
                     Err(e) => {
                         log::error!("command for the server: {e}");
                         if let Some(w) = &self.main {
-                            w.set_c_message("The command could not be copied. Logs on the About page say why.".into());
+                            w.set_c_message("The command could not be copied. The logs under Settings > Crawlspace say why.".into());
                         }
                         if let Some(w) = self.new_page() {
-                            w.set_message("The command could not be copied. Logs on the About page say why.".into());
+                            w.set_message("The command could not be copied. The logs under Settings > Crawlspace say why.".into());
                         }
                     }
                 }
@@ -1880,7 +1982,7 @@ impl App {
                     }
                     Err(e) => {
                         log::error!("private key not copied: {e}");
-                        self.key_error = "The private key could not be copied. Logs on the About page say why.".into();
+                        self.key_error = "The private key could not be copied. The logs under Settings > Crawlspace say why.".into();
                         self.show_keys();
                     }
                 }
@@ -1893,9 +1995,6 @@ impl App {
                 self.show_keys();
                 self.show_servers();
             }
-            Click::PutKey(id, vmid) => self.put_key(&id, vmid),
-            Click::Pick(p) => self.on_pick(p),
-            Click::Warn => self.save_warn_settings(),
             Click::Autostart(on) => {
                 if !self.demo {
                     if let Err(e) = sys::set_autostart(on) {
@@ -1979,6 +2078,9 @@ impl App {
             Click::CloseNew => {
                 if let Some(w) = self.new_page() {
                     w.set_open(false);
+                    if w.get_for_app() {
+                        self.visit(11);
+                    }
                 }
             }
             Click::AppAgain => {
@@ -2026,7 +2128,7 @@ fn click(c: Click) {
 fn demo_step(mut m: Making) {
     slint::Timer::single_shot(Duration::from_millis(1200), move || {
         m.done += 1;
-        m.vmid = Some(m.vmid.unwrap_or(104));
+        m.vmid = Some(m.vmid.or(m.plan.vmid).unwrap_or(105));
         push(Cmd::Making(Box::new(m.clone())));
         if !m.finished() {
             demo_step(m);
@@ -2067,11 +2169,8 @@ fn wire_new(main: &MainWindow) {
 fn wire_machines(m: &Machines) {
     m.on_create(|host, name| click(Click::NewMachine(host.into(), name.into())));
     m.on_show(|key| click(Click::ShowMachine(key.into())));
-    tidy::wire_machines(m);
-    care::wire_machines(m);
     m.on_act(|id, vmid, a| click(Click::Act(id.into(), vmid as u32, a)));
     entry::wire(m);
-    m.on_host_ssh(|name| click(Click::HostSsh(name.into())));
     m.on_desktop(|id, vmid| click(Click::Desktop(id.into(), vmid as u32)));
     m.on_ssh(|id, vmid| click(Click::Ssh(id.into(), vmid as u32)));
     m.on_address(|id, vmid, t| click(Click::Address(id.into(), vmid as u32, t.into())));
@@ -2084,10 +2183,11 @@ fn wire_main(w: &MainWindow) {
     w.on_remove_connection(|id| click(Click::Remove(id.into())));
     w.on_trust_certificate(|id| click(Click::Trust(id.into())));
     w.on_copy_command(|token| click(Click::CopyCommand(token)));
-    w.on_add_connection(|| click(Click::Add));
+    w.on_add_connection(|cluster| click(Click::Add(cluster)));
+    w.on_add_host(|| click(Click::AddHost));
+    w.on_drop_host(|i| click(Click::DropHost(i as usize)));
     care::wire(w);
     nas::wire(w);
-    copies::wire(w);
     people::wire(w);
     updates::wire(w);
     w.on_open_licenses(|| click(Click::Licenses));
@@ -2125,53 +2225,4 @@ fn watch_panel() {
             watch_panel();
         }
     });
-}
-
-/// Whether a mouse button went down since the last call, or is down, outside of a window.
-fn pressed_outside(h: HWND) -> bool {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
-    let (mut at, mut r) = (Default::default(), Default::default());
-    unsafe {
-        let pressed = [VK_LBUTTON, VK_RBUTTON].map(|k| GetAsyncKeyState(k.0 as i32) != 0).contains(&true);
-        pressed && GetCursorPos(&mut at).is_ok() && GetWindowRect(h, &mut r).is_ok() && !(r.left..r.right).contains(&at.x) | !(r.top..r.bottom).contains(&at.y)
-    }
-}
-
-/// The native window, once there is one.
-fn hwnd_of(w: &slint::Window) -> Option<HWND> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let handle = w.window_handle();
-    let h = handle.window_handle().ok()?;
-    match h.as_raw() {
-        RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut _)),
-        _ => None,
-    }
-}
-
-/// The panel has rounded corners and no button on the taskbar.
-fn panel_frame(h: HWND, dark: bool) {
-    use windows::Win32::Graphics::Dwm::*;
-    unsafe {
-        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-        let want = (ex | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize);
-        if ex != want {
-            SetWindowLongPtrW(h, GWL_EXSTYLE, want);
-        }
-        let round = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const _, 4);
-        let dark = dark as i32;
-        let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, 4);
-    }
-}
-
-fn bring_to_front(w: &slint::Window) {
-    w.set_minimized(false);
-    if let Some(h) = hwnd_of(w) {
-        unsafe {
-            if IsIconic(h).as_bool() {
-                let _ = ShowWindow(h, SW_RESTORE);
-            }
-            let _ = SetForegroundWindow(h);
-        }
-    }
 }

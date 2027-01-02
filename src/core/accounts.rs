@@ -302,7 +302,7 @@ pub fn can_open(all: &All, a: &Account, person: bool) -> String {
 /// Why this can't be the name of a new person or group.
 pub fn name_problem(all: &All, name: &str) -> Option<&'static str> {
     if all.is_empty() {
-        return Some("No TrueNAS answers now. The Connections page says why.");
+        return Some("No TrueNAS answers now. Settings > Connections says why.");
     }
     all.values().find_map(|r| super::rights::name_problem(r, name))
 }

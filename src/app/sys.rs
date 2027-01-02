@@ -739,3 +739,9 @@ mod key_tests {
         let _ = std::fs::remove_dir_all(home);
     }
 }
+
+/// A game, a film or a presentation fills the screen, so a notification would be in the way.
+pub fn is_full_screen() -> bool {
+    use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
+    unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| [QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN].contains(&s))
+}

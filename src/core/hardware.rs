@@ -229,9 +229,9 @@ impl Snapshot {
 
     pub fn stays(&self) -> &'static str {
         match &self.name {
-            n if n.starts_with("crawlspace-release-") => "Goes after 30 days",
-            n if n.starts_with("crawlspace-") => "Goes after 7 days",
-            _ => "Stays until you delete it",
+            n if n.starts_with("crawlspace-release-") => "30 days",
+            n if n.starts_with("crawlspace-") => "7 days",
+            _ => "Until you delete it",
         }
     }
 }
@@ -269,6 +269,13 @@ pub fn nightly_id(vmid: u32) -> String {
 
 /// How many nights are kept.
 pub const NIGHTS: u32 = 30;
+
+/// For how many days a job of Proxmox keeps its backups: it is written as a text or as an object.
+pub fn kept_days(job: &Value) -> Option<u32> {
+    let p = &job["prune-backups"];
+    let of = |v: &Value| v.as_u64().map(|n| n as u32).or_else(|| v.as_str()?.parse().ok());
+    of(&p["keep-daily"]).or_else(|| p.as_str()?.split(',').find_map(|k| k.trim().strip_prefix("keep-daily=")?.parse().ok()))
+}
 
 // ---------------------------------------------------------------- another number
 

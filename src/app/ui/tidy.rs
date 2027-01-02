@@ -2,7 +2,7 @@
 //! machine is gone.
 
 use super::*;
-use crate::{LeftoverRow, UnfinishedRow};
+use crate::LeftoverRow;
 use crawlspace::core::create::Step;
 use crawlspace::core::settings::Unfinished;
 use crawlspace::net::remove::{self, Removal};
@@ -11,13 +11,6 @@ use crawlspace::net::unifi::Found;
 /// Something that was clicked.
 #[derive(Debug)]
 pub enum Click {
-    /// Asks about a machine.
-    Ask(String, u32),
-    Now,
-    CloseNotice,
-    /// Of a machine that was not finished, by its MAC address.
-    CleanUp(String),
-    Keep(String),
     /// The machine on the page for a new one.
     CleanUpNew,
     FindLeft,
@@ -38,6 +31,8 @@ pub enum Done {
 pub struct Tidy {
     /// The machine that the user is asked about, and what would go.
     removal: Option<(String, u32, Option<Removal>)>,
+    /// What it says of that.
+    text: String,
     /// Being cleaned up, by MAC address.
     cleaning: Option<String>,
     left: Vec<Found>,
@@ -56,14 +51,6 @@ fn told(c: Click) {
 
 fn done(d: Done) {
     push(Cmd::Tidy(d));
-}
-
-pub fn wire_machines(m: &Machines) {
-    m.on_remove(|id, vmid| told(Click::Ask(id.into(), vmid as u32)));
-    m.on_remove_now(|| told(Click::Now));
-    m.on_close_notice(|| told(Click::CloseNotice));
-    m.on_clean_up(|mac| told(Click::CleanUp(mac.into())));
-    m.on_keep(|mac| told(Click::Keep(mac.into())));
 }
 
 pub fn wire_main(w: &MainWindow) {
@@ -107,15 +94,6 @@ fn about(e: &Found) -> String {
 impl App {
     pub fn on_tidy_click(&mut self, c: Click) {
         match c {
-            Click::Ask(id, vmid) => self.ask_removal(id, vmid),
-            Click::Now => self.remove_now(),
-            Click::CloseNotice => self.notice("", false),
-            Click::CleanUp(mac) => self.clean_up(mac, false),
-            Click::Keep(mac) => {
-                self.settings.unfinished.retain(|u| u.mac != mac);
-                self.save();
-                self.show_unfinished();
-            }
             Click::CleanUpNew => {
                 if let Some(m) = self.making.as_ref().filter(|m| m.failed.is_some()) {
                     // (nothing of it is kept when it stopped before anything was made)
@@ -156,12 +134,11 @@ impl App {
             Done::Removed(id, vmid, r) => {
                 self.tidy.removal = None;
                 self.show_removal("");
-                if let Some(w) = self.main.as_ref().filter(|w| w.get_ask() == 5) {
-                    w.set_ask(0);
-                    if r.is_ok() {
-                        w.set_opened(SharedString::new());
-                    }
+                if let Some(w) = self.main.as_ref().filter(|_| r.is_ok() && self.opened_machine() == Some((id.clone(), vmid))) {
+                    w.set_opened(SharedString::new());
                 }
+                let name = self.name_of(&(id.clone(), vmid));
+                self.record(crawlspace::core::history::About::Machine, "Deleted the Machine", name, match &r { Ok(t) => t.clone(), Err((_, why)) => why.clone() }, r.is_err());
                 if matches!(r, Ok(_) | Err((true, _))) {
                     // (its number can be given to another machine, which must not get its name)
                     if let Some(key) = self.host(&id).map(|h| h.key(vmid)) {
@@ -208,13 +185,13 @@ impl App {
                     self.making = None;
                     self.show_making();
                 }
-                self.show_unfinished();
+                self.show_sheets();
             }
             Done::Left(r) => {
                 self.tidy.left_busy = false;
                 let text = match &r {
                     Ok(all) if all.is_empty() => "Nothing is left over.".to_string(),
-                    Ok(_) => "UniFi keeps these for machines that none of your Proxmox servers has. If you have a Proxmox server that is not on this page, its machines can be among them.".to_string(),
+                    Ok(_) => "UniFi keeps these for machines that none of your Proxmox servers has. If you have a Proxmox server that is not connected, its machines can be among them.".to_string(),
                     Err(why) => why.clone(),
                 };
                 self.tidy.left = r.unwrap_or_default();
@@ -243,7 +220,7 @@ impl App {
 
     // ---- a machine
 
-    fn ask_removal(&mut self, id: String, vmid: u32) {
+    pub(super) fn ask_removal(&mut self, id: String, vmid: u32) {
         let Some(h) = self.host(&id) else { return };
         let Some(m) = h.machine(vmid).filter(|m| !m.running).cloned() else { return };
         self.tidy.removal = Some((id.clone(), vmid, None));
@@ -260,7 +237,7 @@ impl App {
         });
     }
 
-    fn remove_now(&mut self) {
+    pub(super) fn remove_now(&mut self) {
         let Some((id, vmid, Some(r))) = self.tidy.removal.clone() else { return };
         self.tidy.removal = Some((id.clone(), vmid, None));
         self.show_removal(&format!("Deleting {}…", r.name));
@@ -277,12 +254,19 @@ impl App {
         });
     }
 
-    fn show_removal(&self, text: &str) {
-        let Some(w) = &self.main else { return };
-        let g = w.global::<Machines>();
-        let r = self.tidy.removal.as_ref().and_then(|(_, _, r)| r.as_ref()).map(|r| confirm(r, self.is_twice(&r.name)));
-        g.set_remove_text(text.into());
-        g.set_remove_name(r.unwrap_or_default().into());
+    fn show_removal(&mut self, text: &str) {
+        self.tidy.text = text.into();
+        self.show_sheets();
+    }
+
+    pub(super) fn forget_removal(&mut self) {
+        self.tidy.removal = None;
+    }
+
+    /// For the tab Manage of a machine: what would go, and what has to be typed, or nothing yet.
+    pub(super) fn deleting(&self, who: &(String, u32)) -> Option<(String, String)> {
+        let (id, vmid, r) = self.tidy.removal.as_ref()?;
+        (*id == who.0 && *vmid == who.1).then(|| (self.tidy.text.clone(), r.as_ref().map(|r| confirm(r, self.is_twice(&r.name))).unwrap_or_default()))
     }
 
     fn is_twice(&self, name: &str) -> bool {
@@ -292,8 +276,8 @@ impl App {
     pub(super) fn notice(&self, text: &str, bad: bool) {
         log::debug!("the notice {}", if text.is_empty() { "goes" } else { "is there" });
         if let Some(w) = &self.main {
-            w.global::<Machines>().set_notice(text.into());
-            w.global::<Machines>().set_notice_bad(bad);
+            w.global::<Nav>().set_notice(text.into());
+            w.global::<Nav>().set_notice_bad(bad);
         }
     }
 
@@ -325,27 +309,27 @@ impl App {
         if begun != there {
             self.save();
         }
-        self.show_unfinished();
+        self.show_sheets();
     }
 
-    pub fn show_unfinished(&self) {
-        let Some(w) = &self.main else { return };
-        let rows = self.settings.unfinished.iter().filter(|u| !self.making.as_ref().is_some_and(|m| m.plan.mac == u.mac && !m.finished()));
-        let rows: Vec<UnfinishedRow> = rows
-            .map(|u| UnfinishedRow {
-                mac: u.mac.as_str().into(),
-                name: u.name.as_str().into(),
-                details: [u.mac.as_str(), &u.ip, &u.dns].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(", ").into(),
-                busy: self.tidy.cleaning.as_ref() == Some(&u.mac),
-            })
-            .collect();
-        let g = w.global::<Machines>();
-        if let Some(all) = view::renew(&g.get_unfinished(), rows, |a, b| a.mac == b.mac, |_, r| r) {
-            g.set_unfinished(all);
-        }
+    /// Machines that stopped halfway, for the page Machines: the MAC address, the name, the details,
+    /// and whether it is cleaned up now.
+    pub(super) fn unfinished(&self) -> Vec<(String, String, String, bool)> {
+        let all = self.settings.unfinished.iter().filter(|u| !self.making.as_ref().is_some_and(|m| m.plan.mac == u.mac && !m.finished()));
+        all.map(|u| {
+            let details = [u.mac.as_str(), &u.ip, &u.dns].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(", ");
+            (u.mac.clone(), u.name.clone(), details, self.tidy.cleaning.as_ref() == Some(&u.mac))
+        })
+        .collect()
     }
 
-    fn clean_up(&mut self, mac: String, fresh: bool) {
+    pub(super) fn keep_unfinished(&mut self, mac: &str) {
+        self.settings.unfinished.retain(|u| u.mac != mac);
+        self.save();
+        self.show_sheets();
+    }
+
+    pub(super) fn clean_up(&mut self, mac: String, fresh: bool) {
         if self.tidy.cleaning.is_some() || self.making.as_ref().is_some_and(|m| m.plan.mac == mac && m.running()) {
             return;
         }
@@ -354,13 +338,13 @@ impl App {
         if let Some(w) = self.new_page().filter(|_| self.making.as_ref().is_some_and(|m| m.plan.mac == mac)) {
             w.set_cleaning(2);
         }
-        self.show_unfinished();
+        self.show_sheets();
         if self.demo {
             slint::Timer::single_shot(Duration::from_secs(1), move || done(Done::CleanedUp(mac, Ok(format!("{} and its disks are deleted.", u.name)))));
             return;
         }
         let Some(client) = self.runs.get(&u.connection).map(|r| r.client.clone()) else {
-            return done(Done::CleanedUp(mac, Err("Its server is not on the Connections page any more. Press Keep to forget about it.".into())));
+            return done(Done::CleanedUp(mac, Err("Its host is not connected any more. Press Keep to forget about it.".into())));
         };
         let unifi = self.unifi.as_ref().map(|(_, u)| u.clone());
         self.rt.spawn(async move {

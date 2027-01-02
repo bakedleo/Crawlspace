@@ -73,13 +73,13 @@ impl App {
             Done::Read(Some(Ok(k))) => self.import(k, ""),
             Done::Kept(Err(why)) => {
                 log::error!("importing a key: {why}");
-                self.say_import("Windows could not keep the key. Logs on the About page say why.", true);
+                self.say_import("Windows could not keep the key. The logs under Settings > Crawlspace say why.", true);
             }
             Done::Kept(Ok(name)) => {
                 self.settings.key = name.clone();
                 self.save();
                 if !sys::use_key(&name) {
-                    return self.say_import("Windows could not keep the key. Logs on the About page say why.", true);
+                    return self.say_import("Windows could not keep the key. The logs under Settings > Crawlspace say why.", true);
                 }
                 self.new_key_counts();
                 self.say_import("The key is imported, and new machines get it. Servers that only have the previous key can still be reached with that one. Press Put Key on Server to add this one there.", false);

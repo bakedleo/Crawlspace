@@ -1,4 +1,4 @@
-//! What Crawlspace did, for the Overview. In a file of its own, as it grows with use.
+//! What Crawlspace did, for the page Activity. In a file of its own, as it grows with use.
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -27,6 +27,11 @@ pub struct Event {
     pub at: i64,
     pub about: About,
     pub title: String,
+    /// The server.
+    pub on: String,
+    /// How long it took, in seconds. 0: not known.
+    pub took: i64,
+    /// What there is to read about it.
     pub text: String,
     pub failed: bool,
 }
@@ -56,6 +61,13 @@ impl History {
         self.events.drain(..extra);
     }
 
+    /// Only those of so many days. 0: all.
+    pub fn clear_after(&mut self, days: u32, now: i64) -> bool {
+        let n = self.events.len();
+        self.events.retain(|e| days == 0 || e.at > now - days as i64 * 86_400);
+        n != self.events.len()
+    }
+
     /// The newest first.
     pub fn latest(&self, n: usize) -> impl Iterator<Item = &Event> {
         self.events.iter().rev().take(n)
@@ -64,12 +76,13 @@ impl History {
 
 /// What the demo shows.
 pub fn demo(now: i64) -> History {
-    let e = |ago: i64, about, title: &str, text: &str| Event { at: now - ago, about, title: title.into(), text: text.into(), failed: false };
+    let e = |ago: i64, about, title: &str, on: &str, took, text: &str| Event { at: now - ago, about, title: title.into(), on: on.into(), took, text: text.into(), failed: false };
     History {
         events: vec![
-            e(27 * 3600, About::Share, "Mounted /mnt/videos on web", ""),
-            e(26 * 3600, About::Access, "Reset the Permissions of archive", "alex can change it, sam can read it"),
-            e(6 * 3600, About::Updates, "Updated media-server", "23 packages updated, 1 new"),
+            e(27 * 3600, About::Share, "/mnt/videos mounted", "web", 3, ""),
+            e(26 * 3600, About::Access, "Permissions of archive reset", "truenas", 360, "alex can change it, sam can read it."),
+            Event { failed: true, ..e(19 * 3600, About::App, "Update of uptime-kuma", "web", 42, "The new image did not start, so the one before runs again.") },
+            e(6 * 3600, About::Updates, "23 packages updated", "media-server", 250, "23 packages updated, 1 new."),
         ],
     }
 }
@@ -87,6 +100,8 @@ mod tests {
         assert_eq!((h.events.len(), h.events[0].at, h.latest(2).map(|e| e.at).collect::<Vec<_>>()), (KEPT, 5, vec![404, 403]));
         let file = std::env::temp_dir().join(format!("crawlspace-history-{}.json", std::process::id()));
         h.save(&file).unwrap();
+        let mut few = h.clone();
+        assert!(!few.clear_after(0, 86_400 * 9) && few.clear_after(1, 86_400 + 400) && few.events.len() == 4);
         assert_eq!(History::load(&file), h);
         std::fs::write(&file, "{").unwrap();
         assert_eq!(History::load(&file), History::default());

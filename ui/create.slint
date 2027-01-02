@@ -1,6 +1,6 @@
 // The page that makes a new virtual machine: what it should be, then how far it is.
-import { Button, ComboBox, LineEdit, SpinBox, Switch, Palette } from "std-widgets.slint";
-import { Look, Icon, Ic, SettingCard, SectionTitle, Card, Page, Gap, Mid, Hint, RowCard } from "shared.slint";
+import { ComboBox, LineEdit, SpinBox, Switch, Palette } from "std-widgets.slint";
+import { Look, Button, Icon, Ic, SettingCard, Heading, Card, Page, Gap, Mid, Hint, RowCard } from "shared.slint";
 
 // Something to copy into the router: shown, or in a field beside its button.
 component CopyLine inherits SettingCard {
@@ -108,6 +108,18 @@ export global New {
     in-out property <int> cpus: 2;
     in-out property <int> cpus-max: 16;
     in-out property <string> cpus-hint;
+    // 0 small, 1 medium, 2 large, 3 as typed
+    in-out property <int> size: 3;
+    public function resize(i: int) {
+        if (i < 3) {
+            root.cpus = min(root.cpus-max, i == 0 ? 2 : i == 1 ? 4 : 8);
+            root.memory = min(root.memory-max, i == 0 ? 4 : i == 1 ? 8 : 16);
+            root.disk = i == 0 ? 32 : i == 1 ? 64 : 128;
+        }
+    }
+    // a nightly backup, if there is a storage for it
+    in-out property <bool> backup;
+    in-out property <bool> can-backup;
     in-out property <bool> affinity;
     // the server does not let the app set it yet
     in-out property <bool> affinity-missing;
@@ -117,6 +129,8 @@ export global New {
     in-out property <[ShareChoice]> shares;
     in-out property <string> nas;
     callback share-how(int, int);
+    // the names of all of them, to add one: the first says so, the last is one that is typed
+    in-out property <[string]> share-names;
     // says what is wrong, or ""
     callback add-share(string, string, string) -> string;
     // the ones that are not mounted, and why
@@ -167,6 +181,8 @@ export global New {
     callback again();
     // an app for it: the names, the picked one, why it is not there and where its web page is
     in-out property <[string]> apps;
+    // opened by Add App: the app is asked first, and is needed
+    in-out property <bool> for-app;
     in-out property <int> app;
     in-out property <string> app-name;
     in-out property <string> no-app;
@@ -185,11 +201,13 @@ export component NewPage inherits Rectangle {
     property <string> share-path;
     property <string> share-name;
     property <string> share-message;
+    property <bool> other-share;
+    property <bool> any-share;
     if New.waiting != "": Page {
         of: "Machines";
-        title: "Add a Machine";
+        title: New.for-app ? "Add an App" : "Add a Machine";
         back => { New.cancel(); }
-        Hint { text: New.waiting; font-size: 14px; }
+        Hint { text: New.waiting; }
     }
     if New.waiting == "" && New.steps.length > 0 && New.cleaning == 3: Page {
         of: "Machines";
@@ -198,7 +216,7 @@ export component NewPage inherits Rectangle {
         save: "Add a Machine";
         saved => { New.start-over(); }
         cancel: "Close";
-        Hint { text: New.clean-text; font-size: 14px; }
+        Hint { text: New.clean-text; }
     }
     if New.waiting == "" && New.steps.length > 0 && New.cleaning != 3: Page {
         property <bool> stuck: New.failed != "" && (New.cleaning == 0 || New.cleaning == 4);
@@ -213,19 +231,20 @@ export component NewPage inherits Rectangle {
         cancel: "Close";
         Hint { text: New.made-text; }
         if New.ubuntu && New.ip != "" && !New.finished && (!New.unifi || New.by-hand != ""): VerticalLayout {
-            spacing: 3px;
             Hint { text: (New.by-hand == "" ? "" : "Crawlspace could not add this machine to UniFi. " + New.by-hand + " ") + "Reserve the IP address for this MAC address in your router and give it the DNS name. The machine starts once DNS knows the name."; }
-            CopyLine { icon: Ic.plug; title: "MAC Address"; description: New.mac; copied: New.copied == 1; copy => { New.copy-line(1); } }
-            CopyLine { icon: Ic.globe; title: "IP Address"; description: New.ip; copied: New.copied == 2; copy => { New.copy-line(2); } }
-            CopyLine { icon: Ic.link; title: "DNS Name"; description: New.dns; copied: New.copied == 3; copy => { New.copy-line(3); } }
+            CopyLine { title: "MAC Address"; description: New.mac; copied: New.copied == 1; copy => { New.copy-line(1); } }
+            CopyLine { title: "IP Address"; description: New.ip; copied: New.copied == 2; copy => { New.copy-line(2); } }
+            CopyLine { title: "DNS Name"; description: New.dns; copied: New.copied == 3; copy => { New.copy-line(3); } }
         }
         if New.finished && New.no-affinity != "": Card {
+            top: true;
+            bottom: true;
             VerticalLayout {
                 padding: 14px;
                 padding-left: 18px;
                 padding-right: 18px;
                 spacing: 12px;
-                Line { icon: Ic.wrench; title: "Processor Affinity Is Not Set"; description: "The machine runs on all processors. " + New.no-affinity + " Once it is set, it counts from the next time the machine is shut down and started."; }
+                Line { icon: Ic.wrench; title: "Runs on Processors Is Not Set"; description: "The machine runs on all processors. " + New.no-affinity + " Once it is set, it counts from the next time the machine is shut down and started."; }
                 HorizontalLayout {
                     padding-left: 36px;
                     spacing: 8px;
@@ -236,23 +255,29 @@ export component NewPage inherits Rectangle {
             }
         }
         if New.finished && New.no-shares != "": Card {
+            top: true;
+            bottom: true;
             VerticalLayout {
                 padding: 14px;
                 padding-left: 18px;
                 padding-right: 18px;
-                Line { icon: Ic.storage; title: "Not All Shares Are Mounted"; description: New.no-shares + "\nOnce that is solved, mount it on the page of the machine."; }
+                Line { icon: Ic.storage; title: "Not All Shares Are Mounted"; description: New.no-shares + "\nOnce that is solved, mount it on its tab Mounted Shares."; }
             }
         }
         if New.finished && New.no-app != "": RowCard {
+            top: true;
+            bottom: true;
             icon: Ic.desktop;
             title: New.app-name + " Is Not Installed";
             sub: New.no-app;
             Mid { Button { text: "Try Again"; accessible-label: "Install " + New.app-name + " Again"; clicked => { New.app-again(); } } }
         }
         Gap { }
-        for s in New.steps: RowCard { icon: s.state == 0 ? Ic.check : ""; title: s.title; sub: s.hint; state: s.state; state-text: s.state-text; }
+        for s[i] in New.steps: RowCard { top: i == 0; bottom: i == New.steps.length - 1; icon: s.state == 0 ? Ic.check : ""; title: s.title; sub: s.hint; state: s.state; state-text: s.state-text; }
         if New.failed != "": Gap { }
         if New.failed != "": RowCard {
+            top: true;
+            bottom: true;
             icon: Ic.bin;
             title: New.cleaning == 1 ? "Delete what there is of it?" : "Delete What Was Made";
             sub: New.cleaning == 1 ? "The machine with its disks, and its entry in UniFi. This can't be undone" : "The machine with its disks, and its entry in UniFi";
@@ -263,93 +288,93 @@ export component NewPage inherits Rectangle {
         }
     }
     if New.waiting == "" && New.steps.length == 0: Page {
-        of: "Machines";
-        title: "Add a Machine";
+        of: New.for-app ? "Apps" : "Machines";
+        title: New.for-app ? "Add an App" : "Add a Machine";
         back => { New.cancel(); }
         message: New.message;
-        save: "Add";
-        save-label: "Add the Machine";
-        saved => { New.create(); }
+        save: New.for-app ? "Add App" : "Add Machine";
+        saved => { if (New.for-app && New.app < 1) { New.message = "Pick the app."; } else { New.create(); } }
         dirty: New.name != "";
-        note: "You can leave this page while the machine is made.";
-        SettingCard { icon: Ic.tag; title: "Name"; description: New.full-name == "" || New.full-name == New.name ? "What runs on it" : New.full-name + " in Proxmox"; fill: true; LineEdit { accessible-label: "Name"; placeholder-text: "photos"; text <=> New.name; edited => { New.message = ""; New.name-edited(); } } }
-        SettingCard { icon: Ic.server; title: "Server"; description: New.place-free; fill: true; ComboBox { accessible-label: "Server"; model: New.places; current-index <=> New.place; selected => { New.picked-place(); } } }
-        SettingCard { icon: Ic.info; title: "VM ID"; description: "Its number in Proxmox"; fill: true; LineEdit { accessible-label: "VM ID"; placeholder-text: "Next free number"; text <=> New.vmid; edited => { New.message = ""; New.vmid-typed = self.text != ""; New.vmid-edited(); } } }
-        if New.vmid-note != "": Text { text: New.vmid-note; font-size: 12px; color: New.vmid-bad ? Look.bad : Look.text-dim; wrap: word-wrap; }
-        SettingCard { icon: Ic.desktop; title: "System"; description: New.system-hint; fill: true; ComboBox { accessible-label: "System"; model: New.systems; current-index <=> New.system; selected => { New.picked-other(); } } }
-        Gap { }
-        SectionTitle { text: "Hardware"; }
-        SettingCard { icon: Ic.storage; title: "Disk Size (GB)"; description: New.ubuntu ? "Ubuntu uses all of it" : ""; control-width: 160px; fill: true; SpinBox { accessible-label: "Disk Size"; minimum: 8; maximum: 64000; value <=> New.disk; } }
-        if New.storages.length > 1: SettingCard { icon: Ic.storage; title: "Storage"; description: "Where the disk is kept"; fill: true; ComboBox { accessible-label: "Storage"; model: New.storages; current-index <=> New.storage; selected => { New.picked-other(); } } }
-        SettingCard { icon: Ic.resize; title: "Memory (GB)"; control-width: 160px; fill: true; SpinBox { accessible-label: "Memory"; minimum: 1; maximum: New.memory-max; value <=> New.memory; } }
-        Card {
-            VerticalLayout {
-                padding-left: 18px;
-                padding-right: 18px;
-                padding-top: 14px;
-                padding-bottom: 14px;
-                spacing: 12px;
-                Line { icon: Ic.wrench; title: "Processors"; description: New.cpus-hint; SpinBox { accessible-label: "Processors"; width: 160px; minimum: 1; maximum: New.cpus-max; value <=> New.cpus; } }
-                Line { title: "Processor Affinity"; description: New.affinity-missing ? "Proxmox does not let Crawlspace set it yet. Copy the command, run it as root in the server’s shell, once for a whole cluster, then check again." : New.affinity ? "Runs only on the picked ones" : "Runs on any of them"; Switch { accessible-label: "Processor Affinity"; enabled: !New.affinity-missing; checked <=> New.affinity; } }
-                if New.affinity-missing: HorizontalLayout {
-                    padding-left: 36px;
-                    spacing: 8px;
-                    alignment: start;
-                    Button { text: New.copied == 4 ? "Copied" : "Copy Command"; clicked => { New.copy-command(); } }
-                    Button { text: "Check Again"; clicked => { New.check-affinity(); } }
+        note: "Takes about 4 minutes. You can leave this page.";
+        if New.for-app: SettingCard { top: true; title: "App"; description: "Installed with Docker, on a machine of its own"; fill: true; ComboBox { accessible-label: "App"; model: New.apps; current-index <=> New.app; selected => { New.message = ""; } } }
+        SettingCard { top: !New.for-app; title: "Name"; description: New.for-app ? "Of the machine" : "What runs on it"; fill: true; LineEdit { accessible-label: "Name"; placeholder-text: "photos"; text <=> New.name; edited => { New.message = ""; New.name-edited(); } } }
+        SettingCard { title: "System"; description: New.system-hint; fill: true; ComboBox { accessible-label: "System"; model: New.systems; current-index <=> New.system; selected => { New.picked-other(); } } }
+        SettingCard { bottom: !New.ubuntu && New.size < 3; title: "Size"; description: New.cpus + (New.cpus == 1 ? " processor, " : " processors, ") + New.memory + " GB memory, " + New.disk + " GB disk"; fill: true; ComboBox { accessible-label: "Size"; model: ["Small", "Medium", "Large", "Other"]; current-index <=> New.size; selected => { New.resize(self.current-index); } } }
+        if New.size == 3: SettingCard { title: "Processors"; description: New.cpus-hint; control-width: 160px; fill: true; SpinBox { accessible-label: "Processors"; minimum: 1; maximum: New.cpus-max; value <=> New.cpus; } }
+        if New.size == 3: SettingCard { title: "Memory (GB)"; control-width: 160px; fill: true; SpinBox { accessible-label: "Memory"; minimum: 1; maximum: New.memory-max; value <=> New.memory; } }
+        if New.size == 3: SettingCard { bottom: !New.ubuntu; title: "Disk (GB)"; control-width: 160px; fill: true; SpinBox { accessible-label: "Disk Size"; minimum: 8; maximum: 64000; value <=> New.disk; } }
+        if New.ubuntu && !New.for-app: SettingCard { title: "App"; description: New.app < 1 ? "" : "Installed with Docker. It sees the shares under /mnt"; fill: true; ComboBox { accessible-label: "App"; model: New.apps; current-index <=> New.app; } }
+        if New.ubuntu: SettingCard {
+            bottom: !root.other-share && !root.any-share;
+            title: "Mounted Shares";
+            fill: true;
+            share := ComboBox {
+                accessible-label: "Mounted Shares";
+                model: New.share-names;
+                current-index: 0;
+                selected => {
+                    if (self.current-index == New.share-names.length - 1) { root.other-share = true; }
+                    else if (self.current-index > 0) { New.message = ""; New.share-how(self.current-index - 1, 2); root.any-share = true; }
+                    self.current-index = 0;
                 }
-                if New.affinity: HorizontalLayout { padding-left: 36px; Cores { picked: New.cores; toggled(i) => { New.toggled-core(i); } } }
             }
         }
-        Gap { }
-        SectionTitle { text: "Network"; }
-        if New.networks.length > 1: SettingCard { icon: Ic.plug; title: "Bridge"; description: "What most machines of this server use comes first"; fill: true; ComboBox { accessible-label: "Bridge"; model: New.networks; current-index <=> New.network; } }
-        if New.ubuntu: EditLine { icon: Ic.link; title: "DNS Name"; description: "Crawlspace connects to it by this name"; example: "photos.lan"; text <=> New.dns; copied: New.copied == 3; copy => { New.copy-line(3); } }
-        if New.ubuntu: EditLine { icon: Ic.globe; title: "IP Address"; description: New.unifi ? "Reserved in UniFi" : "To reserve in your router"; example: New.unifi ? "Needed for DNS" : "By itself (DHCP)"; text <=> New.ip; edited => { New.message = ""; New.ip-edited(); } copied: New.copied == 2; copy => { New.copy-line(2); } }
-        if New.ubuntu && New.ip-note != "": Text { text: New.ip-note; font-size: 12px; color: New.ip-bad ? Look.bad : Look.text-dim; wrap: word-wrap; }
-        CopyLine { icon: Ic.plug; title: "MAC Address"; description: New.mac; copied: New.copied == 1; copy => { New.copy-line(1); } }
-        if New.ubuntu && New.ip == "" && !New.unifi: Hint { text: "Without an IP address nothing is reserved. Your network has to give the machine an address and its DNS name by itself."; }
-        if New.ubuntu && New.ip != "": Hint { text: New.unifi ? "After Add, Crawlspace reserves this address in UniFi and adds the DNS name." : "Reserve the IP address for this MAC address in your router and give it the DNS name, now or after pressing Add. The machine starts once DNS knows the name."; }
-        if New.ubuntu: Gap { }
-        if New.ubuntu: SectionTitle { text: "App (Optional)"; }
-        if New.ubuntu: SettingCard { icon: Ic.desktop; title: "App"; description: New.app < 2 ? "Installed at the end, in Docker" : "In Docker. It sees the shares of the machine under /mnt"; fill: true; ComboBox { accessible-label: "App"; model: New.apps; current-index <=> New.app; } }
-        if New.ubuntu: Gap { }
-        if New.ubuntu: SectionTitle { text: "Shares (Optional)"; }
-        if New.ubuntu: Hint { text: "NFS shares of your NAS, mounted under /mnt at the end of the setup. The NAS must allow this machine."; }
-        if New.ubuntu: VerticalLayout {
-            spacing: 6px;
-            for s[i] in New.shares: SettingCard {
-                icon: Ic.storage;
+        for s[i] in New.ubuntu ? New.shares : []: VerticalLayout {
+            if s.how > 0: SettingCard {
                 title: s.name;
                 description: s.source;
-                control-width: 180px;
                 fill: true;
                 ComboBox { accessible-label: "Share " + s.name; model: ["Not Mounted", "Read Only", "Read and Change"]; current-index: s.how; selected => { New.message = ""; New.share-how(i, self.current-index); } }
             }
         }
-        if New.ubuntu: Card {
+        if New.ubuntu && root.other-share: Card {
+            bottom: true;
             VerticalLayout {
-                padding: 14px;
-                padding-left: 18px;
-                padding-right: 18px;
-                spacing: 8px;
-                Text { text: "Another Share"; font-size: 14px; color: Look.text; }
+                padding: 8px;
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 6px;
                 HorizontalLayout {
                     spacing: 8px;
                     LineEdit { horizontal-stretch: 1; min-width: 60px; accessible-label: "NAS"; placeholder-text: "truenas.lan"; text <=> New.nas; }
                     LineEdit { horizontal-stretch: 1; min-width: 60px; accessible-label: "Path on the NAS"; placeholder-text: "/mnt/tank/videos"; text <=> root.share-path; }
                     LineEdit { horizontal-stretch: 1; min-width: 60px; accessible-label: "Name on the Server"; placeholder-text: "videos"; text <=> root.share-name; }
-                    Button {
+                    Mid { Button {
                         text: "Add";
                         accessible-label: "Add Share";
                         clicked => {
                             root.share-message = New.add-share(New.nas, root.share-path, root.share-name);
-                            if (root.share-message == "") { root.share-path = ""; root.share-name = ""; }
+                            if (root.share-message == "") { root.share-path = ""; root.share-name = ""; root.other-share = false; root.any-share = true; }
                         }
-                    }
+                    } }
                 }
                 if root.share-message != "": Text { text: root.share-message; font-size: 12px; color: Look.bad; wrap: word-wrap; }
             }
         }
+        Gap { }
+        Heading { text: "Filled In for You"; hint: "Change any of these"; }
+        SettingCard { top: true; title: "Host"; description: New.place-free; fill: true; ComboBox { accessible-label: "Host"; model: New.places; current-index <=> New.place; selected => { New.picked-place(); } } }
+        if New.storages.length > 1: SettingCard { title: "Storage"; fill: true; ComboBox { accessible-label: "Storage"; model: New.storages; current-index <=> New.storage; selected => { New.picked-other(); } } }
+        SettingCard { title: "VM Number"; description: New.vmid-bad ? "" : New.vmid-note; fill: true; LineEdit { accessible-label: "VM Number"; placeholder-text: "Next free number"; text <=> New.vmid; edited => { New.message = ""; New.vmid-typed = self.text != ""; New.vmid-edited(); } } }
+        if New.vmid-note != "" && New.vmid-bad: Hint { text: New.vmid-note; color: Look.bad; }
+        if New.ubuntu: EditLine { title: "DNS Name"; description: New.full-name == "" ? "" : New.full-name + " in Proxmox"; example: "photos.lan"; text <=> New.dns; copied: New.copied == 3; copy => { New.copy-line(3); } }
+        if New.ubuntu: EditLine { title: "IP Address"; description: New.unifi ? (New.ip-note != "" && !New.ip-bad ? New.ip-note : "Reserved in UniFi") : New.ip == "" ? "By DHCP. Nothing is reserved" : New.ip-note != "" && !New.ip-bad ? New.ip-note : "Reserve it in your router for the MAC address"; example: New.unifi ? "Needed for DNS" : "By itself (DHCP)"; text <=> New.ip; edited => { New.message = ""; New.ip-edited(); } copied: New.copied == 2; copy => { New.copy-line(2); } }
+        if New.ubuntu && New.ip-note != "" && New.ip-bad: Hint { text: New.ip-note; color: Look.bad; }
+        if !New.unifi: CopyLine { title: "MAC Address"; description: New.mac; copied: New.copied == 1; copy => { New.copy-line(1); } }
+        if New.networks.length > 1: SettingCard { title: "Bridge"; fill: true; ComboBox { accessible-label: "Bridge"; model: New.networks; current-index <=> New.network; } }
+        SettingCard {
+            bottom: !New.can-backup && !New.affinity && !New.affinity-missing;
+            title: "Runs on Processors";
+            description: New.affinity-missing ? "Run the command as root in the shell of the host first, once for a whole cluster" : "";
+            fill: !New.affinity-missing;
+            if !New.affinity-missing: ComboBox { accessible-label: "Runs on Processors"; model: ["All", "Only Some"]; current-index: New.affinity ? 1 : 0; selected => { New.affinity = self.current-index == 1; } }
+            if New.affinity-missing: HorizontalLayout {
+                spacing: 8px;
+                Button { text: New.copied == 4 ? "Copied" : "Copy Command"; clicked => { New.copy-command(); } }
+                Button { text: "Check Again"; clicked => { New.check-affinity(); } }
+            }
+        }
+        if New.affinity: Card { bottom: !New.can-backup; HorizontalLayout { padding: 14px; Cores { picked: New.cores; toggled(i) => { New.toggled-core(i); } } } }
+        if New.can-backup: SettingCard { bottom: true; title: "Backup"; fill: true; ComboBox { accessible-label: "Backup"; model: ["Off", "Every Night"]; current-index: New.backup ? 1 : 0; selected => { New.backup = self.current-index == 1; } } }
     }
 }

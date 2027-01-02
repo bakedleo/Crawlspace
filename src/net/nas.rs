@@ -3,7 +3,7 @@
 //! only, its own web page included. Nothing is asked twice when one is lost half way.
 
 use crate::core::accounts::Files;
-use crate::core::health::{self, Version};
+use crate::core::health::{self, Version, Keep};
 use crate::core::nas::{SERVERS, changes, has_key, Change, Dataset, Nfs, Person, Reading, Smb, Wish};
 use crate::core::watch::Space;
 use crate::core::rights::{Acl, Group, Level, Member, Rights, Who};
@@ -292,15 +292,59 @@ impl Nas {
     /// The older versions of a dataset, or of all of them when it is "": then only those that
     /// Crawlspace made before it changed something.
     pub async fn versions(&self, dataset: &str) -> Said<Vec<Version>> {
+        if dataset.is_empty() { self.versions_named(health::BEFORE).await } else { self.find_versions(json!([["dataset", "=", dataset]]), |v| v.dataset() == dataset).await }
+    }
+
+    /// The snapshots of all datasets whose names begin like this.
+    pub async fn versions_named(&self, begin: &str) -> Said<Vec<Version>> {
+        self.find_versions(json!([["snapshot_name", "^", begin]]), |v| v.name().starts_with(begin)).await
+    }
+
+    async fn find_versions(&self, filter: Value, is: impl Fn(&Version) -> bool) -> Said<Vec<Version>> {
         let mut s = self.open().await?;
-        let filter = if dataset.is_empty() { json!([["snapshot_name", "^", health::BEFORE]]) } else { json!([["dataset", "=", dataset]]) };
         let form = json!([filter, { "extra": { "properties": ["used", "creation"], "holds": true } }]);
         // (25.04 still has the older name for it)
         let all = match s.rows::<Value>("pool.snapshot.query", form.clone()).await {
             Err(why) => s.rows::<Value>("zfs.snapshot.query", form).await.map_err(|_| why)?,
             Ok(all) => all,
         };
-        Ok(all.iter().filter_map(Version::read).filter(|v| if dataset.is_empty() { v.name().starts_with(health::BEFORE) } else { v.dataset() == dataset }).collect())
+        Ok(all.iter().filter_map(Version::read).filter(is).collect())
+    }
+
+    /// A snapshot of a dataset now, which stays until somebody deletes it.
+    pub async fn take_snapshot(&self, dataset: &str) -> Said<()> {
+        let mut s = self.open().await?;
+        let form = json!([{ "dataset": dataset, "name": format!("manual-{}", chrono::Local::now().format("%Y-%m-%d_%H-%M-%S")) }]);
+        // (25.04 has the older name)
+        match s.call("pool.snapshot.create", form.clone()).await {
+            Err(why) => s.call("zfs.snapshot.create", form).await.map(|_| ()).map_err(|_| why),
+            Ok(_) => Ok(()),
+        }
+    }
+
+    /// All pools are scrubbed on this day of the month, or not by themselves. 0: never.
+    pub async fn plan_scrubs(&self, day: u32) -> Said<()> {
+        let mut s = self.open().await?;
+        let tasks = s.rows::<Value>("pool.scrub.query", json!([])).await?;
+        // (TrueNAS leaves one out if the last was fewer days ago than the threshold, 35 by itself)
+        let form = json!({ "threshold": 20, "enabled": true, "schedule": { "minute": "0", "hour": "6", "dom": day.to_string(), "month": "*", "dow": "*" } });
+        for p in s.rows::<Value>("pool.query", json!([])).await? {
+            let mut there = tasks.iter().filter(|t| t["pool"] == p["id"]);
+            let first = there.next();
+            for t in there.chain(first.filter(|_| day == 0)).filter(|t| t["enabled"] != false) {
+                s.call("pool.scrub.update", json!([t["id"], { "enabled": false }])).await?;
+            }
+            match first {
+                _ if day == 0 => {}
+                Some(t) => _ = s.call("pool.scrub.update", json!([t["id"], form])).await?,
+                None => {
+                    let mut new = form.clone();
+                    new["pool"] = p["id"].clone();
+                    s.call("pool.scrub.create", json!([new])).await?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Deletes older versions. The files as they are now stay. Says how many went, and why the
@@ -339,23 +383,11 @@ impl Nas {
 
     /// Keeps an older version of a dataset each night for so many days, or no longer. Those that are
     /// there still go when their time is over. The ones for a backup are not touched.
-    pub async fn nightly(&self, dataset: &str, days: Option<u32>) -> Said<Reading> {
+    pub async fn nightly(&self, datasets: &[String], keep: Option<Keep>) -> Said<Reading> {
         let mut s = self.open().await?;
-        let ours: Vec<i64> = s.rows::<Value>("pool.snapshottask.query", json!([])).await?.iter().filter(|t| t["dataset"] == dataset && t["naming_schema"] == health::NIGHT).filter_map(|t| t["id"].as_i64()).collect();
-        let Some(days) = days else {
-            for id in ours {
-                if s.call("pool.snapshottask.delete", json!([id, { "fixate_removal_date": true }])).await.is_err() {
-                    s.call("pool.snapshottask.delete", json!([id])).await?;
-                }
-            }
-            return self.read().await;
-        };
-        let task = json!({ "dataset": dataset, "recursive": false, "lifetime_value": days, "lifetime_unit": "DAY", "naming_schema": health::NIGHT, "enabled": true,
-            "schedule": { "minute": "0", "hour": "1", "dom": "*", "month": "*", "dow": "*", "begin": "00:00", "end": "23:59" } });
-        match ours.first() {
-            Some(id) => s.call("pool.snapshottask.update", json!([id, task])).await?,
-            None => s.call("pool.snapshottask.create", json!([task])).await?,
-        };
+        for d in datasets {
+            plan_night(&mut s, d, keep).await.map_err(|why| if datasets.len() > 1 { format!("{d}: {why}") } else { why })?;
+        }
         self.read().await
     }
 
@@ -377,7 +409,8 @@ impl Nas {
             for share in s.rows::<Nfs>("sharing.nfs.query", json!([])).await?.into_iter().filter(|s| below(&s.path)) {
                 s.call("sharing.nfs.delete", json!([share.id])).await?;
             }
-            s.call("pool.dataset.delete", json!([id, { "recursive": false, "force": false }])).await?;
+            // (ZFS keeps one that has snapshots otherwise. No other dataset is in it: see above)
+            s.call("pool.dataset.delete", json!([id, { "recursive": true, "force": false }])).await?;
             // (the dataset is gone, so a plan for it only fails)
             for t in s.rows::<Value>("pool.snapshottask.query", json!([])).await.unwrap_or_default().iter().filter(|t| t["dataset"] == id && t["naming_schema"] == health::NIGHT) {
                 let _ = s.call("pool.snapshottask.delete", json!([t["id"]])).await;
@@ -433,7 +466,7 @@ impl Nas {
     pub async fn allow(&self, path: &str, server: &str, write: bool) -> Said<()> {
         let r = self.read().await?;
         let path = path.trim_end_matches('/');
-        let Some(d) = r.datasets.iter().find(|d| d.path == path) else { return Err("The TrueNAS has no dataset there any more. Press Refresh on the Shares page.".into()) };
+        let Some(d) = r.datasets.iter().find(|d| d.path == path) else { return Err("The TrueNAS has no dataset there any more. Press F5 and look again.".into()) };
         let mut w = Wish::of(&r, d);
         let off = !w.nfs;
         if off {
@@ -679,7 +712,17 @@ impl Session {
         datasets.sort_by(|a, b| a.id.cmp(&b.id));
         datasets.dedup_by(|a, b| a.id == b.id);
         let tasks = self.rows::<Value>("replication.query", json!([])).await.unwrap_or_default();
-        let copies = crate::core::copies::split(&mut datasets, tasks.iter().filter_map(crate::core::copies::task).collect());
+        let tasks: Vec<_> = tasks.iter().filter_map(crate::core::copies::task).collect();
+        let mut unfinished = vec![];
+        for d in datasets.iter().filter(|d| crate::core::copies::is_inside(&d.id) && !d.read_only && !d.locked && !tasks.iter().any(|(id, _)| *id == d.id)) {
+            if super::copies::is_unfinished(self, &d.id, &d.path).await {
+                unfinished.push(d.id.clone());
+            }
+        }
+        let mut copies = crate::core::copies::split(&mut datasets, tasks, &unfinished);
+        for c in copies.iter_mut().filter(|c| !c.empty && !c.task.as_ref().is_some_and(|t| t.whole)) {
+            c.empty = super::copies::has_none(self, &c.id).await;
+        }
         let smb = self.rows::<Smb>("sharing.smb.query", json!([])).await?;
         let nfs = self.rows::<Nfs>("sharing.nfs.query", json!([])).await?;
         let on = self.rows::<Row>("service.query", json!([])).await?.into_iter().filter(|s| s.state == "RUNNING").map(|s| s.service).collect();
@@ -709,8 +752,16 @@ impl Session {
         for p in &mut health.pools {
             p.older = older.iter().filter(|(id, _)| id.split('/').next() == Some(p.name.as_str())).map(|(_, n)| n).sum();
         }
-        let nights = self.rows::<Value>("pool.snapshottask.query", json!([])).await.unwrap_or_default().iter().filter_map(health::night).collect();
-        Ok(Reading { version, datasets, copies, smb, nfs, on, people, pools, space, keys, guests, health, nights })
+        let plans = self.rows::<Value>("pool.snapshottask.query", json!([])).await.unwrap_or_default();
+        let nights = plans.iter().filter_map(health::night).collect();
+        let mut taken = std::collections::BTreeMap::new();
+        for t in &plans {
+            if let (Some(d), at @ 1..) = (t["dataset"].as_str(), health::date(&t["state"]["datetime"]) / 1000) {
+                let last = taken.entry(d.to_string()).or_insert(at);
+                *last = at.max(*last);
+            }
+        }
+        Ok(Reading { version, datasets, copies, smb, nfs, on, people, pools, space, keys, guests, health, nights, taken })
     }
 
     /// All of them, also whole pools and those that TrueNAS made for itself.
@@ -1146,7 +1197,7 @@ impl Session {
     async fn no_server_is(&mut self, name: &str) -> Said<()> {
         let all = self.rows::<Value>("sharing.nfs.query", json!([])).await?;
         if all.iter().any(|s| ["mapall_user", "mapall_group", "maproot_user", "maproot_group"].iter().any(|k| s[*k] == name)) {
-            return Err(format!("Servers use the files as {name} by NFS. On the Shares page, pick Automatic (servers) for Files Belong To first."));
+            return Err(format!("Servers use the files as {name} by NFS. On the page of the dataset, under Options beside Servers (NFS), pick Automatic (servers) for Files Belong To first."));
         }
         Ok(())
     }
@@ -1399,7 +1450,7 @@ impl Session {
         self.wait(job, Duration::from_secs(120)).await
     }
 
-    async fn wait(&mut self, job: Value, limit: Duration) -> Said<()> {
+    pub(super) async fn wait(&mut self, job: Value, limit: Duration) -> Said<()> {
         let start = std::time::Instant::now();
         while start.elapsed() < limit {
             let row = self.rows::<Row>("core.get_jobs", json!([[["id", "=", job]]])).await?.into_iter().next();
@@ -1480,6 +1531,26 @@ fn reason(e: &Value) -> String {
     }
     let r = [&d["reason"], &e["message"]].into_iter().filter_map(|r| r.as_str()).find(|r| !r.trim().is_empty());
     r.map(|r| plain(r.lines().next().unwrap_or(r))).unwrap_or_else(|| "The TrueNAS refused it and did not say why. Alerts on its web page may tell more.".into())
+}
+
+/// The snapshot schedule of a dataset that the user wants, beside the one for a backup.
+pub(super) async fn plan_night(s: &mut Session, dataset: &str, keep: Option<Keep>) -> Said<()> {
+    let ours: Vec<i64> = s.rows::<Value>("pool.snapshottask.query", json!([])).await?.iter().filter(|t| t["dataset"] == dataset && t["naming_schema"] == health::NIGHT).filter_map(|t| t["id"].as_i64()).collect();
+    let Some(Keep { days, hour }) = keep else {
+        for id in ours {
+            if s.call("pool.snapshottask.delete", json!([id, { "fixate_removal_date": true }])).await.is_err() {
+                s.call("pool.snapshottask.delete", json!([id])).await?;
+            }
+        }
+        return Ok(());
+    };
+    let task = json!({ "dataset": dataset, "recursive": false, "lifetime_value": days, "lifetime_unit": "DAY", "naming_schema": health::NIGHT, "enabled": true,
+        "schedule": { "minute": "0", "hour": hour.to_string(), "dom": "*", "month": "*", "dow": "*", "begin": "00:00", "end": "23:59" } });
+    match ours.first() {
+        Some(id) => s.call("pool.snapshottask.update", json!([id, task])).await?,
+        None => s.call("pool.snapshottask.create", json!([task])).await?,
+    };
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1580,6 +1651,31 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn plans_one_scrub_a_month_for_every_pool() {
+        let did: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+        let seen = did.clone();
+        let nas = server(move |method, p| {
+            Ok(match method {
+                "pool.query" => json!([{ "id": 1, "name": "tank" }, { "id": 2, "name": "store" }]),
+                "pool.scrub.query" => json!([{ "id": 7, "pool": 1, "enabled": true }, { "id": 8, "pool": 1, "enabled": true }]),
+                m if m.starts_with("pool.scrub.") => {
+                    seen.lock().unwrap().push((m.into(), p.clone()));
+                    json!({})
+                }
+                m => there(m),
+            })
+        })
+        .await;
+        nas.plan_scrubs(15).await.unwrap();
+        let first = std::mem::take(&mut *did.lock().unwrap());
+        assert_eq!(first[0], ("pool.scrub.update".into(), json!([8, { "enabled": false }])));
+        assert_eq!((&first[1].1[0], &first[1].1[1]["schedule"]["dom"]), (&json!(7), &json!("15")));
+        assert_eq!((first[2].0.as_str(), &first[2].1[0]["pool"], first.len()), ("pool.scrub.create", &json!(2), 3));
+        nas.plan_scrubs(0).await.unwrap();
+        assert!(did.lock().unwrap().iter().all(|d| d.1[1] == json!({ "enabled": false })) && did.lock().unwrap().len() == 2);
+    }
+
+    #[tokio::test]
     async fn keeps_a_version_each_night_beside_the_backup() {
         let did: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
         let seen = did.clone();
@@ -1587,7 +1683,7 @@ pub(super) mod tests {
             Ok(match method {
                 "pool.snapshottask.query" => json!([
                     { "id": 21, "dataset": "tank/music", "naming_schema": crate::core::copies::SCHEMA, "enabled": true, "lifetime_value": 30, "lifetime_unit": "DAY" },
-                    { "id": 22, "dataset": "tank/music", "naming_schema": health::NIGHT, "enabled": true, "lifetime_value": 2, "lifetime_unit": "WEEK" }]),
+                    { "id": 22, "dataset": "tank/music", "naming_schema": health::NIGHT, "enabled": true, "lifetime_value": 2, "lifetime_unit": "WEEK", "schedule": { "hour": "3" }, "state": { "state": "FINISHED", "datetime": { "$date": 1_760_000_000_000i64 } } }]),
                 m if m.starts_with("pool.snapshottask.") => {
                     seen.lock().unwrap().push((m.into(), p.clone()));
                     json!({ "id": 23 })
@@ -1596,12 +1692,12 @@ pub(super) mod tests {
             })
         })
         .await;
-        assert_eq!(nas.nightly("tank/music", Some(30)).await.unwrap().nights, [("tank/music".to_string(), 14)]);
-        nas.nightly("tank/other", Some(14)).await.unwrap();
-        nas.nightly("tank/music", None).await.unwrap();
+        assert_eq!(nas.nightly(&["tank/music".into()], Some(Keep { days: 30, hour: 2 })).await.unwrap().nights, [health::Night { dataset: "tank/music".into(), days: 14, hour: 3, at: 1_760_000_000 }]);
+        nas.nightly(&["tank/other".into()], Some(Keep { days: 14, hour: 2 })).await.unwrap();
+        nas.nightly(&["tank/music".into()], None).await.unwrap();
         let l = did.lock().unwrap();
         assert_eq!(l.iter().map(|c| c.0.trim_start_matches("pool.snapshottask.")).collect::<Vec<_>>(), ["update", "create", "delete"]);
-        assert_eq!((&l[0].1[0], &l[0].1[1]["lifetime_value"], &l[1].1[0]["dataset"]), (&json!(22), &json!(30), &json!("tank/other")));
+        assert_eq!((&l[0].1[0], &l[0].1[1]["lifetime_value"], &l[0].1[1]["schedule"]["hour"], &l[1].1[0]["dataset"]), (&json!(22), &json!(30), &json!("2"), &json!("tank/other")));
         assert_eq!(l[2].1, json!([22, { "fixate_removal_date": true }]));
     }
 

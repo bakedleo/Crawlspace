@@ -1,13 +1,17 @@
 // The Connections page: the list of what Crawlspace is connected to, and a view of its own for
 // adding and for editing each of them.
-import { Button, LineEdit } from "std-widgets.slint";
-import { Look, Ic, Page, Gap, Mid, Hint, SectionTitle, SettingCard, RowCard, AskRow, EndCard, EmptyCard, Heading } from "shared.slint";
+import { LineEdit } from "std-widgets.slint";
+import { Look, Nav, Button, Ic, Card, IconButton, State, Page, Gap, Mid, Hint, SectionTitle, SettingCard, RowCard, AskRow, EndCard, EmptyCard, Heading } from "shared.slint";
 import { Shares } from "shares.slint";
 
 // One server or cluster. fix: the button beside the problem, "Trust New Certificate", "Replace
 // Token" or "". todo: what the token or the server still lacks, or "". spare: another connection to
 // the same cluster, which is not needed, or ""
 export struct ConnectionRow { id: string, name: string, details: string, state: int, state-text: string, problem: string, fix: string, todo: string, token-id: string, bad-token: bool, spare: string, spare-id: string }
+
+// A host in the list of a cluster, the one to use first at the top. about: what is known of it.
+// member: the cluster has it, so it can't be taken out. was: the address that the state is about
+export struct HostLine { address: string, was: string, about: string, state: int, state-text: string, member: bool }
 
 // an entry in UniFi whose machine is gone
 export struct LeftoverRow { mac: string, name: string, details: string }
@@ -21,19 +25,64 @@ component Copy inherits SettingCard {
     in property <bool> copied;
     in property <string> what: "Copy Command";
     callback copy();
-    icon: Ic.console;
+    top: true;
+    bottom: true;
     control-width: 180px;
     Button { text: root.copied ? "Copied" : root.what; clicked => { root.copy(); } }
 }
 
 component TokenField inherits SettingCard {
     in-out property <string> text;
-    icon: Ic.key;
+    top: true;
+    bottom: true;
     title: "Token";
     description: "The line that the command shows, starting with crawlspace@pve";
     control-width: 300px;
     fill: true;
     LineEdit { accessible-label: "Token"; input-type: password; placeholder-text: "crawlspace@pve!app-…"; text <=> root.text; }
+}
+
+// The hosts of a cluster in the order in which they are used, to change.
+component HostList inherits VerticalLayout {
+    in-out property <[HostLine]> hosts;
+    callback changed-by-user();
+    callback add-host();
+    callback drop-host(int);
+    function swap(i: int, j: int) {
+        root.held = root.hosts[i];
+        root.hosts[i] = root.hosts[j];
+        root.hosts[j] = root.held;
+        root.changed-by-user();
+    }
+    property <HostLine> held;
+    Heading { text: "Hosts"; hint: "Crawlspace uses the first one that answers"; add: "Add Host"; label: "Add a Host"; act => { root.add-host(); } }
+    for h[i] in root.hosts: Card {
+        top: i == 0;
+        bottom: i == root.hosts.length - 1;
+        min-height: 44px;
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 10px;
+            padding-top: 6px;
+            padding-bottom: 6px;
+            spacing: 14px;
+            Text { text: i + 1; width: 20px; font-size: 14px; color: Look.text; horizontal-alignment: center; vertical-alignment: center; }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 4px;
+                LineEdit { accessible-label: "DNS Name of Host " + (i + 1); placeholder-text: "pve" + (i + 1) + ".lan"; text <=> h.address; edited => { root.changed-by-user(); } }
+                if h.about != "" && h.address == h.was: Hint { text: h.about; }
+            }
+            if h.state-text != "" && h.address == h.was: State { width: 100px; state: h.state; text: h.state-text; }
+            HorizontalLayout {
+                spacing: 2px;
+                Mid { IconButton { icon: Ic.up; label: "Move Host " + (i + 1) + " Up"; enabled: i > 0; opacity: self.enabled ? 1 : 0.35; clicked => { root.swap(i, i - 1); } } }
+                Mid { IconButton { icon: Ic.down; label: "Move Host " + (i + 1) + " Down"; enabled: i < root.hosts.length - 1; opacity: self.enabled ? 1 : 0.35; clicked => { root.swap(i, i + 1); } } }
+                Mid { IconButton { icon: Ic.bin; label: "Take Out Host " + (i + 1); enabled: root.hosts.length > 1 && !(h.member && h.address == h.was); opacity: self.enabled ? 1 : 0.35; clicked => { root.drop-host(i); } } }
+            }
+        }
+    }
 }
 
 export component ConnectionsPage inherits Rectangle {
@@ -66,7 +115,16 @@ export component ConnectionsPage inherits Rectangle {
     in property <bool> left-busy;
     callback find-left();
     callback remove-left(string);
-    callback add();
+    // the form is about a cluster, with these hosts
+    in property <bool> cluster;
+    in-out property <[HostLine]> hosts;
+    in-out property <bool> hosts-changed;
+    // hosts of the cluster that DNS does not know, or ""
+    in property <string> nameless;
+    callback add-host();
+    callback drop-host(int);
+    // true: a cluster
+    callback add(bool);
     callback edit(string);
     callback back();
     callback remove(string);
@@ -77,10 +135,21 @@ export component ConnectionsPage inherits Rectangle {
 
     // ---- the list
     if root.form == 0: Page {
-        title: "Connections";
-        Heading { text: "Proxmox"; add: "Add"; label: "Add a Proxmox Server"; act => { root.add(); } }
-        if root.rows.length == 0: EmptyCard { icon: Ic.server; title: "No Server Yet"; sub: "Add one, and its virtual machines appear in Crawlspace"; }
-        for r in root.rows: RowCard {
+        title: "Settings";
+        tabs: Nav.tabs;
+        tab: Nav.tab;
+        tabbed(i) => { Nav.tabbed(i); }
+        Heading {
+            text: "Proxmox";
+            add: "Add Host";
+            label: "Add a Proxmox Host";
+            act => { root.add(false); }
+            Mid { Button { small: true; text: "Add Cluster"; accessible-label: "Add a Proxmox Cluster"; clicked => { root.add(true); } } }
+        }
+        if root.rows.length == 0: EmptyCard { icon: Ic.server; title: "No Host Yet"; sub: "Add one, or a cluster of several"; }
+        for r[i] in root.rows: RowCard {
+            top: i == 0;
+            bottom: i == root.rows.length - 1;
             icon: Ic.server;
             title: r.name;
             sub: r.problem != "" ? r.problem : r.todo != "" ? r.todo : r.spare != "" ? r.details + ". You no longer need " + r.spare + " beside it" : r.details;
@@ -89,12 +158,14 @@ export component ConnectionsPage inherits Rectangle {
             state-text: r.problem == "" && r.todo != "" ? "To set up" : r.state-text;
             opens: true;
             open => { root.edit(r.id); }
-            if r.problem != "" && r.fix != "" && !r.bad-token: Mid { Button { text: r.fix; clicked => { root.trust(r.id); } } }
+            if r.problem != "" && r.fix != "" && !r.bad-token: Mid { Button { small: true; text: r.fix; clicked => { root.trust(r.id); } } }
         }
         Gap { }
         Heading { text: "TrueNAS"; add: "Add"; label: "Add a TrueNAS"; act => { Shares.edit(""); } }
-        if Shares.rows.length == 0: EmptyCard { icon: Ic.storage; title: "Not Connected"; sub: "Optional. For shares, users and groups, with TrueNAS 25.04 or later"; }
-        for n in Shares.rows: RowCard {
+        if Shares.rows.length == 0: EmptyCard { icon: Ic.storage; title: "Not Connected"; sub: "TrueNAS 25.04 or later"; }
+        for n[i] in Shares.rows: RowCard {
+            top: i == 0;
+            bottom: i == Shares.rows.length - 1;
             icon: Ic.storage;
             title: n.address;
             sub: n.problem != "" ? n.problem : n.details;
@@ -106,8 +177,10 @@ export component ConnectionsPage inherits Rectangle {
         }
         Gap { }
         Heading { text: "UniFi"; add: root.unifi.details == "" ? "Add" : ""; label: "Connect UniFi"; act => { root.edit-unifi(); } }
-        if root.unifi.details == "": EmptyCard { icon: Ic.globe; title: "Not Connected"; sub: "Optional. Gives each new machine its IP address and DNS name"; }
+        if root.unifi.details == "": EmptyCard { icon: Ic.globe; title: "Not Connected"; sub: "Gives each new machine its IP address and DNS name"; }
         if root.unifi.details != "": RowCard {
+            top: true;
+            bottom: true;
             icon: Ic.globe;
             title: "UniFi";
             sub: root.unifi.problem != "" ? root.unifi.problem : root.unifi.details;
@@ -121,20 +194,20 @@ export component ConnectionsPage inherits Rectangle {
 
     // ---- Proxmox
     if root.form == 1: Page {
-        of: "Connections";
-        title: "Add a Proxmox Server";
+        of: "Settings";
+        title: root.cluster ? "Add a Proxmox Cluster" : "Add a Proxmox Host";
         back => { root.back(); }
         save: "Add";
         save-label: "Save and Connect";
         saved => { root.save(); }
         message: root.message;
-        dirty: root.token != "" || root.address != "" || root.name != "";
-        Hint { text: "Of a cluster, add one host. Crawlspace finds the others and uses them when this one is off."; }
+        dirty: root.token != "" || root.address != "" || root.name != "" || root.hosts-changed;
+        Hint { text: root.cluster ? "For several Proxmox hosts that are joined in one cluster. It is added once, and when a host is off, Crawlspace goes on through the next one." : "For one Proxmox host on its own. If yours are joined in a cluster, go back and press Add Cluster."; }
         Gap { }
-        SectionTitle { text: "1. Run a Command on the Server"; }
+        SectionTitle { text: root.cluster ? "1. Run a Command on One Host" : "1. Run a Command on the Host"; }
         Copy {
-            title: "Command for the Server";
-            description: "Paste it in the Shell of the server on the Proxmox web page, once for a whole cluster. It makes a user with only the needed rights, and shows its token";
+            title: root.cluster ? "Command for the Cluster" : "Command for the Host";
+            description: (root.cluster ? "Paste it in the Shell of any one host on the Proxmox web page. The others get it from there. It makes" : "Paste it in the Shell of the host on the Proxmox web page. It makes") + " a user with only the needed rights, and shows its token";
             copied: root.copied;
             copy => { root.copy-command(true); }
         }
@@ -142,12 +215,16 @@ export component ConnectionsPage inherits Rectangle {
         SectionTitle { text: "2. Paste the Token"; }
         TokenField { text <=> root.token; }
         Gap { }
-        SectionTitle { text: "3. Name the Server"; }
-        Field { icon: Ic.globe; title: "DNS Name"; description: "The name that DNS knows this server by"; LineEdit { accessible-label: "DNS Name"; placeholder-text: "pve1.lan"; text <=> root.address; } }
-        Field { icon: Ic.tag; title: "Name"; description: "As you want to see it in Crawlspace"; LineEdit { accessible-label: "Name"; placeholder-text: "Attic"; text <=> root.name; } }
+        if root.cluster: SectionTitle { text: "3. Name the Cluster and Its Hosts"; }
+        if root.cluster: Field { top: true; bottom: true; title: "Name";  LineEdit { accessible-label: "Name"; placeholder-text: "Home"; text <=> root.name; } }
+        if root.cluster: HostList { hosts <=> root.hosts; changed-by-user => { root.hosts-changed = true; } add-host => { root.add-host(); } drop-host(i) => { root.drop-host(i); } }
+        if root.cluster: Hint { text: "One is enough to start. Crawlspace finds the others and puts them at the end."; }
+        if !root.cluster: SectionTitle { text: "3. Name the Host"; }
+        if !root.cluster: Field { top: true; title: "DNS Name";  LineEdit { accessible-label: "DNS Name"; placeholder-text: "pve1.lan"; text <=> root.address; } }
+        if !root.cluster: Field { bottom: true; title: "Name";  LineEdit { accessible-label: "Name"; placeholder-text: "Attic"; text <=> root.name; } }
     }
     if root.form == 2: Page {
-        of: "Connections";
+        of: "Settings";
         title: root.current.name;
         state: root.current.state;
         state-text: root.current.state-text;
@@ -155,17 +232,20 @@ export component ConnectionsPage inherits Rectangle {
         save: "Save";
         saved => { root.save(); }
         message: root.message;
-        dirty: root.token != "" || root.address != root.address-was || root.name != root.current.name;
-        if root.current.problem != "": Text { text: root.current.problem; font-size: 12px; color: Look.bad; wrap: word-wrap; }
+        dirty: root.token != "" || root.address != root.address-was || root.name != root.current.name || root.hosts-changed;
+        if root.current.problem != "": Hint { text: root.current.problem; color: Look.bad; }
         if root.current.problem == "": Hint { text: root.current.details; }
-        Field { icon: Ic.globe; title: "DNS Name"; description: "The name that DNS knows this server by"; LineEdit { accessible-label: "DNS Name"; placeholder-text: "pve1.lan"; text <=> root.address; } }
-        Field { icon: Ic.tag; title: "Name"; description: "As you want to see it in Crawlspace"; LineEdit { accessible-label: "Name"; placeholder-text: "Attic"; text <=> root.name; } }
+        if !root.cluster: Field { top: true; title: "DNS Name";  LineEdit { accessible-label: "DNS Name"; placeholder-text: "pve1.lan"; text <=> root.address; } }
+        Field { top: root.cluster; bottom: true; title: "Name";  LineEdit { accessible-label: "Name"; placeholder-text: "Attic"; text <=> root.name; } }
+        if root.cluster: Gap { }
+        if root.cluster: HostList { hosts <=> root.hosts; changed-by-user => { root.hosts-changed = true; } add-host => { root.add-host(); } drop-host(i) => { root.drop-host(i); } }
+        if root.cluster && root.nameless != "": Hint { text: "DNS does not know " + root.nameless + ". Press Add Host and type a name that it knows, so that Crawlspace can use it too."; }
         Gap { }
         SectionTitle { text: "Token"; }
-        if !root.new-token: SettingCard { icon: Ic.key; title: "Saved Token"; description: root.current.token-id; control-width: 180px; Button { text: "Replace Token"; clicked => { root.replacing = true; } } }
+        if !root.new-token: SettingCard { top: true; bottom: true; title: "Saved Token"; description: root.current.token-id; control-width: 180px; Button { text: "Replace Token"; clicked => { root.replacing = true; } } }
         if root.new-token: Copy {
             title: "Command for a New Token";
-            description: "Paste it in the Shell of the server on the Proxmox web page, once for a whole cluster. Then paste the token it shows below and press Save";
+            description: "Paste it in the Shell of the host on the Proxmox web page, once for a whole cluster. Then paste the token it shows below and press Save";
             copied: root.copied;
             copy => { root.copy-command(true); }
         }
@@ -173,19 +253,19 @@ export component ConnectionsPage inherits Rectangle {
         if !root.new-token && root.current.todo != "": Gap { }
         if !root.new-token && root.current.todo != "": SectionTitle { text: "Still to Set Up"; }
         if !root.new-token && root.current.todo != "": Copy {
-            title: "Command for the Server";
-            description: root.current.todo + " Paste this in the Shell of the server, once for a whole cluster. The token stays the same";
+            title: "Command for the Host";
+            description: root.current.todo + " Paste this in the Shell of the host, once for a whole cluster. The token stays the same";
             copied: root.copied;
             copy => { root.copy-command(false); }
         }
         Gap { }
-        if root.current.spare != "": AskRow { icon: Ic.info; name: root.current.spare + " Is Not Needed"; about: "It leads to the same cluster"; action: "Remove"; label: "Remove " + root.current.spare; question: "Take " + root.current.spare + " off the list? " + root.current.name + " still shows all machines of the cluster."; act => { root.remove(root.current.spare-id); } }
-        EndCard { name: "Remove This Server"; about: "Only from Crawlspace. The server and its machines stay as they are"; action: "Remove"; label: "Remove " + root.current.name; question: "Take " + root.current.name + " off this list?"; act => { root.remove(root.current.id); } }
+        if root.current.spare != "": AskRow { top: true; icon: Ic.info; name: root.current.spare + " Is Not Needed"; about: "It leads to the same cluster"; action: "Remove"; label: "Remove " + root.current.spare; question: "Take " + root.current.spare + " off the list? " + root.current.name + " still shows all machines of the cluster."; act => { root.remove(root.current.spare-id); } }
+        EndCard { top: true; bottom: true; name: root.cluster ? "Remove This Cluster" : "Remove This Host"; about: root.cluster ? "Only from Crawlspace. Its hosts and machines stay as they are" : "Only from Crawlspace. The host and its machines stay as they are"; action: "Remove"; label: "Remove " + root.current.name; question: "Take " + root.current.name + " off this list?"; act => { root.remove(root.current.id); } }
     }
 
     // ---- TrueNAS
     if root.form == 3 || root.form == 4: Page {
-        of: "Connections";
+        of: "Settings";
         title: root.form == 3 ? "Add a TrueNAS" : Shares.editing;
         back => { root.back(); }
         save: root.form == 3 ? "Add" : "Save";
@@ -197,27 +277,28 @@ export component ConnectionsPage inherits Rectangle {
         dirty: Shares.password != "" || (root.form == 4 && Shares.address != Shares.editing);
         if root.form == 3 && Shares.found-text != "": Hint { text: Shares.found-text; }
         if root.form == 3: VerticalLayout {
-            spacing: 6px;
-            for f in Shares.found: RowCard {
+            for f[i] in Shares.found: RowCard {
+                top: i == 0;
+                bottom: i == Shares.found.length - 1;
                 icon: Ic.storage;
                 title: f.address != "" ? f.address : "No DNS Name";
                 sub: f.details;
                 state: f.good ? 0 : 3;
                 state-text: f.address == "" ? "" : f.good ? "TrueNAS" : "No answer";
-                if f.address != "": Mid { Button { text: Shares.address == f.address ? "Picked" : "Use"; accessible-label: "Use " + f.address; primary: Shares.address == f.address; clicked => { Shares.address = f.address; } } }
+                if f.address != "": Mid { Button { small: true; text: Shares.address == f.address ? "Picked" : "Use"; accessible-label: "Use " + f.address; primary: Shares.address == f.address; clicked => { Shares.address = f.address; } } }
             }
             Gap { }
         }
-        Field { icon: Ic.globe; title: "DNS Name"; description: root.form == 3 ? "Pick one above, or type it" : "The name that DNS knows it by"; LineEdit { accessible-label: "DNS Name of the TrueNAS"; placeholder-text: "truenas.lan"; text <=> Shares.address; } }
-        Field { icon: Ic.person; title: "User"; description: "The one you sign in with on its web page"; LineEdit { accessible-label: "TrueNAS User"; placeholder-text: "truenas_admin"; text <=> Shares.user; } }
-        Field { icon: Ic.key; title: "Password"; description: "Used once, to make an API key, and not saved. You can also paste an API key"; LineEdit { accessible-label: "TrueNAS Password"; input-type: password; text <=> Shares.password; accepted => { Shares.connect(); } } }
+        Field { top: true; title: "DNS Name"; description: root.form == 3 ? "Pick one above, or type it" : ""; LineEdit { accessible-label: "DNS Name of the TrueNAS"; placeholder-text: "truenas.lan"; text <=> Shares.address; } }
+        Field { title: "User"; description: "The one you sign in with on its web page"; LineEdit { accessible-label: "TrueNAS User"; placeholder-text: "truenas_admin"; text <=> Shares.user; } }
+        Field { bottom: true; title: "Password"; description: "Used once, to make an API key, and not saved. You can also paste an API key"; LineEdit { accessible-label: "TrueNAS Password"; input-type: password; text <=> Shares.password; accepted => { Shares.connect(); } } }
         if root.form == 4: Gap { }
-        if root.form == 4: EndCard { name: "Remove This TrueNAS"; about: "Only from Crawlspace. Its shares and files stay as they are"; action: "Remove"; label: "Remove " + Shares.editing; question: "Take " + Shares.editing + " off this list?"; act => { Shares.remove(Shares.editing); root.back(); } }
+        if root.form == 4: EndCard { top: true; bottom: true; name: "Remove This TrueNAS"; about: "Only from Crawlspace. Its shares and files stay as they are"; action: "Remove"; label: "Remove " + Shares.editing; question: "Take " + Shares.editing + " off this list?"; act => { Shares.remove(Shares.editing); root.back(); } }
     }
 
     // ---- UniFi
     if root.form == 5 || root.form == 6: Page {
-        of: "Connections";
+        of: "Settings";
         title: root.form == 5 ? "Connect UniFi" : "UniFi";
         state: root.unifi.state;
         state-text: root.form == 6 ? root.unifi.state-text : "";
@@ -227,17 +308,18 @@ export component ConnectionsPage inherits Rectangle {
         saved => { root.save-unifi(); }
         message: root.u-message;
         dirty: root.u-password != "" || (root.form == 5 && root.u-address != "");
-        if root.form == 6 && root.unifi.problem != "": Text { text: root.unifi.problem; font-size: 12px; color: Look.bad; wrap: word-wrap; }
-        if root.form == 5: Hint { text: "Crawlspace reserves the address of each new machine and adds its DNS name. Deleting a machine takes its entry away too. It never touches other entries by itself. Ubiquiti does not support this way in, so an update of UniFi can end it."; }
-        Field { icon: Ic.globe; title: "Gateway"; description: "Its DNS name"; LineEdit { accessible-label: "UniFi Gateway"; placeholder-text: "unifi.lan"; text <=> root.u-address; } }
-        Field { icon: Ic.person; title: "User"; description: "A local admin made for Crawlspace, with Site Admin for Network and nothing else"; LineEdit { accessible-label: "UniFi User"; placeholder-text: "crawlspace"; text <=> root.u-user; } }
-        Field { icon: Ic.key; title: "Password"; description: root.form == 6 ? "Leave it empty to keep the saved one" : "Kept encrypted on this PC"; LineEdit { accessible-label: "UniFi Password"; input-type: password; text <=> root.u-password; accepted => { root.save-unifi(); } } }
+        if root.form == 6 && root.unifi.problem != "": Hint { text: root.unifi.problem; color: Look.bad; }
+        if root.form == 5: Hint { text: "Crawlspace reserves the IP address of each new machine and adds its DNS name. Ubiquiti does not support this way in, so an update of UniFi can end it."; }
+        Field { top: true; title: "Gateway"; description: "Its DNS name"; LineEdit { accessible-label: "UniFi Gateway"; placeholder-text: "unifi.lan"; text <=> root.u-address; } }
+        Field { title: "User"; description: "A local admin made for Crawlspace, with Site Admin for Network and nothing else"; LineEdit { accessible-label: "UniFi User"; placeholder-text: "crawlspace"; text <=> root.u-user; } }
+        Field { bottom: true; title: "Password"; description: root.form == 6 ? "Leave it empty to keep the saved one" : "Kept encrypted on this PC"; LineEdit { accessible-label: "UniFi Password"; input-type: password; text <=> root.u-password; accepted => { root.save-unifi(); } } }
         if root.form == 6: Gap { }
-        if root.form == 6: Heading { text: "Entries Left Over"; hint: "Of machines that were deleted in Proxmox itself. You pick which ones go"; Mid { Button { text: "Look for Them"; enabled: !root.left-busy; clicked => { root.find-left(); } } } }
+        if root.form == 6: Heading { text: "Entries Left Over"; hint: "Of machines that were deleted in Proxmox itself. You pick which ones go"; Mid { Button { small: true; text: "Look for Them"; enabled: !root.left-busy; clicked => { root.find-left(); } } } }
         if root.form == 6 && root.left-text != "": Hint { text: root.left-text; }
         if root.form == 6: VerticalLayout {
-            spacing: 6px;
-            for e in root.leftovers: AskRow {
+            for e[i] in root.leftovers: AskRow {
+                top: i == 0;
+                bottom: i == root.leftovers.length - 1;
                 icon: Ic.desktop;
                 name: e.name;
                 about: e.details + (e.details == e.mac ? "" : ", " + e.mac);
@@ -249,6 +331,6 @@ export component ConnectionsPage inherits Rectangle {
             }
         }
         if root.form == 6: Gap { }
-        if root.form == 6: EndCard { name: "Remove UniFi"; about: "Crawlspace forgets the sign-in. The entries in UniFi stay"; action: "Remove"; question: "Forget the sign-in?"; act => { root.remove-unifi(); } }
+        if root.form == 6: EndCard { top: true; bottom: true; name: "Remove UniFi"; about: "Crawlspace forgets the sign-in. The entries in UniFi stay"; action: "Remove"; question: "Forget the sign-in?"; act => { root.remove-unifi(); } }
     }
 }

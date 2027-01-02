@@ -296,7 +296,7 @@ impl Report {
             parts.push(format!("{} gave nothing. If it is a source that you no longer need, take it out of /etc/apt", self.dead.join(" and ")));
         }
         if let Some(d) = self.drives.iter().max_by_key(|d| d.percent()).filter(|d| d.percent() >= 70) {
-            parts.push(format!("The drive at {} is {}% full", d.name, d.percent()));
+            parts.push(format!("The disk at {} is {}% full", d.name, d.percent()));
         }
         if self.restart {
             parts.push("A restart finishes the last update".into());
@@ -1079,36 +1079,60 @@ pub fn why(code: Option<i32>) -> &'static str {
     match code {
         Some(255) | None => "The server does not answer over SSH. Check that it is on, and that this PC may sign in to it: Machines shows whether its key is there.",
         Some(UPDATE_RUNS) => "An update is running on this server already.",
-        Some(crate::core::create::WRONG_MACHINE) => "Another server answers at this DNS name, so nothing was done there. Correct the name on the page of the machine.",
+        Some(crate::core::create::WRONG_MACHINE) => "Another server answers at this DNS name, so nothing was done there. Correct the name on the tab Manage of the machine.",
         Some(41) => "Ubuntu's own program for this is not on the server. Install ubuntu-release-upgrader-core and try again.",
         Some(30) => "The file /etc/fstab changed in the meantime. Press Check Now and try again.",
         Some(31) => "The new /etc/fstab has a mistake, so nothing was changed.",
         Some(32) => "The NAS did not give this share. Check the path, and that the NAS allows this server. Nothing else was changed.",
-        Some(33) => "Ubuntu could not install nfs-common, which mounts NFS shares. Logs on the About page say why.",
+        Some(33) => "Ubuntu could not install nfs-common, which mounts NFS shares. The logs under Settings > Crawlspace say why.",
         Some(34) => "This folder has files in it already, and the share would hide them. Pick another name.",
-        Some(35) => "Something on the server still uses this share, so it stays. Stop that first, or use force on the page of the share.",
+        Some(35) => "Something on the server still uses this share, so it stays. Stop that first, or use force on the page of the mounted share.",
         Some(36) => "The NAS did not give the new share, so the old one is back. Check that the NAS allows this server.",
         Some(37) => "The NAS did not give the new share. The old line is back in fstab, but that share could not be mounted again either.",
-        Some(39) => "Its line is back in fstab, but the share could not be mounted. Press Mount on the page of the server.",
-        Some(45) => "Ubuntu does not know this time zone. Correct it under Machines, Standard Setup. It looks like America/New_York, with the same capitals.",
+        Some(39) => "Its line is back in fstab, but the share could not be mounted. Press Mount on its tab Mounted Shares.",
+        Some(45) => "Ubuntu does not know this time zone. Correct it under Settings > New Machines. It looks like America/New_York, with the same capitals.",
         Some(42) => "It has nothing for this release of Ubuntu yet, so it stays off.",
         Some(43) => "The list of sources changed in the meantime. Press Check Now and try again.",
         Some(44) => "Its key does not fit any more, so it stays off. The website of the program says how to add the source again.",
         Some(50) => "It started, but ended again. Its line under Apps shows what it wrote last.",
         Some(51) => "It is not on the server any more.",
-        Some(52) => "The server could not do that. Logs on the About page say why.",
+        Some(52) => "The server could not do that. The logs under Settings > Crawlspace say why.",
         Some(53) => "The new version could not be downloaded, so nothing was changed.",
         Some(54) => "The new version did not run, so the old one is back.",
         Some(55) => "Other containers use its network, and they would lose it. Update it where you set it up.",
         Some(56) => "The new version did not run, and the old one did not start again either. Its log below says why.",
-        Some(57) => "Ubuntu could not install it. Logs on the About page say why.",
-        Some(58) => "The disk of the machine is larger, but the server could not use the new room. Logs on the About page say why.",
+        Some(57) => "Ubuntu could not install it. The logs under Settings > Crawlspace say why.",
+        Some(58) => "The disk of the machine is larger, but the server could not use the new room. The logs under Settings > Crawlspace say why.",
         Some(46) => "The NAS or the share does not answer, so it can't be taken off cleanly. Nothing was changed. Open the share to remove or replace it by force.",
         Some(48) => "This server can't open the new share, so the old one was left alone. Check that the NAS allows this server.",
         Some(49) => "The old share is off, but the new one could not be mounted. The old line is back in fstab, and nothing can be saved in the folder meanwhile. Try the replacement again.",
         Some(47) => "The server does not let go of the share, because something there still waits for it. A restart of the machine ends that: press Force Restart.",
         Some(38) => "This server may not look into the new share.",
-        _ => "It did not work. Logs on the About page say why.",
+        _ => "It did not work. The logs under Settings > Crawlspace say why.",
+    }
+}
+
+/// The shares of a server in a line, with a state and a word for it.
+pub fn shares_summary(all: &[Mount]) -> (String, i32, String) {
+    if all.is_empty() {
+        return ("None yet".into(), 3, String::new());
+    }
+    let text = |t: &str| t.replace(r"\040", " ");
+    let mut names: Vec<String> = all.iter().map(|m| text(m.target.trim_end_matches('/').rsplit('/').next().unwrap_or_default())).collect();
+    let more = names.len().saturating_sub(3);
+    names.truncate(3);
+    let list = match (names.split_last(), more) {
+        (Some((last, rest)), 0) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        (_, 0) => names.concat(),
+        _ => format!("{} and {more} more", names.join(", ")),
+    };
+    let mut from: Vec<&str> = all.iter().filter_map(|m| m.source.trim_start_matches('/').split([':', '/']).next()).map(|s| if s.parse::<std::net::Ipv4Addr>().is_ok() { s } else { s.split('.').next().unwrap_or(s) }).collect();
+    from.sort_unstable();
+    from.dedup();
+    let about = format!("{list}, from {}", from.join(" and "));
+    match all.iter().filter(|m| m.state != MountState::Mounted).count() {
+        0 => (about, 0, "All mounted".into()),
+        n => (about, 2, format!("{n} not mounted")),
     }
 }
 

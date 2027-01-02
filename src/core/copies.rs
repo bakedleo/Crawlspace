@@ -4,7 +4,7 @@
 
 use super::machines::size;
 use super::nas::{Dataset, Reading};
-use super::watch::{Item, State as Is, Warn};
+use super::watch::{Item, State as Is};
 use chrono::{DateTime, Local, TimeZone};
 use serde_json::Value;
 
@@ -32,6 +32,8 @@ pub struct Copy {
     pub used: u64,
     /// None: it is not renewed any more, and stays as it is.
     pub task: Option<Task>,
+    /// No copy was ever through, so it has no files yet.
+    pub empty: bool,
 }
 
 /// What renews it each night.
@@ -44,11 +46,40 @@ pub struct Task {
     pub days: u32,
     pub hour: u32,
     pub went: Went,
+    /// It is turned off, so it does not run at night.
+    pub off: bool,
     /// When that was, in milliseconds since 1970.
     pub at: Option<i64>,
     pub why: String,
     /// There is a whole copy.
     pub whole: bool,
+    /// How far it is while it runs.
+    pub moved: Moved,
+}
+
+/// How much of a copy went over, as far as the TrueNAS says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Moved {
+    pub percent: Option<u8>,
+    /// In bytes. 0: not known.
+    pub sent: u64,
+    pub total: u64,
+}
+
+impl Moved {
+    /// From the state of a replication task, or from the job that runs it.
+    fn read(state: &Value, job: &Value) -> Moved {
+        let p = &state["progress"];
+        let n = |new: &str, old: &str| p[new].as_u64().or(p[old].as_u64()).unwrap_or(0);
+        let (sent, total) = (n("bytes_sent", "current"), n("bytes_total", "total"));
+        let percent = if total > 0 { Some(sent as f64 * 100.0 / total as f64) } else { job["progress"]["percent"].as_f64().filter(|p| *p > 0.0) };
+        Moved { percent: percent.map(|p| p.clamp(0.0, 100.0) as u8), sent, total }
+    }
+
+    /// "12 GB of 38 GB", or "".
+    pub fn text(&self) -> String {
+        if self.total == 0 { String::new() } else { super::pages::of(self.sent.min(self.total), self.total) }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -58,6 +89,8 @@ pub enum Went {
     Running,
     Good,
     Bad,
+    /// The user stopped it. The next night it goes on.
+    Stopped,
     Off,
 }
 
@@ -88,25 +121,34 @@ pub fn task(v: &Value) -> Option<(String, Task)> {
         days: v["lifetime_value"].as_u64().unwrap_or(30) as u32,
         hour,
         went,
+        off: v["enabled"] == false,
         at: s["datetime"]["$date"].as_i64(),
         why: s["error"].as_str().or(s["reason"].as_str()).unwrap_or_default().trim().into(),
         whole: s["last_snapshot"].is_string(),
+        moved: if went == Went::Running { Moved::read(s, &v["job"]) } else { Moved::default() },
     };
     Some((v["target_dataset"].as_str()?.into(), task))
 }
 
+/// It is where copies are.
+pub fn is_inside(id: &str) -> bool {
+    id.split_once('/').is_some_and(|(_, r)| r.starts_with(&format!("{FOLDER}/")))
+}
+
 /// Takes the copies out of the datasets, so that nothing shares them or changes their permissions.
-pub fn split(datasets: &mut Vec<Dataset>, tasks: Vec<(String, Task)>) -> Vec<Copy> {
+/// `unfinished`: those that were ended during the first time. TrueNAS makes a copy read-only only
+/// when it is through, so they look like any other dataset.
+pub fn split(datasets: &mut Vec<Dataset>, tasks: Vec<(String, Task)>, unfinished: &[String]) -> Vec<Copy> {
     let mut all: Vec<Copy> = tasks.into_iter().map(|(id, t)| Copy { id, task: Some(t), ..Default::default() }).collect();
-    let inside = |id: &str| id.split_once('/').is_some_and(|(_, r)| r.starts_with(&format!("{FOLDER}/")));
     datasets.retain(|d| {
         if let Some(c) = all.iter_mut().find(|c| c.id == d.id) {
             c.path = d.path.clone();
             c.used = d.used;
             return false;
         }
-        if d.read_only && inside(&d.id) {
-            all.push(Copy { id: d.id.clone(), path: d.path.clone(), used: d.used, task: None });
+        let empty = unfinished.contains(&d.id);
+        if empty || d.read_only && is_inside(&d.id) {
+            all.push(Copy { id: d.id.clone(), path: d.path.clone(), used: d.used, task: None, empty });
             return false;
         }
         true
@@ -122,11 +164,15 @@ pub fn split(datasets: &mut Vec<Dataset>, tasks: Vec<(String, Task)>) -> Vec<Cop
 
 /// The name for a new copy that nothing has yet: never into something that is there.
 pub fn target(taken: &[String], pool: &str, host: &str, source: &str) -> String {
-    let short = host.split('.').next().unwrap_or(host).to_lowercase();
-    let rest = source.split_once('/').map_or(source, |(_, r)| r).replace('/', "-");
-    let first = format!("{pool}/{FOLDER}/{short}-{rest}");
+    let first = first_name(pool, host, source);
     let free = |n: &String| !taken.iter().any(|t| t.eq_ignore_ascii_case(n));
     std::iter::once(first.clone()).chain((2..).map(|i| format!("{first}-{i}"))).find(free).unwrap_or(first)
+}
+
+fn first_name(pool: &str, host: &str, source: &str) -> String {
+    let short = host.split('.').next().unwrap_or(host).to_lowercase();
+    let rest = source.split_once('/').map_or(source, |(_, r)| r).replace('/', "-");
+    format!("{pool}/{FOLDER}/{short}-{rest}")
 }
 
 /// Where a copy goes once it is used in place of the first one: beside the other datasets of its
@@ -145,7 +191,28 @@ pub fn is_free(id: &str, taken: &[String]) -> bool {
     !taken.iter().any(|t| t.eq_ignore_ascii_case(id))
 }
 
+/// How a stop is remembered: TrueNAS itself only says that the copy failed then.
+pub fn stop_mark(on: &str, id: &str, at: i64) -> String {
+    format!("copy {on}/{id} {at}")
+}
+
 impl Copy {
+    /// A failure that was a stop by the user is none.
+    pub fn mark_stopped(&mut self, on: &str, marks: &[String], stopping: bool) {
+        let id = self.id.clone();
+        if let Some(t) = self.task.as_mut().filter(|t| t.went == Went::Bad) {
+            if stopping || t.at.is_some_and(|at| marks.contains(&stop_mark(on, &id, at))) {
+                t.went = Went::Stopped;
+            }
+        }
+    }
+
+    /// It is not renewed any more, and by its name it was made from this dataset.
+    pub fn is_left_from(&self, host: &str, source: &str) -> bool {
+        let first = first_name(self.id.split('/').next().unwrap_or_default(), host, source);
+        self.task.is_none() && self.id.strip_prefix(&first).is_some_and(|r| r.is_empty() || r.strip_prefix('-').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+    }
+
     /// The dataset with this name in the pool of the copy.
     pub fn at(&self, name: &str) -> String {
         format!("{}/{name}", self.id.split('/').next().unwrap_or_default())
@@ -157,31 +224,37 @@ impl Copy {
 
     /// The dot, the word beside it, and a line about it.
     pub fn about(&self, now: DateTime<Local>) -> (Went, &'static str, String) {
+        if self.task.is_none() && self.empty {
+            return (Went::Off, "Not finished", format!("{}, {}. The first copy was ended before it was through", self.id, size(self.used)));
+        }
         let Some(t) = &self.task else { return (Went::Off, "Not renewed", format!("{}, {}. An older copy that stays as it is", self.id, size(self.used))) };
         let of = format!("Copy of {} on {}", t.source, t.host);
         let when = t.at.map(|at| when(at, now)).unwrap_or_default();
         match t.went {
+            Went::Running if t.moved.total > 0 => (Went::Running, "Copying…", format!("{of}. {} copied", t.moved.text())),
             Went::Running => (Went::Running, "Copying…", if !self.path.is_empty() { format!("{of}, {}", size(self.used)) } else { format!("{of}. The first time takes a while, as everything is copied") }),
             Went::Good if t.whole => (Went::Good, "Up to date", format!("{of}, {}. Last copied {when}", size(self.used))),
             Went::Good => (Went::Good, "Nothing new", format!("{of}. Last looked {when}")),
             Went::Bad => (Went::Bad, "Failed", format!("{of}. It failed {when}. {}", sentence(&t.why))),
+            Went::Stopped => (Went::Stopped, "Stopped", format!("{of}. You stopped it {when}. The next time is at {:02}:15", t.hour)),
             Went::Waiting => (Went::Waiting, "Waiting", format!("{of}. The next time is at {:02}:15", t.hour)),
-            Went::Off => (Went::Off, "Turned off", format!("{of}. Somebody turned it off on the web page of the TrueNAS")),
+            Went::Off => (Went::Off, "Turned off", format!("{of}. Nothing new is copied until it is turned on again")),
         }
     }
 
     /// What to warn about. A copy that is days old is as bad as one that failed.
-    pub fn watch(&self, on: &str, now: i64, w: &Warn) -> Option<Item> {
-        let t = self.task.as_ref().filter(|t| w.backups && t.went != Went::Off)?;
+    pub fn watch(&self, on: &str, now: i64) -> Option<Item> {
+        let t = self.task.as_ref().filter(|t| t.went != Went::Off)?;
         let old = t.at.map_or(0, |at| (now - at) / DAY);
         let name = t.source.rsplit('/').next().unwrap_or(&t.source);
+        let what = if t.went == Went::Bad { "failed" } else { "old" };
         let (state, title, text) = match t.went {
-            Went::Bad => (Is::Bad, format!("The Backup of {name} Failed"), format!("{} on {} was not copied to {on}. {}", t.source, t.host, sentence(&t.why))),
-            Went::Good | Went::Waiting if old >= 3 => (Is::Bad, format!("The Backup of {name} Is {old} Days Old"), format!("{on} did not copy {} from {} since then. Open it on the Shares page and press Back Up Now.", t.source, t.host)),
+            Went::Bad => (Is::Bad, format!("The backup of {name} from {} failed", t.host), sentence(&t.why)),
+            Went::Good | Went::Waiting if old >= 3 => (Is::Bad, format!("The backup of {name} from {} is {old} days old", t.host), "No newer one ran since then.".into()),
             Went::Good => (Is::Fine, String::new(), String::new()),
             _ => (Is::Near, String::new(), String::new()),
         };
-        Some(Item { key: format!("copy {on} {}", self.id), state, title, text, place: Default::default(), action: "" })
+        Some(Item { key: format!("copy {on} {}", self.id), state, title, on: on.into(), text, place: Default::default(), action: "", marks: super::watch::mark(what) })
     }
 }
 
@@ -207,11 +280,21 @@ pub struct Place {
     pub nas: String,
     pub pool: String,
     pub free: u64,
+    /// A copy that is there already, to go on with, and how much it has.
+    pub into: Option<(String, u64)>,
 }
 
-pub fn places<'a>(all: impl Iterator<Item = (&'a String, &'a Reading)>, but: &str) -> Vec<Place> {
-    let mut out: Vec<Place> = all.filter(|(a, _)| a.as_str() != but).flat_map(|(a, r)| r.pools.iter().map(|p| Place { nas: a.clone(), pool: p.clone(), free: r.space.iter().find(|s| s.name == *p).map_or(0, |s| s.total.saturating_sub(s.used)) })).collect();
-    out.sort_by_key(|p| std::cmp::Reverse(p.free));
+/// `of`: the host and the dataset, for a single one. What is left of an earlier copy of it comes first.
+pub fn places<'a>(all: impl Iterator<Item = (&'a String, &'a Reading)>, but: &str, of: Option<(&str, &str)>) -> Vec<Place> {
+    let mut out: Vec<Place> = vec![];
+    for (a, r) in all.filter(|(a, _)| a.as_str() != but) {
+        for p in &r.pools {
+            let free = r.space.iter().find(|s| s.name == *p).map_or(0, |s| s.total.saturating_sub(s.used));
+            let left = r.copies.iter().filter(|c| c.id.split('/').next() == Some(p) && of.is_some_and(|(host, source)| c.is_left_from(host, source)));
+            out.extend(left.map(|c| Some((c.id.clone(), c.used))).chain([None]).map(|into| Place { nas: a.clone(), pool: p.clone(), free, into }));
+        }
+    }
+    out.sort_by_key(|p| (p.into.is_none(), std::cmp::Reverse(p.free)));
     out
 }
 
@@ -243,12 +326,15 @@ mod tests {
     fn copies_are_no_datasets() {
         let d = |id: &str, read_only| Dataset { id: id.into(), path: format!("/mnt/{id}"), read_only, ..Default::default() };
         let mut all = vec![d("pool/backups", false), d("pool/backups/nas-old", true), d("pool/backups/nas-photos", true), d("pool/music", false), d("pool/x", true)];
-        let copies = split(&mut all, [row(json!({ "state": "PENDING" })), json!({ "name": "Other", "direction": "PULL" })].iter().filter_map(task).collect());
+        let copies = split(&mut all, [row(json!({ "state": "PENDING" })), json!({ "name": "Other", "direction": "PULL" })].iter().filter_map(task).collect(), &[]);
         assert_eq!(all.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["pool/music", "pool/x"]);
         assert_eq!(copies.iter().map(|c| (c.name(), c.task.is_some())).collect::<Vec<_>>(), [("nas-old", false), ("nas-photos", true)]);
         // one that is used now can be written to: it is a dataset like the others
         let mut all = vec![d("pool/backups", false), d("pool/backups/nas-photos", false)];
-        assert!(split(&mut all, vec![]).is_empty() && all.len() == 2);
+        assert!(split(&mut all, vec![], &[]).is_empty() && all.len() == 2);
+        // one that was ended during the first time looks the same, and is still a copy
+        let left = split(&mut all, vec![], &["pool/backups/nas-photos".to_string()]);
+        assert!(all.is_empty() && left[0].empty && left[0].is_left_from("nas", "tank/photos") && left[0].about(Local::now()).1 == "Not finished");
     }
 
     #[test]
@@ -260,22 +346,51 @@ mod tests {
     }
 
     #[test]
+    fn what_is_left_of_a_copy_comes_first() {
+        let c = |id: &str, task: bool| Copy { id: format!("pool/backups/{id}"), used: 7, task: task.then(Task::default), ..Default::default() };
+        let is = |id: &str| c(id, false).is_left_from("NAS.lan", "tank/photos");
+        assert!(is("nas-photos") && is("nas-photos-2") && !is("nas-photos-old") && !is("nas-photos-") && !is("nas-photos2") && !c("nas-photos", true).is_left_from("nas.lan", "tank/photos"));
+        let r = Reading { pools: vec!["big".into(), "pool".into()], copies: vec![c("nas-photos", false), c("nas-music", false)], ..Default::default() };
+        let all = [("a".to_string(), Reading::default()), ("b".to_string(), r)];
+        let found = |of| places(all.iter().map(|(a, r)| (a, r)), "a", of).into_iter().map(|p| (p.pool, p.into)).collect::<Vec<_>>();
+        assert_eq!(found(Some(("nas.lan", "tank/photos"))), [("pool".to_string(), Some(("pool/backups/nas-photos".to_string(), 7))), ("big".into(), None), ("pool".into(), None)]);
+        assert_eq!(found(None).len(), 2);
+    }
+
+    #[test]
     fn says_how_it_went() {
         let now = Local.with_ymd_and_hms(2026, 5, 6, 12, 0, 0).unwrap();
         let at = now.timestamp_millis() - DAY / 4;
         let of = |state: Value| Copy { id: "pool/backups/nas-photos".into(), used: 5 << 30, task: task(&row(state)).map(|t| t.1), ..Default::default() };
         let good = of(json!({ "state": "FINISHED", "datetime": { "$date": at }, "last_snapshot": "tank/photos@x" }));
         assert_eq!(good.about(now), (Went::Good, "Up to date", "Copy of tank/photos on nas.lan, 5 GB. Last copied today at 06:00".into()));
-        let w = Warn::default();
-        assert_eq!(good.watch("nas-2", now.timestamp_millis(), &w).unwrap().state, Is::Fine);
-        assert_eq!(good.watch("nas-2", now.timestamp_millis() + 3 * DAY, &w).unwrap().title, "The Backup of photos Is 3 Days Old");
+        assert_eq!(good.watch("nas-2", now.timestamp_millis()).unwrap().state, Is::Fine);
+        assert_eq!(good.watch("nas-2", now.timestamp_millis() + 3 * DAY).unwrap().title, "The backup of photos from nas.lan is 3 days old");
         let bad = of(json!({ "state": "ERROR", "datetime": { "$date": at }, "error": "Connection refused\nmore" }));
         assert!(bad.about(now).2.ends_with("It failed today at 06:00. Connection refused."));
-        let told = bad.watch("nas-2", 0, &w).unwrap();
-        assert_eq!((told.state, told.title.as_str(), told.text.as_str()), (Is::Bad, "The Backup of photos Failed", "tank/photos on nas.lan was not copied to nas-2. Connection refused."));
-        assert_eq!(bad.watch("nas-2", 0, &Warn { backups: false, ..w }), None);
+        let told = bad.watch("nas-2", 0).unwrap();
+        assert_eq!((told.state, told.title.as_str(), told.text.as_str()), (Is::Bad, "The backup of photos from nas.lan failed", "Connection refused."));
         let mut waits = row(json!({ "state": "PENDING" }));
-        waits["job"] = json!({ "state": "RUNNING" });
-        assert_eq!(task(&waits).unwrap().1.went, Went::Running);
+        waits["job"] = json!({ "state": "RUNNING", "progress": { "percent": 41.7 } });
+        let t = task(&waits).unwrap().1;
+        assert_eq!((t.went, t.moved.percent, t.moved.text().as_str()), (Went::Running, Some(41), ""));
+        let half = of(json!({ "state": "RUNNING", "progress": { "bytes_sent": 12u64 << 30, "bytes_total": 48u64 << 30 } }));
+        assert_eq!(half.task.as_ref().unwrap().moved.percent, Some(25));
+        assert!(half.about(now).2.ends_with("12 of 48 GB copied"), "{}", half.about(now).2);
+    }
+
+    #[test]
+    fn a_stop_is_no_failure() {
+        let of = || Copy { id: "pool/backups/nas-photos".into(), task: task(&row(json!({ "state": "ERROR", "datetime": { "$date": 7 }, "error": "x" }))).map(|t| t.1), ..Default::default() };
+        let went = |c: Copy| c.task.unwrap().went;
+        let marks = [stop_mark("nas-2", "pool/backups/nas-photos", 7), stop_mark("nas-2", "pool/backups/nas-music", 8)];
+        let (mut a, mut b, mut c) = (of(), of(), of());
+        a.mark_stopped("nas-2", &marks, false);
+        assert_eq!(a.watch("nas-2", 8).unwrap().state, Is::Near);
+        assert_eq!(a.about(Local::now()).1, "Stopped");
+        // (one that failed at another time did fail)
+        b.mark_stopped("nas-2", &marks[1..], false);
+        c.mark_stopped("nas-2", &[], true);
+        assert_eq!((went(b), went(c)), (Went::Bad, Went::Stopped));
     }
 }

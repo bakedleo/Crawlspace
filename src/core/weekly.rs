@@ -54,6 +54,11 @@ impl Weekly {
         self.on && self.before(now).is_some_and(|t| t.timestamp() > self.last)
     }
 
+    /// The time for it was more than a day ago: it waits for the next one.
+    pub fn is_long_ago<Z: TimeZone>(&self, now: &DateTime<Z>) -> bool {
+        self.before(now).is_some_and(|t| now.timestamp() - t.timestamp() > 86400)
+    }
+
     pub fn when(&self) -> String {
         format!("{} at {:02}:00", DAYS[self.day.min(6) as usize], self.hour.min(23))
     }

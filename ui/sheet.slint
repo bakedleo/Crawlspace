@@ -1,10 +1,23 @@
-// Pages that are only lines: core/pages.rs says what is on them, and this draws it. A click goes
-// back with the key of its line.
-import { Button, ComboBox, LineEdit } from "std-widgets.slint";
-import { Look, Icon, Ic, Page, Gap, Mid, State, Card, Hint, SettingCard, RowCard, AskRow, Heading, Follow } from "shared.slint";
+// Pages that are only lines and tables: src/core/pages says what is on them, and this draws it. A
+// click goes back with the key of its line or row.
+import { ComboBox, LineEdit, Switch } from "std-widgets.slint";
+import { Look, Icon, Ic, Button, Btn, TabRow, AskBar, IconButton, Page, Gap, Mid, State, StatusDot, Card, Hint, SettingCard, RowCard, AskRow, TypeCard, Heading, Follow, Tick } from "shared.slint";
 
 export struct Meter { name: string, text: string, part: float, bad: bool }
-// show: 0 a row, 1 a heading, 2 a choice, 3 a switch, 4 a text, 5 meters, 6 a hint, 7 a log, 8 a gap
+// dot, part, sw: below 0 there is none. sw: 0 a switch that is off, 1 on
+export struct TableCell { text: string, icon: string, dot: int, dim: bool, bold: bool, bad: bool, part: float, buttons: [Btn], choices: [string], choice: int, sw: int, off: bool }
+// width 0: what the others leave. wide: a small window leaves it out. wraps: a long text gets more lines
+export struct TableCol { title: string, width: length, right: bool, sorts: bool, wide: bool }
+export struct TableRow { key: string, name: string, head: bool, opens: bool, picks: bool, picked: bool, cells: [TableCell] }
+// taken: what the columns with a width of their own need, in a large window and in a small one.
+// open: how many share the rest
+export struct TableData { cols: [TableCol], rows: [TableRow], titles: bool, checks: bool, wraps: bool, sort: int, down: bool, all: bool, taken: length, taken-small: length, open: int }
+// what the bar for several lets one choose
+export struct PickChoice { name: string, choices: [string], choice: int }
+export struct ChipRow { title: string, count: int, dot: int, on: bool }
+export struct TileRow { key: string, icon: string, title: string, sub: string, state: int, state-text: string, meters: [Meter] }
+// show: 0 a row, 1 a heading, 2 a choice, 3 a switch, 4 a text, 5 meters, 6 a hint, 7 a log, 8 a gap,
+// 9 a table, 10 chips, 11 the bar for several, 12 tiles, 13 what goes for good (Show in core/sheet.rs)
 export struct SheetLine {
     show: int, key: string, icon: string, title: string, sub: string, bad: bool, state: int, state-text: string,
     // question: asked before the button does it, and then it says `yes`
@@ -12,10 +25,13 @@ export struct SheetLine {
     choices: [string], choice: int, on: bool, text: string, meters: [Meter],
     // the room for its buttons, so that the states of a page are below each other
     room: length,
+    // the first and the last of a block
+    top: bool, bottom: bool,
+    table: TableData, chips: [ChipRow], buttons: [Btn], tiles: [TileRow], picks: [PickChoice],
 }
 export struct SheetPage {
-    of: string, title: string, state: int, state-text: string, tools: [string],
-    save: string, also: string, save-ready: bool, dirty: bool, note: string, message: string, notice: string, notice-bad: bool,
+    of: string, title: string, state: int, state-text: string, buttons: [Btn], tabs: [TabRow], tab: int,
+    save: string, also: string, save-ready: bool, dirty: bool, note: string, message: string,
     lines: [SheetLine],
 }
 
@@ -24,22 +40,42 @@ export global Sheets {
     in property <bool> open;
     in property <int> number;
     in property <SheetPage> now;
-    in property <SheetPage> overview;
-    // on the page of a machine: how much it uses now, and its rows under More
-    in property <[SheetLine]> live;
-    in property <[SheetLine]> machine;
+    // the page of the menu, if it is one of these. turn: another one for each of them
+    in property <SheetPage> menu;
+    in property <int> turn;
+    // what the search found
+    in property <SheetPage> found;
+    // a part of a page that is not one of these: what it shows below its tabs
+    in property <[SheetLine]> part;
     // the key of a line, and the word on its button
     callback act(string, string);
     callback opened(string);
     callback picked(string, int);
     callback switched(string, bool);
     callback typed(string, string);
-    callback tool(string);
+    // beside the title
+    callback button(string);
+    callback tabbed(int);
+    callback check();
     callback save(bool);
     callback back();
-    callback close-notice();
     // every page closes, as the user goes somewhere else
     callback close();
+    // in the list with this key: a click on the title of a column, a chip, Group By, a check box
+    // (below a heading, or "" for all of them), a button for those that are picked
+    callback sort(string, string);
+    callback chip(string, string);
+    callback group(string);
+    callback check-row(string, string, bool);
+    callback check-all(string, string, bool);
+    callback bulk(string, string);
+    callback unpick(string);
+    // what is chosen in the bar: the list, which one, and what
+    callback bulk-pick(string, int, int);
+    // the search of the menu
+    in-out property <string> find;
+    callback searched();
+    callback first-found();
 }
 
 // How much of something is used.
@@ -67,34 +103,13 @@ component Bar inherits VerticalLayout {
 
 component MeterCard inherits Card {
     in property <SheetLine> l;
-    callback open();
-    property <bool> focused;
-    min-height: 62px;
-    background: ta.enabled && ta.has-hover ? Look.card-hover : Look.card;
-    border-width: root.focused ? 2px : 1px;
-    border-color: root.focused ? Look.text : Look.card-border;
-    if root.l.opens: fs := FocusScope {
-        focus-on-click: false;
-        accessible-role: button;
-        accessible-label: "Open " + root.l.title;
-        accessible-action-default => { root.open(); }
-        changed has-focus => { root.focused = self.has-focus; }
-        key-pressed(e) => {
-            if (e.text == " " || e.text == "\n") { root.open(); return accept; }
-            return reject;
-        }
-    }
-    ta := TouchArea { enabled: root.l.opens; clicked => { root.open(); } }
+    min-height: 54px;
     HorizontalLayout {
-        padding-left: 18px;
-        padding-right: root.l.opens ? 14px : 18px;
-        padding-top: 10px;
-        padding-bottom: 10px;
-        spacing: 16px;
-        Mid { Icon { text: root.l.icon; width: 20px; font-size: 18px; } }
-        if root.l.title != "": Mid { Text { text: root.l.title; width: 110px; font-size: 14px; color: Look.text; overflow: elide; } }
-        HorizontalLayout { horizontal-stretch: 1; spacing: 28px; for m in root.l.meters: Bar { m: m; } }
-        if root.l.opens: Mid { Icon { text: Ic.next; font-size: 12px; color: Look.text-dim; } }
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 28px;
+        if root.l.title != "": Mid { Text { text: root.l.title; width: 110px; font-size: 13px; color: Look.text; overflow: elide; } }
+        for m in root.l.meters: Bar { m: m; }
     }
 }
 
@@ -120,9 +135,290 @@ component Pick inherits Mid {
     c := ComboBox { accessible-label: root.label; enabled: root.enabled; model: root.model; selected => { root.picked(self.current-index); } }
 }
 
+component CellView inherits HorizontalLayout {
+    in property <TableCell> c;
+    in property <string> name;
+    in property <bool> right;
+    in property <bool> wraps;
+    callback pressed(Btn);
+    callback picked(int);
+    callback switched(bool);
+    padding-right: 12px;
+    spacing: 7px;
+    alignment: root.right || root.c.buttons.length > 0 ? LayoutAlignment.end : LayoutAlignment.stretch;
+    if root.c.icon != "": Icon { text: root.c.icon; width: 20px; font-size: 15px; color: Look.text-dim; }
+    if root.c.dot >= 0: Mid { StatusDot { state: root.c.dot; } }
+    if root.c.choices.length > 0: Pick { horizontal-stretch: 1; label: root.name; enabled: !root.c.off; model: root.c.choices; index: root.c.choice; picked(i) => { root.picked(i); } }
+    if root.c.sw >= 0: HorizontalLayout { alignment: start; Follow { label: root.name; enabled: !root.c.off; on: root.c.sw == 1; switched(on) => { root.switched(on); } } }
+    if root.c.text != "": VerticalLayout {
+        alignment: center;
+        spacing: 4px;
+        horizontal-stretch: 1;
+        min-width: 0px;
+        padding-top: root.wraps ? 5px : 0px;
+        padding-bottom: self.padding-top;
+        Text {
+            text: root.c.text;
+            font-size: root.c.part >= 0 ? 12px : 13px;
+            font-weight: root.c.bold ? 600 : 400;
+            color: root.c.bad ? Look.bad : root.c.dim || root.c.part >= 0 ? Look.text-dim : Look.text;
+            overflow: elide;
+            wrap: root.wraps ? word-wrap : no-wrap;
+            horizontal-alignment: root.right ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+        }
+        if root.c.part >= 0: Rectangle {
+            height: 4px;
+            border-radius: 2px;
+            background: Look.line;
+            Rectangle { x: 0; width: parent.width * clamp(root.c.part, 0, 1); height: 4px; border-radius: 2px; background: root.c.bad ? Look.bad : Look.accent; }
+        }
+    }
+    for b in root.c.buttons: Mid { Button { small: true; text: b.text; accessible-label: b.label; primary: b.primary; enabled: !b.off; clicked => { root.pressed(b); } } }
+}
+
+// One row. A button that asks puts its question in the place of the row.
+component RowView inherits Rectangle {
+    in property <TableRow> r;
+    in property <TableData> t;
+    in property <string> list;
+    in property <length> open-width;
+    property <Btn> asked;
+    callback open();
+    open => { Sheets.opened(root.r.key); }
+    min-height: 36px;
+    background: root.r.picked && !root.r.head ? Look.accent.with-alpha(Look.dark ? 0.22 : 0.09) : ta.enabled && ta.has-hover ? Look.card-hover : root.r.head ? Look.nav-hover.with-alpha(0.6) : transparent;
+    if root.r.opens && root.asked.question == "": fs := FocusScope {
+        focus-on-click: false;
+        accessible-role: button;
+        accessible-label: "Open " + root.r.name;
+        accessible-action-default => { root.open(); }
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") { root.open(); return accept; }
+            return reject;
+        }
+        Rectangle { border-width: fs.has-focus ? 2px : 0px; border-color: Look.text; border-radius: 4px; }
+    }
+    ta := TouchArea { enabled: root.r.opens && root.asked.question == ""; clicked => { root.open(); } }
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 2px;
+        if root.t.checks: HorizontalLayout {
+            width: 30px;
+            alignment: start;
+            if root.r.picks && root.asked.question == "": Tick { label: root.r.head ? "All of " + root.r.name : root.r.name; on: root.r.picked; switched(on) => { if (root.r.head) { Sheets.check-all(root.list, root.r.key, on); } else { Sheets.check-row(root.list, root.r.key, on); } } }
+        }
+        for c[k] in root.asked.question == "" ? root.r.cells : []: CellView {
+            property <TableCol> column: root.t.cols[k];
+            property <bool> gone: self.column.wide && Look.small;
+            c: c;
+            name: root.r.name;
+            right: self.column.right;
+            wraps: root.t.wraps;
+            visible: !self.gone;
+            horizontal-stretch: 0;
+            width: self.gone ? 0px : self.column.width > 0 ? self.column.width + 12px : root.open-width;
+            pressed(b) => { if (b.question != "") { root.asked = b; } else { Sheets.act(root.r.key, b.text); } }
+            picked(i) => { Sheets.picked(root.r.key, i); }
+            switched(on) => { Sheets.switched(root.r.key, on); }
+        }
+        if root.asked.question != "": HorizontalLayout {
+            padding-top: 4px;
+            padding-bottom: 4px;
+            padding-right: 12px;
+            spacing: 8px;
+            Text { horizontal-stretch: 1; text: root.asked.question; font-size: 13px; color: Look.text; vertical-alignment: center; wrap: word-wrap; }
+            Mid { Button { small: true; primary: true; text: root.asked.yes != "" ? root.asked.yes : root.asked.text; clicked => { Sheets.act(root.r.key, root.asked.text); root.asked = { text: "" }; } } }
+            Mid { Button { small: true; text: "Cancel"; clicked => { root.asked = { text: "" }; } } }
+        }
+    }
+}
+
+component TableTitle inherits Rectangle {
+    in property <TableCol> column;
+    in property <int> dir; // 0 not sorted by it, 1 up, 2 down
+    callback clicked();
+    HorizontalLayout {
+        padding-right: 12px;
+        spacing: 4px;
+        alignment: root.column.right ? LayoutAlignment.end : LayoutAlignment.start;
+        Text { text: root.column.title; font-size: 12px; color: ta.has-hover ? Look.text : Look.text-dim; vertical-alignment: center; overflow: elide; }
+        if root.dir > 0: Icon { text: root.dir == 1 ? Ic.up : Ic.down; font-size: 9px; color: Look.text-dim; }
+    }
+    if root.column.sorts: fs := FocusScope {
+        focus-on-click: false;
+        accessible-role: button;
+        accessible-label: "Sort by " + root.column.title;
+        accessible-action-default => { root.clicked(); }
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") { root.clicked(); return accept; }
+            return reject;
+        }
+        Rectangle { border-width: fs.has-focus ? 2px : 0px; border-color: Look.text; border-radius: 4px; }
+    }
+    ta := TouchArea { enabled: root.column.sorts; clicked => { root.clicked(); } }
+}
+
+component TableView inherits Rectangle {
+    in property <TableData> t;
+    in property <string> list;
+    property <length> open-width: max(90px, (root.width - 16px - (root.t.checks ? 30px : 0px) - (Look.small ? root.t.taken-small : root.t.taken)) / max(1, root.t.open));
+    border-radius: 6px;
+    background: Look.card;
+    border-width: 1px;
+    border-color: Look.card-border;
+    clip: true;
+    VerticalLayout {
+        if root.t.titles: HorizontalLayout {
+            height: 30px;
+            padding-left: 14px;
+            padding-right: 2px;
+            if root.t.checks: HorizontalLayout { width: 30px; alignment: start; Tick { label: "Select All"; on: root.t.all; switched(on) => { Sheets.check-all(root.list, "", on); } } }
+            for c[k] in root.t.cols: TableTitle {
+                property <bool> gone: c.wide && Look.small;
+                column: c;
+                visible: !self.gone;
+                dir: !c.sorts || k != root.t.sort ? 0 : root.t.down ? 2 : 1;
+                horizontal-stretch: 0;
+                width: self.gone ? 0px : c.width > 0 ? c.width + 12px : root.open-width;
+                clicked => { Sheets.sort(root.list, c.title); }
+            }
+        }
+        for r[i] in root.t.rows: VerticalLayout {
+            if i > 0 || root.t.titles: Rectangle { height: 1px; background: Look.card-border; }
+            RowView { r: r; t: root.t; list: root.list; open-width: root.open-width; }
+        }
+    }
+}
+
+component ChipView inherits Rectangle {
+    in property <ChipRow> c;
+    callback clicked();
+    horizontal-stretch: 0;
+    height: 26px;
+    border-radius: 13px;
+    border-width: fs.has-focus ? 2px : 1px;
+    border-color: fs.has-focus ? Look.text : root.c.on ? Look.accent : Look.line;
+    background: root.c.on ? Look.accent.with-alpha(0.12) : ta.has-hover ? Look.nav-hover : transparent;
+    accessible-role: radio-button;
+    accessible-label: "Show " + root.c.title;
+    accessible-description: root.c.count;
+    accessible-checkable: true;
+    accessible-checked: root.c.on;
+    accessible-action-default => { root.clicked(); }
+    fs := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") { root.clicked(); return accept; }
+            return reject;
+        }
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+    HorizontalLayout {
+        alignment: center;
+        padding-left: 11px;
+        padding-right: 11px;
+        spacing: 6px;
+        if root.c.dot >= 0: Mid { StatusDot { state: root.c.dot; } }
+        Text { text: root.c.title; font-size: 12px; color: Look.text; vertical-alignment: center; }
+        Text { text: root.c.count; font-size: 12px; color: Look.text-dim; vertical-alignment: center; }
+    }
+}
+
+// What can be done with those that are picked, in the place of the chips: so nothing below moves.
+component BulkBar inherits Rectangle {
+    in property <SheetLine> l;
+    in property <string> list;
+    property <Btn> asked;
+    property <string> about: root.l.title;
+    changed about => { root.asked = { text: "" }; }
+    VerticalLayout {
+        padding-bottom: 8px;
+        if root.asked.question != "": AskBar {
+            question: root.asked.question;
+            yes: root.asked.yes != "" ? root.asked.yes : root.asked.text;
+            done => { Sheets.bulk(root.list, root.asked.text); root.asked = { text: "" }; }
+            cancel => { root.asked = { text: "" }; }
+        }
+        if root.asked.question == "": Rectangle {
+            min-height: 44px;
+            border-radius: 6px;
+            background: Look.accent.with-alpha(Look.dark ? 0.22 : 0.10);
+            border-width: 1px;
+            border-color: Look.accent.with-alpha(0.5);
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 8px;
+                spacing: 6px;
+                Text { text: root.l.title; font-size: 13px; font-weight: 600; color: Look.text; vertical-alignment: center; }
+                Text { text: Look.small ? "" : root.l.sub; font-size: 12px; color: Look.text-dim; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; overflow: elide; }
+                for p[k] in root.l.picks: Pick { width: Look.small ? 150px : 190px; label: p.name; model: p.choices; index: p.choice; picked(i) => { Sheets.bulk-pick(root.list, k, i); } }
+                for b in root.l.buttons: Mid { Button { small: true; text: b.text; accessible-label: b.text + " Selected"; primary: b.primary; enabled: !b.off; clicked => { if (b.question != "") { root.asked = b; } else { Sheets.bulk(root.list, b.text); } } } }
+                Mid { Button { small: true; text: "Cancel"; accessible-label: "Cancel Selection"; clicked => { Sheets.unpick(root.list); } } }
+            }
+        }
+    }
+}
+
+component TileView inherits Rectangle {
+    in property <TileRow> t;
+    callback open();
+    open => { Sheets.opened(root.t.key); }
+    border-radius: 6px;
+    background: ta.has-hover ? Look.card-hover : Look.card;
+    border-width: fs.has-focus ? 2px : 1px;
+    border-color: fs.has-focus ? Look.text : Look.card-border;
+    fs := FocusScope {
+        focus-on-click: false;
+        accessible-role: button;
+        accessible-label: "Open " + root.t.title;
+        accessible-action-default => { root.open(); }
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") { root.open(); return accept; }
+            return reject;
+        }
+    }
+    ta := TouchArea { clicked => { root.open(); } }
+    VerticalLayout {
+        padding: 12px;
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 10px;
+        alignment: start;
+        HorizontalLayout {
+            spacing: 10px;
+            Icon { text: root.t.icon; font-size: 17px; width: 20px; }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 1px;
+                Text { text: root.t.title; font-size: 14px; font-weight: 600; color: Look.text; overflow: elide; }
+                Text { text: root.t.sub; font-size: 12px; color: Look.text-dim; overflow: elide; }
+            }
+            State { horizontal-stretch: 0; state: root.t.state; text: root.t.state-text; }
+        }
+        for m in root.t.meters: Bar { m: m; }
+    }
+}
+
+component TilesView inherits Rectangle {
+    in property <[TileRow]> tiles;
+    in property <int> most; // the meters of the largest one
+    property <int> per: Look.small ? 1 : 2;
+    property <length> high: 58px + root.most * 34px;
+    height: ceil(root.tiles.length / root.per) * (root.high + 8px) - 8px;
+    for t[i] in root.tiles: TileView {
+        t: t;
+        x: mod(i, root.per) * (self.width + 8px);
+        y: floor(i / root.per) * (root.high + 8px);
+        width: (root.width - (root.per - 1) * 8px) / root.per;
+        height: root.high;
+    }
+}
+
 component LineView inherits VerticalLayout {
     in property <SheetLine> l;
     if root.l.show == 0: AskRow {
+        top: root.l.top;
+        bottom: root.l.bottom;
         icon: root.l.icon;
         name: root.l.title;
         about: root.l.sub;
@@ -137,6 +433,7 @@ component LineView inherits VerticalLayout {
         opens: root.l.opens;
         ready: !root.l.off;
         buttons: root.l.room;
+        part: root.l.meters.length > 0 ? root.l.meters[0].part : -1;
         act => { Sheets.act(root.l.key, root.l.action); }
         other-act => { Sheets.act(root.l.key, root.l.other); }
         open => { Sheets.opened(root.l.key); }
@@ -144,24 +441,48 @@ component LineView inherits VerticalLayout {
     if root.l.show == 1: Heading {
         text: root.l.title;
         hint: root.l.sub;
+        bad: root.l.bad;
+        for b in root.l.buttons: Mid { Button { small: true; text: b.text; accessible-label: b.label; primary: b.primary; enabled: !b.off; clicked => { Sheets.act(root.l.key, b.text); } } }
         add: root.l.action;
-        label: root.l.action + " " + root.l.title;
+        label: root.l.text != "" ? root.l.text : root.l.action + " " + root.l.title;
         ready: !root.l.off;
         act => { Sheets.act(root.l.key, root.l.action); }
-        if root.l.other != "": Mid { Button { text: root.l.other; accessible-label: root.l.other + " " + root.l.title; clicked => { Sheets.act(root.l.key, root.l.other); } } }
+        if root.l.other != "": Mid { Button { small: true; text: root.l.other; accessible-label: root.l.title == "" ? root.l.other : root.l.other + " " + root.l.title; clicked => { Sheets.act(root.l.key, root.l.other); } } }
     }
-    if root.l.show == 2: SettingCard { icon: root.l.icon; title: root.l.title; description: root.l.sub; control-width: 260px; fill: true; Pick { label: root.l.title; enabled: !root.l.off; model: root.l.choices; index: root.l.choice; picked(i) => { Sheets.picked(root.l.key, i); } } }
-    if root.l.show == 3: SettingCard { icon: root.l.icon; title: root.l.title; description: root.l.sub; control-width: 80px; Follow { label: root.l.title; enabled: !root.l.off; on: root.l.on; switched(on) => { Sheets.switched(root.l.key, on); } } }
-    if root.l.show == 4: SettingCard { icon: root.l.icon; title: root.l.title; description: root.l.sub; control-width: 260px; fill: true; Field { label: root.l.title; enabled: !root.l.off; text: root.l.text; edited(t) => { Sheets.typed(root.l.key, t); } } }
-    if root.l.show == 5: MeterCard { l: root.l; open => { Sheets.opened(root.l.key); } }
-    if root.l.show == 6: Hint { text: root.l.sub; }
-    if root.l.show == 7: Card { VerticalLayout { padding: 18px; padding-top: 14px; padding-bottom: 14px; Text { text: root.l.text; font-family: "Consolas"; font-size: 12px; color: Look.text-dim; wrap: word-wrap; } } }
+    if root.l.show == 2: SettingCard { top: root.l.top; bottom: root.l.bottom; title: root.l.title; description: root.l.sub; fill: true; Pick { label: root.l.title; enabled: !root.l.off; model: root.l.choices; index: root.l.choice; picked(i) => { Sheets.picked(root.l.key, i); } } }
+    if root.l.show == 3: SettingCard { top: root.l.top; bottom: root.l.bottom; title: root.l.title; description: root.l.sub; Follow { label: root.l.title; enabled: !root.l.off; on: root.l.on; switched(on) => { Sheets.switched(root.l.key, on); } } }
+    if root.l.show == 4: SettingCard { top: root.l.top; bottom: root.l.bottom; title: root.l.title; description: root.l.sub; fill: true; Field { label: root.l.title; enabled: !root.l.off; text: root.l.text; edited(t) => { Sheets.typed(root.l.key, t); } } }
+    if root.l.show == 5: MeterCard { top: true; bottom: true; l: root.l; }
+    if root.l.show == 6: Hint { text: root.l.sub; color: root.l.bad ? Look.bad : Look.text-dim; }
+    if root.l.show == 7: Card { top: true; bottom: true; VerticalLayout { padding: 14px; padding-top: 10px; padding-bottom: 10px; Text { text: root.l.text; font-family: "Consolas"; font-size: 12px; color: Look.text-dim; wrap: word-wrap; } } }
     if root.l.show == 8: Gap { }
+    if root.l.show == 9: TableView { list: root.l.title; t: root.l.table; }
+    if root.l.show == 10: HorizontalLayout {
+        height: 52px;
+        padding-bottom: 8px;
+        spacing: 6px;
+        for c in root.l.chips: Mid { horizontal-stretch: 0; ChipView { c: c; clicked => { Sheets.chip(root.l.sub, c.title); } } }
+        Rectangle { horizontal-stretch: 1; min-width: 0px; }
+        if root.l.title != "": Mid { Tick { label: root.l.title; on: root.l.on; switched(on) => { Sheets.group(root.l.sub); } } }
+        if root.l.title != "": Text { text: root.l.title; font-size: 12px; color: Look.text; vertical-alignment: center; }
+    }
+    if root.l.show == 11: BulkBar { l: root.l; list: root.l.text; }
+    if root.l.show == 12: TilesView { tiles: root.l.tiles; most: root.l.choice; }
+    if root.l.show == 13: TypeCard {
+        property <string> typed;
+        icon: root.l.icon;
+        title: root.l.title;
+        text: root.l.sub;
+        name: root.l.text;
+        confirm <=> self.typed;
+        folds: root.l.key != "delete now";
+        done => { Sheets.act(root.l.key, "Delete"); }
+        cancel => { Sheets.act(root.l.key, "Cancel"); }
+    }
 }
 
 export component Lines inherits VerticalLayout {
     in property <[SheetLine]> lines;
-    spacing: 6px;
     for l in root.lines: LineView { l: l; }
 }
 
@@ -171,7 +492,9 @@ export component SheetView inherits Page {
     title: root.s.title;
     state: root.s.state;
     state-text: root.s.state-text;
-    tools: root.s.tools;
+    buttons: root.s.buttons;
+    tabs: root.s.tabs;
+    tab: root.s.tab;
     save: root.s.save;
     save-ready: root.s.save-ready;
     also: root.s.also;
@@ -179,10 +502,9 @@ export component SheetView inherits Page {
     dirty: root.s.dirty;
     note: root.s.note;
     message: root.s.message;
-    notice: root.s.notice;
-    notice-bad: root.s.notice-bad;
-    close-notice => { Sheets.close-notice(); }
-    tool(t) => { Sheets.tool(t); }
+    button(t) => { Sheets.button(t); }
+    tabbed(i) => { Sheets.tabbed(i); }
+    check => { Sheets.check(); }
     saved => { Sheets.save(true); }
     also-clicked => { Sheets.save(false); }
     back => { Sheets.back(); }

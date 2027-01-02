@@ -219,7 +219,7 @@ impl Plan {
             return Some(format!("There is a machine called {} already.", self.name));
         }
         if place.networks.is_empty() {
-            return Some("This server has no network bridge that Crawlspace may use. On the Connections page copy the command and run it on this server again, once for a whole cluster.".into());
+            return Some("This server has no network bridge that Crawlspace may use. Copy the command under Settings > Connections and run it on this host again, once for a whole cluster.".into());
         }
         let Some(storage) = place.storages.iter().find(|s| s.name == self.storage) else {
             return Some("No storage of this server may hold the disks of machines.".into());
@@ -237,10 +237,10 @@ impl Plan {
             return Some("No storage of this server may hold system images yet. On the Proxmox web page open Datacenter > Storage, edit “local” and add Import to its content. Then open this window again.".into());
         }
         if !valid_user(&self.user) || self.user == "root" {
-            return Some("Type the user for your servers under Machines, Standard Setup first.".into());
+            return Some("Type the user for your servers under Settings > New Machines first.".into());
         }
         if self.key.is_empty() {
-            return Some("This PC has no SSH key yet. Create one under Machines, Standard Setup first.".into());
+            return Some("This PC has no SSH key yet. Create one under Settings > New Machines first.".into());
         }
         if !valid_host(&self.dns) || self.dns == "localhost" || crate::core::settings::is_ip(&self.dns) {
             return Some("Type the name that this machine gets in DNS, such as photo-server.lan.".into());
@@ -259,7 +259,7 @@ impl Plan {
                 return Some(format!("Two of the shares are called {}. Pick one of them.", s.name));
             }
         }
-        self.setup.problem().map(|p| format!("{p} It is under Machines, Standard Setup."))
+        self.setup.problem().map(|p| format!("{p} It is under Settings > New Machines."))
     }
 
     pub fn steps(&self) -> Vec<Step> {

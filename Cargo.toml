@@ -1,6 +1,6 @@
 [package]
 name = "crawlspace"
-version = "0.9.2"
+version = "0.11.0"
 edition = "2021"
 description = "Windows tray app that manages Proxmox machines and Ubuntu servers"
 license = "MIT"
@@ -42,7 +42,9 @@ webpki-roots = "0.26"
 raw-window-handle = "0.6"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
-slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility", "raw-window-handle-06"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility", "raw-window-handle-06", "unstable-winit-030"] }
+# (to know whether a key has somebody to go to: Slint says it nowhere else)
+i-slint-core = "=1.19.1"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

@@ -29,7 +29,7 @@ pub struct Removal {
 fn told(e: Error) -> String {
     log::warn!("removing a machine: {e}");
     match e {
-        Error::NotAllowed => "The token lacks a right. On the Connections page copy the command and run it on this server again.".into(),
+        Error::NotAllowed => "The token lacks a right. Copy the command under Settings > Connections and run it on this host again.".into(),
         Error::Refused(why) => format!("Proxmox refused: {}", why.trim()),
         _ => e.for_people().into(),
     }
@@ -130,7 +130,7 @@ pub async fn clean_up(client: &Client, unifi: Option<&Unifi>, name: &str, mac: &
             client.delete(&c.node, c.vmid).await.map_err(told)?;
             log::info!("deleted unfinished machine {} on {}", c.vmid, c.node);
         }
-        [c] => return Err(format!("The machine is called {} by now, so it stays. Delete it on its page under Machines.", c.name)),
+        [c] => return Err(format!("The machine is called {} by now, so it stays. Delete it on its tab Manage.", c.name)),
         _ => return Err("More than one machine has this MAC address, so nothing was deleted.".into()),
     }
     if there.is_empty() {

@@ -4,6 +4,7 @@ pub mod core {
     pub mod accounts;
     pub mod appearance;
     pub mod apps;
+    pub mod backups;
     pub mod copies;
     pub mod create;
     pub mod hardware;
@@ -20,7 +21,11 @@ pub mod core {
     pub mod rights;
     pub mod settings;
     pub mod ssh;
+    pub mod board;
+    pub mod fleet;
+    pub mod storage;
     pub mod starter;
+    pub mod table;
     pub mod ubuntu;
     pub mod update;
     pub mod watch;
@@ -30,6 +35,7 @@ pub mod core {
 }
 
 pub mod net {
+    pub mod backups;
     pub mod copies;
     pub mod create;
     pub mod hardware;

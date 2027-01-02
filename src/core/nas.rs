@@ -125,7 +125,9 @@ pub struct Reading {
     pub health: super::health::Health,
     /// The datasets of which it keeps an older version each night, without a backup, and for how
     /// many days.
-    pub nights: Vec<(String, u32)>,
+    pub nights: Vec<super::health::Night>,
+    /// When a task of TrueNAS took the last snapshot of each dataset, in seconds.
+    pub taken: std::collections::BTreeMap<String, i64>,
 }
 
 /// What a new dataset is for: its rights and how it tells names apart (share_type of TrueNAS).
@@ -581,12 +583,13 @@ impl Change {
 
 /// Made-up NAS for `--demo` and for pictures.
 pub fn demo() -> Reading {
-    let d = |name: &str, gb: u64| Dataset { id: format!("tank/{name}"), path: format!("/mnt/tank/{name}"), used: gb << 30, older: if name == "photos" { 38 << 30 } else { 0 }, locked: false, read_only: false };
+    let d = |name: &str, gb: u64| Dataset { id: format!("tank/{name}"), path: format!("/mnt/tank/{name}"), used: gb << 30, older: if name == "photos" { 38 << 30 } else { 31 << 30 }, locked: false, read_only: false };
     let smb = |id, name: &str, purpose: &str| Smb { id, name: name.into(), path: format!("/mnt/tank/{name}"), purpose: purpose.into(), enabled: true };
     let nfs = |id, name: &str| Nfs { id, path: format!("/mnt/tank/{name}"), enabled: true, ro: true, networks: vec!["192.168.1.0/24".into()], mapall_user: Some("media".into()), mapall_group: Some("media".into()), ..Default::default() };
     Reading {
         version: "25.10".into(),
         nights: vec![],
+        taken: [("tank/archive".to_string(), chrono::Utc::now().timestamp() - 3600)].into(),
         copies: vec![],
         datasets: vec![d("apps", 32), d("archive", 1434), d("audio", 86), d("photos", 640), d("videos", 2150)],
         smb: vec![smb(1, "videos", TOGETHER), smb(2, "photos", ALONE)],
