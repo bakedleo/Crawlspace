@@ -83,10 +83,6 @@ async fn stop(client: Arc<Client>, host: Option<String>, r: &Running) -> Result<
 }
 
 impl App {
-    pub(super) fn on_backups(&self) -> bool {
-        self.main.as_ref().is_some_and(|w| matches!(w.get_page(), 12 | 20))
-    }
-
     /// Something of it can be seen.
     fn sees_backups(&self) -> bool {
         let Some(w) = self.main.as_ref().filter(|w| w.window().is_visible()) else { return false };
@@ -98,12 +94,6 @@ impl App {
         self.look_for_left();
         self.show_sheets();
         self.backups_tick();
-    }
-
-    /// Something runs, as far as known: the menu says so.
-    pub(super) fn backups_run(&self) -> bool {
-        // (by what the page shows: two connections to one cluster both know a backup)
-        !self.backup_runs().is_empty()
     }
 
     /// Everything is asked again at the next tick.

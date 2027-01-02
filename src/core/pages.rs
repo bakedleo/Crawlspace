@@ -63,7 +63,7 @@ fn disk_name(h: &Hardware, slot: &str) -> String {
 
 /// `message`: what is wrong with the processors that were typed. `can_pin`: the server lets the
 /// app set them.
-pub fn hardware(look: &Look, node: &str, vmid: u32, wish: &Wish, memory_used: Option<u64>, drive: Option<&Space>, can_pin: bool, busy: Option<&str>) -> Sheet {
+pub fn hardware(look: &Look, node: &str, wish: &Wish, memory_used: Option<u64>, drive: Option<&Space>, can_pin: bool, busy: Option<&str>) -> Sheet {
     let h = &look.hardware;
     let working = busy.is_some();
     let cpus = cpu_choices(h.cpus, look.host_cpus);
@@ -337,7 +337,7 @@ mod tests {
         let l = look();
         let w = Wish::of(&l.hardware);
         let all = [
-            hardware(&l, "attic", 101, &w, Some(5 << 30), None, true, None),
+            hardware(&l, "attic", &w, Some(5 << 30), None, true, None),
             disk(&l, "scsi0", (0, 0), true, None),
             number(&l, 101, "110", Some(true), None),
             move_to(&l, "attic", (0, 0), None),
@@ -367,13 +367,13 @@ mod tests {
         let l = look();
         let same = Wish::of(&l.hardware);
         let at = |w: &Wish| {
-            let s = hardware(&l, "attic", 101, w, None, None, true, None);
+            let s = hardware(&l, "attic", w, None, None, true, None);
             (s.save, s.also, s.save_ready)
         };
         assert_eq!(at(&same), ("Save".into(), String::new(), false));
         assert_eq!(at(&Wish { onboot: false, ..same.clone() }), ("Save".into(), String::new(), true));
         assert_eq!(at(&Wish { cpus: 6, ..same.clone() }), ("Save and Restart".into(), "Save".into(), true));
-        let s = hardware(&l, "attic", 101, &same, None, None, true, None);
+        let s = hardware(&l, "attic", &same, None, None, true, None);
         assert_eq!((line(&s, "cpus").choice, line(&s, "memory").choices[line(&s, "memory").choice].as_str()), (3, "8 GB"));
         assert_eq!(size_choices(60 << 30), [60, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 2048, 4096, 8192, 16384]);
         assert_eq!(number(&l, 101, "110", Some(false), None).save_ready, false);

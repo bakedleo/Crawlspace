@@ -61,18 +61,6 @@ pub fn wire(w: &MainWindow) {
     g.on_install(|| click(Click::InstallUpdate));
 }
 
-impl State {
-    /// For the settings: what is known of a new version, and whether there is one.
-    pub fn line(&self) -> (String, bool) {
-        let text = match (self.checking, self.available.is_some()) {
-            (true, false) => "Checking…",
-            _ if self.status.is_empty() => "Not checked yet",
-            _ => &self.status,
-        };
-        (text.into(), self.available.is_some())
-    }
-}
-
 impl App {
     /// Something is being done on a server.
     fn is_working(&self) -> bool {

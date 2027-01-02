@@ -457,6 +457,7 @@ impl App {
             there: &there,
             can_open: r.smb_of(d).is_some(),
             busy: self.nas.is_busy(),
+            together: places.get(self.sheets.place.min(places.len().saturating_sub(1))).and_then(|p| self.together(nas, &p.nas)),
             working,
             before: self.settings.version_days(),
             ending: self.sheets.ending.filter(|_| copy.is_some()),

@@ -55,17 +55,6 @@ pub fn set_widget_accent(w: &slint::Window, c: u32) {
     slint::private_unstable_api::re_exports::WindowInner::from_pub(w).context().set_accent_color(rgb(c));
 }
 
-/// For the check box of a heading: there is something below it, and all of it is picked.
-pub fn all_picked(mut each: impl Iterator<Item = bool>) -> bool {
-    each.next().is_some_and(|first| first && each.all(|p| p))
-}
-
-/// Whether the user looks for this, by any part of its name.
-pub fn is_found(find: &str, names: &[&str]) -> bool {
-    let find = find.trim().to_lowercase();
-    find.is_empty() || names.iter().any(|n| n.to_lowercase().contains(&find))
-}
-
 /// The same list as before when nothing in it is another, as a list inside a row is compared by
 /// where it is.
 fn still<T: Clone + PartialEq + 'static>(was: &ModelRc<T>, new: ModelRc<T>) -> ModelRc<T> {

@@ -663,7 +663,7 @@ impl App {
                         let wish = s.wish.clone().unwrap_or_else(|| Wish::of(&look.hardware));
                         let can = self.demo || self.affinity.get(&who.0) == Some(&true);
                         let used = self.machine_of(who).and_then(|m| m.used).map(|u| u.1);
-                        pages::hardware(look, &node, who.1, &wish, used, self.drive_of(who).as_ref(), can, busy(who))
+                        pages::hardware(look, &node, &wish, used, self.drive_of(who).as_ref(), can, busy(who))
                     }
                     At::Disk(_, slot) => pages::disk(look, slot, s.to, self.server_of(who).is_some(), busy(who)),
                     At::Number(_) => pages::number(look, who.1, &s.typed, s.free, busy(who)),
@@ -1934,11 +1934,6 @@ impl App {
             },
         }
         self.show_sheets();
-    }
-
-    /// The warnings that count, as they were told.
-    pub fn told_items(&self) -> Vec<Item> {
-        self.items().into_iter().filter(|i| i.state == Is::Bad && (self.demo || self.settings.warned.contains(&i.key)) && !self.is_dismissed(&i.key)).collect()
     }
 
     pub fn is_dismissed(&self, key: &str) -> bool {

@@ -24,10 +24,6 @@ pub struct One {
 }
 
 impl One {
-    pub fn problem(&self) -> &str {
-        &self.problem
-    }
-
     pub fn is_reading(&self) -> bool {
         self.busy
     }

@@ -321,6 +321,8 @@ pub struct Kept<'a> {
     pub there: &'a [String],
     pub can_open: bool,
     pub busy: bool,
+    /// The host that the picked TrueNAS and this one both run on.
+    pub together: Option<String>,
     /// The copy is stopped or started now, in words.
     pub working: Option<&'a str>,
     /// How many days those stay that Crawlspace took before a change.
@@ -384,7 +386,7 @@ pub fn kept(k: &Kept) -> Vec<Line> {
     if k.wish == Keep::Backup && k.now != Keep::Backup {
         let none = k.places.is_empty();
         let room = k.places.get(k.place).filter(|p| p.into.is_none()).and_then(|p| no_room(k.used, p.free));
-        l.push(Line::choice("place", ic::STORAGE, "Back Up To", if none { "Connect a second TrueNAS for this".into() } else { room.clone().unwrap_or_default() }, if none { vec!["No Other TrueNAS".into()] } else { k.places.iter().map(place_text).collect() }, k.place).off(off || none));
+        l.push(Line::choice("place", ic::STORAGE, "Back Up To", if none { "Connect a second TrueNAS for this".into() } else { room.clone().or(k.together.as_ref().map(|h| format!("Both run on {h}, so it does not help when that host is lost"))).unwrap_or_default() }, if none { vec!["No Other TrueNAS".into()] } else { k.places.iter().map(place_text).collect() }, k.place).off(off || none));
         l.push(Line::row("start", ic::SYNC, "Start the Backup", "").act("Start").first().other("Cancel").off(off || none || room.is_some()));
         if room.is_some() {
             l.iter_mut().filter(|l| l.key == "place").for_each(|l| l.bad = true);
@@ -537,7 +539,7 @@ mod tests {
 
     fn kept_of<'a>(c: Option<(&'a str, &'a Copy)>, ending: Option<End>) -> Kept<'a> {
         let now = if c.is_some() { Keep::Backup } else { Keep::Off };
-        Kept { nas: "nas-main.lan", used: 1 << 30, older: 0, now, wish: now, places: &[], place: 0, copy: c, hour: 2, days: 30, own: None, versions: Some(&[]), there: &[], can_open: true, busy: false, working: None, before: 30, ending }
+        Kept { nas: "nas-main.lan", used: 1 << 30, older: 0, now, wish: now, places: &[], place: 0, copy: c, hour: 2, days: 30, own: None, versions: Some(&[]), there: &[], can_open: true, busy: false, together: None, working: None, before: 30, ending }
     }
 
     fn words(l: &[Line], key: &str) -> Vec<String> {
