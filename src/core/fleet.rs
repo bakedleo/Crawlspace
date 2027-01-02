@@ -46,7 +46,7 @@ pub struct Own {
 /// By "whole/number", or "own/number" for a server of the user's own list.
 pub type All<'a> = &'a dyn Fn(&str) -> Known;
 
-const MACHINE_COLS: [Col; 7] = [col("Name", 0), col("System", 118).wide(), col("Processor", 64).wide(), col("Memory", 88), col("Disk", 88).wide(), col("State", 104), col("", 104).right()];
+const MACHINE_COLS: [Col; 7] = [col("Name", 0), col("System", 118).wide(), col("Processor", 64).wide(), col("Memory", 88), col("Disk", 98).wide(), col("State", 92), col("", 98).right()];
 
 pub const MACHINES: &str = "machines";
 pub const APPS: &str = "apps";
@@ -228,10 +228,12 @@ impl One<'_> {
         let mut all = vec![tab(SUMMARY, 0, None)];
         if self.known.ubuntu {
             if let Some(apps) = self.report.and_then(|r| r.apps.as_ref()) {
-                all.push(tab(ITS_APPS, apps.len(), apps.iter().any(|a| app_state(a).0 == BAD).then_some(BAD)));
+                let bad = apps.iter().filter(|a| app_state(a).0 == BAD).count();
+                all.push(tab(ITS_APPS, if bad > 0 { bad } else { apps.len() }, (bad > 0).then_some(BAD)));
             }
             if let Some(r) = self.report {
-                all.push(tab(MOUNTS, r.mounts.len(), r.mounts.iter().any(|m| m.state != MountState::Mounted && !m.by_hand).then_some(BAD)));
+                let bad = r.mounts.iter().filter(|m| m.state != MountState::Mounted && !m.by_hand).count();
+                all.push(tab(MOUNTS, if bad > 0 { bad } else { r.mounts.len() }, (bad > 0).then_some(BAD)));
             }
             all.push(tab(ITS_UPDATES, self.known.updates as usize, (self.known.updates > 0).then_some(LOOK)));
         }
@@ -483,7 +485,7 @@ pub fn mounts(r: &Report, had: &[(String, String, String)], busy: bool, stuck: b
                 vec![cell(text(&m.target)).icon(ic::SHARE), dim(text(&m.source)), dim(format!("{}, {}", if m.kind == "cifs" { "SMB" } else { "NFS" }, if m.read_only { "read only" } else { "read and change" })).by(m.read_only as u8 as f64), state(dot, word), buttons(first.into_iter().chain(force).chain([btn("Change").off(busy), gone]))],
             )
         });
-        l.push(plain("mounts", vec![col("Folder", 150), col("From", 0), col("Access", 130).wide(), col("State", 100), col("", 220).right()], rows.collect()));
+        l.push(plain("mounts", vec![col("Folder", 120), col("From", 0), col("Access", 142).wide(), col("State", 92), col("", 206).right()], rows.collect()));
     }
     if !had.is_empty() {
         section(&mut l, "Mounted Before", "");
@@ -520,7 +522,7 @@ pub fn its_updates(u: &Updating) -> Vec<Line> {
     };
     let main = if r.updates > Some(0) { Some(btn("Update Now").first().off(busy)) } else if r.restart { Some(btn("Restart").first().ask(format!("Restart {}?", u.name), "Restart").off(busy)) } else { None };
     rows.push(pair("updates", "Updates", updates_text(r), [btn("Check Now").off(busy)].into_iter().chain(main)));
-    rows.push(pair("checked", "Last Checked", if r.stale { format!("{}. The package lists could not be fetched, so there may be more", u.checked) } else { u.checked.clone() }, None));
+    rows.push(pair("checked", "Last Checked", if r.stale { format!("{}. The package lists could not be fetched, so there may be more", upper(&u.checked)) } else { upper(&u.checked) }, None));
     if let Some((on, at)) = &u.weekly {
         let mut w = pair("each week", "Each Week", at.as_str(), None);
         w.cells[2] = Cell { switch: Some(*on), ..Default::default() };

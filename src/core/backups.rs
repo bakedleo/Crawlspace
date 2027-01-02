@@ -1,6 +1,7 @@
 //! The page with all backups: the copies of datasets and those of machines, what runs now and how
 //! far it is. What a running backup of Proxmox says in its log is read here, too.
 
+use super::watch::{Item, Place, State as Is};
 use super::copies::{Copy, Went};
 use super::hardware::Backup;
 use super::machines::{size, Machine};
@@ -307,7 +308,7 @@ pub const SETS: &str = "backups of datasets";
 pub const MACHINES: &str = "backups of machines";
 
 fn cols(name: &'static str) -> Vec<Col> {
-    vec![col(name, 0), col("Back Up To", 100).wide(), if name == "Dataset" { col("Last Snapshot", 104).wide() } else { col("Size", 70).right().wide() }, col("Last Backup", 104), col("State", 130), col("", 172).right()]
+    vec![col(name, 0), col("Back Up To", 100).wide(), if name == "Dataset" { col("Last Snapshot", 104).wide() } else { col("Size", 70).right().wide() }, col("Last Backup", 104), col("State", 130), col("", 142).right()]
 }
 
 fn dataset(p: &Page, address: &str, on: &str, c: &Copy, set: Option<&Set>) -> Row {
@@ -458,11 +459,26 @@ pub fn machines(p: &Page, bulk: Vec<Btn>, v: &mut View) -> Vec<Line> {
     l
 }
 
-/// How many have a problem: of the datasets, and of the machines.
-pub fn problems(p: &Page) -> (usize, usize) {
-    let sets = p.copies.iter().filter(|(_, _, c)| c.task.as_ref().is_some_and(|t| t.went == Went::Bad)).count();
-    let vms = p.hosts.iter().filter_map(|h| Some((h, h.board?.ok()?))).flat_map(|(h, b)| h.machines.iter().map(move |m| machine(p, h.id, b, m))).filter(|r| r.chips.contains(&"Problems")).count();
-    (sets, vms)
+/// The backups of machines that failed or are old, to watch like all other problems.
+pub fn watch(p: &Page) -> Vec<Item> {
+    let mut all = vec![];
+    for h in p.hosts {
+        let Some(Ok(b)) = h.board else { continue };
+        for m in h.machines {
+            let r = machine(p, h.id, b, m);
+            let bad = r.chips.contains(&"Problems");
+            let (what, title) = match r.cells.iter().find(|c| c.dot.is_some()).map(|c| c.text.as_str()) {
+                Some("Failed") => ("failed", format!("The backup of {} failed", m.name)),
+                Some(old) if bad => ("old", format!("The backup of {} is {old}", m.name)),
+                _ => ("old", String::new()),
+            };
+            let text = b.ended.get(&m.vmid).and_then(|e| e.why.clone()).filter(|_| what == "failed").unwrap_or_else(|| "No newer one ran since then.".into());
+            let key = format!("{}/{}", h.id, m.vmid);
+            let state = if bad { Is::Bad } else if b.plan(m.vmid).is_some() || b.last.contains_key(&m.vmid) { Is::Fine } else { continue };
+            all.push(Item { key: format!("backup {key}"), state, title, on: h.name.into(), text, place: Place::Backup(key), action: "", marks: super::watch::mark(what) });
+        }
+    }
+    all
 }
 
 /// What runs now, for Overview and Activity. Each row: what it is, how far, when it began, Stop.
@@ -639,7 +655,7 @@ mod tests {
         let list = |p: &Page| machines(p, vec![], &mut View::default());
         let l = with(&b, vms, &[], &[], &[], &[], list);
         assert_eq!((find(&l, "vm attic/102").cells[4].text.as_str(), acts(find(&l, "vm attic/102"))), ("Failed", vec!["Try Again"]));
-        assert_eq!(with(&b, vms, &[], &[], &[], &[], problems), (0, 1));
+        assert_eq!(with(&b, vms, &[], &[], &[], &[], |p| watch(p).iter().filter(|i| i.state == Is::Bad).count()), 1);
         let stopped = ["x".to_string()];
         let l = with(&b, vms, &[], &[], &[], &stopped, list);
         assert_eq!(find(&l, "vm attic/102").cells[4].text, "Stopped");

@@ -583,7 +583,7 @@ impl Change {
 
 /// Made-up NAS for `--demo` and for pictures.
 pub fn demo() -> Reading {
-    let d = |name: &str, gb: u64| Dataset { id: format!("tank/{name}"), path: format!("/mnt/tank/{name}"), used: gb << 30, older: if name == "photos" { 38 << 30 } else { 0 }, locked: false, read_only: false };
+    let d = |name: &str, gb: u64| Dataset { id: format!("tank/{name}"), path: format!("/mnt/tank/{name}"), used: gb << 30, older: if name == "photos" { 38 << 30 } else { 31 << 30 }, locked: false, read_only: false };
     let smb = |id, name: &str, purpose: &str| Smb { id, name: name.into(), path: format!("/mnt/tank/{name}"), purpose: purpose.into(), enabled: true };
     let nfs = |id, name: &str| Nfs { id, path: format!("/mnt/tank/{name}"), enabled: true, ro: true, networks: vec!["192.168.1.0/24".into()], mapall_user: Some("media".into()), mapall_group: Some("media".into()), ..Default::default() };
     Reading {

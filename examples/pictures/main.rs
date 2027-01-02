@@ -77,39 +77,88 @@ fn run(ms: u64) {
     }
 }
 
+/// One click, as written in pages.txt.
 enum Do {
     /// A page of the menu.
     Page(i32),
     /// A click on the first row whose key begins so.
-    Open(&'static str),
-    /// A button in a row.
-    Press(&'static str, &'static str),
+    Open(String),
+    /// A button in a row: the row's key, the button.
+    Press(String, String),
     /// A button beside the title.
-    Top(&'static str),
+    Top(String),
     /// A tab by its title, also of a dataset.
-    Tab(&'static str),
-    Choose(&'static str, usize),
-    Switch(&'static str, bool),
-    Type(&'static str, &'static str),
+    Tab(String),
+    Choose(String, i32),
+    Switch(String, bool),
+    Type(String, String),
     /// The check box of the first row whose key begins so.
-    Check(&'static str),
+    Check(String),
     /// A button in the bar above a list.
-    Bulk(&'static str),
+    Bulk(String),
     /// A choice in that bar.
     BulkPick(i32, i32),
-    Chip(&'static str),
-    Sort(&'static str),
+    Chip(String),
+    Sort(String),
     Group,
-    Find(&'static str),
+    Find(String),
     Save,
     Back,
     Wait(u64),
     /// This text is somewhere on the page that is open.
-    See(&'static str),
+    See(String),
     /// It is not.
-    Not(&'static str),
-    /// Anything else that the window can do.
-    With(fn(&MainWindow)),
+    Not(String),
+}
+
+impl Do {
+    /// "Press a key : the button".
+    fn from(t: &str) -> Do {
+        let (word, rest) = t.split_once(' ').unwrap_or((t, ""));
+        let (a, b) = rest.split_once(" : ").unwrap_or((rest, ""));
+        let (one, two) = (|| a.to_string(), || b.to_string());
+        let number = |t: &str| t.parse().unwrap_or_else(|_| panic!("{t} is not a number"));
+        match word {
+            "Page" => Page(number(a)),
+            "Open" => Open(one()),
+            "Press" => Press(one(), two()),
+            "Top" => Top(one()),
+            "Tab" => Tab(one()),
+            "Choose" => Choose(one(), number(b)),
+            "Switch" => Switch(one(), b == "on"),
+            "Type" => Type(one(), two()),
+            "Check" => Check(one()),
+            "Bulk" => Bulk(one()),
+            "BulkPick" => BulkPick(number(a), number(b)),
+            "Chip" => Chip(one()),
+            "Sort" => Sort(one()),
+            "Group" => Group,
+            "Find" => Find(one()),
+            "Save" => Save,
+            "Back" => Back,
+            "Wait" => Wait(number(a) as u64),
+            "See" => See(one()),
+            "Not" => Not(one()),
+            _ => panic!("pages.txt: what is {t}?"),
+        }
+    }
+}
+
+/// Each line of pages.txt: the name, its size when it is another, and the clicks from a fresh demo.
+fn pages() -> Vec<(String, (u32, u32), Vec<Do>)> {
+    let text = match std::env::var("CRAWLSPACE_PAGES") {
+        Ok(p) => std::fs::read_to_string(p).unwrap(),
+        Err(_) => include_str!("pages.txt").to_string(),
+    };
+    let lines = text.lines().map(|l| l.trim()).filter(|l| !l.is_empty() && !l.starts_with('#'));
+    lines
+        .map(|l| {
+            let mut parts = l.split(" | ");
+            let head: Vec<&str> = parts.next().unwrap().split(' ').collect();
+            let size = head.get(1).and_then(|s| s.split_once('x')).map_or((1120, 760), |(w, h)| (w.parse().unwrap(), h.parse().unwrap()));
+            (head[0].to_string(), size, parts.map(Do::from).collect())
+        })
+        .collect()
 }
 use Do::*;
 
@@ -146,6 +195,22 @@ fn text(w: &MainWindow) -> String {
     out.join("\n")
 }
 
+/// What can be clicked on it, to write the steps of pages.rs.
+fn keys(w: &MainWindow) -> String {
+    let (p, l) = lines(w);
+    let names = |b: &ModelRc<Btn>| all(b).iter().map(|b| format!("{}{}", b.text, if b.off { " (off)" } else { "" })).collect::<Vec<_>>().join(" | ");
+    let mut out = vec![format!("{} [{}] tabs {:?} save {} {}", p.title, names(&p.buttons), all(&p.tabs).iter().map(|t| t.title.to_string()).collect::<Vec<_>>(), p.save, p.note)];
+    for l in l {
+        out.push(format!("  {} {:?} {} = {} / {} [{} {} {}] {}", l.show, l.key, l.title, l.text, l.sub, l.action, l.other, names(&l.buttons), l.question));
+        out.extend(all(&l.choices).iter().map(|c| format!("      choice {c}")).take(4));
+        for r in all(&l.table.rows) {
+            let cells: Vec<String> = all(&r.cells).iter().map(|c| format!("{}{}", c.text, names(&c.buttons))).collect();
+            out.push(format!("      {:?} {}{}", r.key, cells.join(", "), if r.opens { " >" } else { "" }));
+        }
+    }
+    out.join("\n")
+}
+
 /// The key of the list, and that of the row.
 fn row(w: &MainWindow, begins: &str) -> Option<(String, TableRow)> {
     lines(w).1.iter().find_map(|l| Some((l.title.to_string(), all(&l.table.rows).into_iter().find(|r| r.key.starts_with(begins))?)))
@@ -157,27 +222,27 @@ fn click(w: &MainWindow, d: &Do) -> Result<(), String> {
     match d {
         Page(p) => w.invoke_visit(*p),
         Open(key) => {
-            let tile = || lines(w).1.iter().flat_map(|l| all(&l.tiles)).find(|t| t.key.starts_with(key)).map(|t| t.key);
-            let line = || lines(w).1.iter().find(|l| l.key.starts_with(key) && l.opens).map(|l| l.key.clone());
+            let tile = || lines(w).1.iter().flat_map(|l| all(&l.tiles)).find(|t| t.key.starts_with(key.as_str())).map(|t| t.key);
+            let line = || lines(w).1.iter().find(|l| l.key.starts_with(key.as_str()) && l.opens).map(|l| l.key.clone());
             match row(w, key).filter(|r| r.1.opens).map(|r| r.1.key).or_else(tile).or_else(line) {
                 Some(k) => g.invoke_opened(k),
                 None => return missing(key),
             }
         }
         Press(key, word) => {
-            let has = |r: &TableRow| all(&r.cells).iter().any(|c| all(&c.buttons).iter().any(|b| b.text == *word && !b.off));
-            let in_row = lines(w).1.iter().flat_map(|l| all(&l.table.rows)).find(|r| r.key.starts_with(key) && has(r)).map(|r| r.key);
-            let line = || lines(w).1.iter().find(|l| l.key.starts_with(key) && !l.off && (l.action == *word || l.other == *word || l.show == 13 || all(&l.buttons).iter().any(|b| b.text == *word && !b.off))).map(|l| l.key.clone());
+            let has = |r: &TableRow| all(&r.cells).iter().any(|c| all(&c.buttons).iter().any(|b| b.text == word.as_str() && !b.off));
+            let in_row = lines(w).1.iter().flat_map(|l| all(&l.table.rows)).find(|r| r.key.starts_with(key.as_str()) && has(r)).map(|r| r.key);
+            let line = || lines(w).1.iter().find(|l| l.key.starts_with(key.as_str()) && !l.off && (l.action == word.as_str() || l.other == word.as_str() || l.show == 13 || all(&l.buttons).iter().any(|b| b.text == word.as_str() && !b.off))).map(|l| l.key.clone());
             match in_row.or_else(line) {
-                Some(k) => g.invoke_act(k, (*word).into()),
+                Some(k) => g.invoke_act(k, word.as_str().into()),
                 None => return missing(&format!("{word} of {key}")),
             }
         }
         Top(word) => {
-            if !all(&lines(w).0.buttons).iter().any(|b| b.text == *word && !b.off) {
+            if !all(&lines(w).0.buttons).iter().any(|b| b.text == word.as_str() && !b.off) {
                 return missing(word);
             }
-            g.invoke_button((*word).into());
+            g.invoke_button(word.as_str().into());
         }
         Tab(t) => {
             let s = w.global::<Shares>();
@@ -186,33 +251,33 @@ fn click(w: &MainWindow, d: &Do) -> Result<(), String> {
                 s.invoke_tabbed(i as i32);
             } else {
                 let tabs = all(&lines(w).0.tabs);
-                match tabs.iter().position(|x| x.title == *t) {
+                match tabs.iter().position(|x| x.title == t.as_str()) {
                     Some(i) => g.invoke_tabbed(i as i32),
                     None => return missing(t),
                 }
             }
         }
-        Choose(key, i) => g.invoke_picked((*key).into(), *i as i32),
+        Choose(key, i) => g.invoke_picked(key.as_str().into(), *i),
         Switch(key, on) => match row(w, key) {
             Some((_, r)) => g.invoke_switched(r.key, *on),
-            None => g.invoke_switched((*key).into(), *on),
+            None => g.invoke_switched(key.as_str().into(), *on),
         },
-        Type(key, t) => g.invoke_typed((*key).into(), (*t).into()),
+        Type(key, t) => g.invoke_typed(key.as_str().into(), t.as_str().into()),
         Check(key) => match row(w, key).filter(|r| r.1.picks) {
             Some((list, r)) => g.invoke_check_row(list.into(), r.key, !r.picked),
             None => return missing(&format!("The check box of {key}")),
         },
-        Bulk(word) => match lines(w).1.iter().find(|l| l.show == 11 && all(&l.buttons).iter().any(|b| b.text == *word && !b.off)) {
-            Some(l) => g.invoke_bulk(l.text.clone(), (*word).into()),
+        Bulk(word) => match lines(w).1.iter().find(|l| l.show == 11 && all(&l.buttons).iter().any(|b| b.text == word.as_str() && !b.off)) {
+            Some(l) => g.invoke_bulk(l.text.clone(), word.as_str().into()),
             None => return missing(word),
         },
         BulkPick(which, i) => g.invoke_bulk_pick(Default::default(), *which, *i),
         Chip(t) => match lines(w).1.iter().find(|l| l.show == 10) {
-            Some(l) => g.invoke_chip(l.sub.clone(), (*t).into()),
+            Some(l) => g.invoke_chip(l.sub.clone(), t.as_str().into()),
             None => return missing(t),
         },
         Sort(t) => match lines(w).1.iter().find(|l| l.show == 9 && !l.title.is_empty()) {
-            Some(l) => g.invoke_sort(l.title.clone(), (*t).into()),
+            Some(l) => g.invoke_sort(l.title.clone(), t.as_str().into()),
             None => return missing(t),
         },
         Group => match lines(w).1.iter().find(|l| l.show == 10) {
@@ -220,23 +285,22 @@ fn click(w: &MainWindow, d: &Do) -> Result<(), String> {
             None => return missing("Group"),
         },
         Find(t) => {
-            g.set_find((*t).into());
+            g.set_find(t.as_str().into());
             g.invoke_searched();
         }
         Save => g.invoke_save(true),
         Back => w.invoke_press_back(),
         Wait(ms) => run(*ms),
         See(t) => {
-            if !text(w).contains(t) {
+            if !text(w).contains(t.as_str()) {
                 return missing(t);
             }
         }
         Not(t) => {
-            if text(w).contains(t) {
+            if text(w).contains(t.as_str()) {
                 return Err(format!("{t} is on the page:\n{}", text(w)));
             }
         }
-        With(f) => f(w),
     }
     run(200);
     Ok(())
@@ -266,11 +330,6 @@ fn draw(file: &Path, (w, h): (u32, u32), scale: f32) {
     write_png(file, pw, ph, &px);
 }
 
-const BIG: (u32, u32) = (1040, 760);
-const SMALL: (u32, u32) = (780, 520);
-
-include!("pages.rs");
-
 fn main() {
     slint::platform::set_platform(Box::new(Paper)).unwrap();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -280,7 +339,8 @@ fn main() {
     let only = std::env::var("CRAWLSPACE_ONLY").ok();
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let (mut bad, mut seen) = (vec![], 0);
-    for dark in [false, true] {
+    let light = std::env::var("CRAWLSPACE_LIGHT").is_ok();
+    for dark in [false, true].into_iter().filter(|d| !d || !light) {
         for (name, size, steps) in pages() {
             if only.as_ref().is_some_and(|o| !o.split(',').any(|o| name.contains(o))) {
                 continue;
@@ -288,9 +348,12 @@ fn main() {
             app::theme::DARK.with(|d| d.set(dark));
             ui::stop();
             ui::start(true, true, rt.handle().clone());
-            run(400);
+            run(4000);
             let w = ui::main_window().and_then(|w| w.upgrade()).expect("the main window");
             let failed = steps.iter().enumerate().find_map(|(i, d)| click(&w, d).err().map(|why| format!("{name}, step {}: {why}", i + 1)));
+            if std::env::var("CRAWLSPACE_SAY").is_ok() && !dark {
+                println!("== {name}\n{}", keys(&w));
+            }
             draw(&dir.join(format!("{name}-{}.png", if dark { "dark" } else { "light" })), size, scale);
             seen += 1;
             if let Some(why) = failed.filter(|_| !dark) {

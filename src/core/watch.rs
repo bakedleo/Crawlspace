@@ -76,6 +76,8 @@ pub enum Place {
     Machine(String),
     /// A copy on a TrueNAS, by its key.
     Copy(String),
+    /// The backup of a machine, as "connection/number".
+    Backup(String),
     /// The page of an app: its machine, whether it is a container, and its id.
     App(String, bool, String),
     Connections,

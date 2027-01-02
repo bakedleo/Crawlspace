@@ -229,9 +229,9 @@ impl Snapshot {
 
     pub fn stays(&self) -> &'static str {
         match &self.name {
-            n if n.starts_with("crawlspace-release-") => "Goes after 30 days",
-            n if n.starts_with("crawlspace-") => "Goes after 7 days",
-            _ => "Stays until you delete it",
+            n if n.starts_with("crawlspace-release-") => "30 days",
+            n if n.starts_with("crawlspace-") => "7 days",
+            _ => "Until you delete it",
         }
     }
 }

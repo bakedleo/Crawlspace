@@ -191,6 +191,7 @@ pub fn start(demo: bool, show_main: bool, rt: tokio::runtime::Handle) {
     let first = app.hosts.is_empty();
     APP.with(|a| *a.borrow_mut() = Some(app));
     push(Cmd::Tick);
+    APP.with(|a| a.borrow().as_ref().unwrap().ticks.start(slint::TimerMode::Repeated, Duration::from_secs(2), || push(Cmd::Tick)));
     if show_main || first || demo {
         push(Cmd::Click(Click::OpenMain(if first { 2 } else { 10 })));
     }
@@ -226,6 +227,8 @@ impl Drop for Run {
 
 struct App {
     demo: bool,
+    /// Every two seconds: looks whether it is time for something.
+    ticks: slint::Timer,
     rt: tokio::runtime::Handle,
     file: PathBuf,
     settings: Settings,
@@ -369,6 +372,7 @@ impl App {
             editing: String::new(),
             copied: None,
             styled: Cell::new(true),
+            ticks: Default::default(),
         };
         app.sheets.history = if demo { crawlspace::core::history::demo(chrono::Utc::now().timestamp()) } else { crawlspace::core::history::History::load(&sys::config_dir().join("history.json")) };
         if !demo {
@@ -1632,9 +1636,9 @@ impl App {
                     w.set_ip(ip.map(|i| i.to_string()).unwrap_or_default().into());
                     w.set_ip_bad(ip.is_none());
                     let note = match (ip, unifi) {
-                        (Some(_), Some(Ok(()))) => "A suggestion: it is free in UniFi, and nothing answers there.".to_string(),
-                        (Some(_), Some(Err(why))) => format!("A suggestion, but without a look into UniFi. {why}"),
-                        (Some(_), None) => "A suggestion: DNS has no name for it and nothing answers there. A reservation without a name can't be seen.".into(),
+                        (Some(_), Some(Ok(()))) => "Free in UniFi, and nothing answers there".to_string(),
+                        (Some(_), Some(Err(why))) => format!("Not compared with UniFi. {why}"),
+                        (Some(_), None) => "No DNS name and no answer there. Reserve it in your router for the MAC address".into(),
                         (None, _) => "No free address was found in the range of this host. Type one, or change where the range starts under Settings > New Machines.".into(),
                     };
                     w.set_ip_note(note.into());
@@ -1777,7 +1781,7 @@ impl App {
                     0 | 10 | 16 => {
                         self.look_certificates(false);
                         self.open_servers();
-                        if page == 16 {
+                        if page != 0 {
                             self.look_at_images(false);
                             self.ask_nodes(false);
                         }

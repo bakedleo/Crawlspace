@@ -33,7 +33,7 @@ fn icon_of(i: &Item) -> &'static str {
         "space" if i.action.is_empty() => ic::STORAGE,
         "space" => ic::DESKTOP,
         "share" => ic::SHARE,
-        "copy" => ic::SHIELD,
+        "copy" | "backup" => ic::SHIELD,
         "app" => ic::APPS,
         "host" => ic::SERVER,
         _ => ic::WARNING,
@@ -463,7 +463,7 @@ pub fn kept(k: &Kept) -> Vec<Line> {
     if look.snapshots.is_empty() {
         l.push(Line::row("no snapshot", ic::CAMERA, "No Snapshots", ""));
     } else {
-        l.push(plain("snapshots", vec![col("Name", 0), col("Taken", 130), col("Stays", 190).wide(), col("", 150).right()], look.snapshots.iter().map(|s| snapshot(s, busy)).collect()));
+        l.push(plain("snapshots", vec![col("Name", 0), col("Taken", 130), col("Kept", 130).wide(), col("", 150).right()], look.snapshots.iter().map(|s| snapshot(s, busy)).collect()));
     }
     if !look.backups.is_empty() {
         section(&mut l, "Backups", "");

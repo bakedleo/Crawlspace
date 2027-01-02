@@ -1,0 +1,50 @@
+# A picture on each line: its name (and its size), then the clicks that lead there from a fresh demo.
+# CRAWLSPACE_SAY=1 prints the keys and buttons of every page that is drawn.
+overview | Page 10
+overview-dismissed | Page 10 | Press item drive truenas-2 : Dismiss | Press item drive truenas tank : Dismiss | Press item space truenas-2 : Dismiss
+machines | Page 0
+machines-small 780x520 | Page 0
+machines-picked | Page 0 | Check machine attic/101 | Check machine attic/103
+machine-summary | Page 0 | Open machine attic/101
+machine-apps | Page 0 | Open machine attic/101 | Tab Apps
+machine-shares | Page 0 | Open machine attic/101 | Tab Mounted Shares
+machine-updates | Page 0 | Open machine attic/101 | Tab Updates
+machine-snapshots | Page 0 | Open machine attic/101 | Tab Snapshots and Backup
+machine-hardware | Page 0 | Open machine attic/101 | Tab Hardware
+machine-manage | Page 0 | Open machine attic/101 | Tab Manage
+machine-off | Page 0 | Open machine attic/103
+machine-windows | Page 0 | Open machine attic/104
+host-summary | Page 0 | Open host attic
+host-updates | Page 0 | Open host attic | Tab Updates
+machine-add | Page 0 | Top Add Machine
+server-add | Page 0 | Top Add Server
+old-shares | Page 0 | Top Old Shares
+apps | Page 11
+apps-picked | Page 11 | Check app
+app | Page 11 | Open app
+app-add | Page 11 | Top Add App
+storage | Page 7
+storage-picked | Page 7 | Check dataset truenas.home.arpa/tank/audio | Check dataset truenas.home.arpa/tank/photos
+dataset-access | Page 7 | Open dataset truenas.home.arpa/tank/videos
+dataset-snapshots | Page 7 | Open dataset truenas.home.arpa/tank/videos | Tab Snapshots and Backup
+dataset-backup | Page 7 | Open dataset truenas.home.arpa/tank/archive | Tab Snapshots and Backup
+dataset-manage | Page 7 | Open dataset truenas.home.arpa/tank/videos | Tab Manage
+dataset-add | Page 7 | Top Add Dataset
+storage-pools | Page 19
+storage-people | Page 8
+user | Page 8 | Open user alex
+group | Page 8 | Open group family
+user-add | Page 8 | Press head Users : Add User
+backups | Page 12
+backup | Page 12 | Open copy
+backups-machines | Page 20
+updates | Page 16
+updates-week | Page 16 | Top Update Each Week
+activity | Page 17
+event | Page 17 | Open event
+settings-connections | Page 2
+settings-schedule | Page 18
+settings-new-machines | Page 14
+settings-notifications | Page 15
+settings-crawlspace | Page 3
+search | Page 10 | Find media

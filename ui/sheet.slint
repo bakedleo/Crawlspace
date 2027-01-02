@@ -393,7 +393,7 @@ component TileView inherits Rectangle {
                 Text { text: root.t.title; font-size: 14px; font-weight: 600; color: Look.text; overflow: elide; }
                 Text { text: root.t.sub; font-size: 12px; color: Look.text-dim; overflow: elide; }
             }
-            State { state: root.t.state; text: root.t.state-text; }
+            State { horizontal-stretch: 0; state: root.t.state; text: root.t.state-text; }
         }
         for m in root.t.meters: Bar { m: m; }
     }
@@ -475,6 +475,7 @@ component LineView inherits VerticalLayout {
         text: root.l.sub;
         name: root.l.text;
         confirm <=> self.typed;
+        folds: root.l.key != "delete now";
         done => { Sheets.act(root.l.key, "Delete"); }
         cancel => { Sheets.act(root.l.key, "Cancel"); }
     }

@@ -181,6 +181,7 @@ impl App {
             all.extend(r.space.iter().filter_map(|s| eye::space(Kind::Pool, short(address), s, w)).map(|i| i.at(here())));
             all.extend(r.copies.iter().filter_map(|c| Some(c.watch(short(address), chrono::Local::now().timestamp_millis())?.at(Place::Copy(format!("{address}/{}", c.id))))));
         }
+        all.extend(self.with_backups(crawlspace::core::backups::watch));
         let shown: Vec<&Host> = machines::shown(&self.hosts).collect();
         // (when nothing at all answers, this PC is not at home, or its own network is off)
         let away = shown.len() + self.nas.list.len() > 1 && shown.iter().all(|h| matches!(h.link, Link::Failed(_))) && self.nas.list.values().all(|o| !o.answers());

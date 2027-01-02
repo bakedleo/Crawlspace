@@ -352,7 +352,7 @@ impl App {
         g.set_problems(text(items.len()));
         g.set_apps(of(|p| matches!(p, Spot::App(..))));
         g.set_storage(of(|p| matches!(p, Spot::Nas(_))));
-        let bad = self.with_backups(backups::problems);
+        let bad = self.bad_backups();
         let running = if bad.0 + bad.1 == 0 { self.backup_runs().len() } else { 0 };
         g.set_backups(text(bad.0 + bad.1 + running));
         g.set_backups_bad(bad.0 + bad.1 > 0);
@@ -365,8 +365,15 @@ impl App {
         g.set_tab(group(page).iter().position(|p| p.0 == page).unwrap_or(0) as i32);
     }
 
+    /// Of datasets and of machines.
+    fn bad_backups(&self) -> (usize, usize) {
+        let all = self.open_items();
+        let of = |f: fn(&Spot) -> bool| all.iter().filter(|i| f(&i.place)).count();
+        (of(|p| matches!(p, Spot::Copy(_))), of(|p| matches!(p, Spot::Backup(_))))
+    }
+
     fn tabs_of(&self, page: i32) -> Vec<Tab> {
-        let bad = if matches!(page, 12 | 20) { self.with_backups(backups::problems) } else { (0, 0) };
+        let bad = if matches!(page, 12 | 20) { self.bad_backups() } else { (0, 0) };
         let count = |p: i32| match p {
             12 => bad.0,
             20 => bad.1,

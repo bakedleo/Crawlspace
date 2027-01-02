@@ -739,7 +739,7 @@ impl App {
             }
             Click::CloseNotice => self.notice("", false),
             Click::Warning(key) => {
-                let page = match self.items().iter().find(|i| i.key == key).map(|i| &i.place) { Some(Spot::Nas(_)) => 19, Some(Spot::Copy(_)) => 12, _ => 10 };
+                let page = match self.items().iter().find(|i| i.key == key).map(|i| &i.place) { Some(Spot::Nas(_)) => 19, Some(Spot::Copy(_)) => 12, Some(Spot::Backup(_)) => 20, _ => 10 };
                 self.open_main(page);
                 if !self.main.as_ref().is_some_and(|w| w.global::<Nav>().get_asking()) {
                     self.close_sheets();
@@ -803,6 +803,10 @@ impl App {
             Spot::Nas(_) => self.visit(19),
             Spot::Machine(key) => self.show_machine(key),
             Spot::Copy(key) => self.open_copy(&key),
+            Spot::Backup(key) => {
+                self.show_machine(key);
+                self.to_tab("Snapshots and Backup");
+            }
             Spot::App(key, container, id) => {
                 if let Some(target) = self.target_at(&key) {
                     self.open_sheet(At::App(target, if container { AppKind::Container } else { AppKind::Service }, id));
@@ -1652,6 +1656,11 @@ impl App {
         let ready = self.sheets.weekly.is_empty() && self.updating.is_empty() && self.hosts.iter().all(|h| h.link != Link::Connecting);
         if !ready || !self.settings.weekly.is_due(&chrono::Local::now()) {
             return;
+        }
+        // (not in the middle of another day, as after a holiday)
+        if self.settings.weekly.is_long_ago(&chrono::Local::now()) {
+            self.settings.weekly.last = chrono::Utc::now().timestamp();
+            return self.save();
         }
         let all: Vec<One> = self.servers().into_iter().filter(|s| self.settings.weekly.takes(&s.target) && self.settings.known_servers.contains(&s.target)).collect();
         // (right after the start nothing may be known yet: then a bit later)

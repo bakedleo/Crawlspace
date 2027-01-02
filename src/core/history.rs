@@ -80,8 +80,8 @@ pub fn demo(now: i64) -> History {
     History {
         events: vec![
             e(27 * 3600, About::Share, "/mnt/videos mounted", "web", 3, ""),
-            e(26 * 3600, About::Access, "Permissions of archive reset", "truenas-1", 360, "alex can change it, sam can read it."),
-            Event { failed: true, ..e(19 * 3600, About::App, "Update of uptime-kuma", "monitoring", 42, "The new image did not start, so the one before runs again.") },
+            e(26 * 3600, About::Access, "Permissions of archive reset", "truenas", 360, "alex can change it, sam can read it."),
+            Event { failed: true, ..e(19 * 3600, About::App, "Update of uptime-kuma", "web", 42, "The new image did not start, so the one before runs again.") },
             e(6 * 3600, About::Updates, "23 packages updated", "media-server", 250, "23 packages updated, 1 new."),
         ],
     }

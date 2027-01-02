@@ -1119,7 +1119,7 @@ impl App {
             Some(_) => String::new(),
             None if many.is_some() => "Who can open at least one of them from Windows".into(),
             None if !e.wish.smb => "Who can open it once it is shared with people".into(),
-            None => "Who can open it from Windows".into(),
+            None => String::new(),
         }.into());
         let problem = match without {
             Some(e) => self.people.problems.get(&e.nas).cloned().unwrap_or_default(),

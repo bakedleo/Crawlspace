@@ -296,6 +296,8 @@ export component Mid inherits VerticalLayout { alignment: center; }
 
 // A dot and the word beside it.
 export component State inherits HorizontalLayout {
+    alignment: start;
+    horizontal-stretch: 0;
     in property <int> state;
     in property <string> text;
     spacing: 6px;
@@ -455,6 +457,9 @@ export component TypeCard inherits Card {
     // "" until it may be done
     in property <string> name;
     in-out property <string> confirm;
+    // only a button, until it is pressed
+    in property <bool> folds;
+    property <bool> open;
     callback done();
     callback cancel();
     VerticalLayout {
@@ -475,9 +480,10 @@ export component TypeCard inherits Card {
         HorizontalLayout {
             spacing: 8px;
             alignment: end;
-            if root.name != "": LineEdit { width: 240px; accessible-label: "Name to Confirm"; placeholder-text: root.name; edited(t) => { root.confirm = t; } }
-            if root.name != "": Button { text: "Delete"; accessible-label: "Delete for Good"; primary: true; enabled: root.confirm == root.name; clicked => { root.confirm = ""; root.done(); } }
-            Button { text: "Cancel"; clicked => { root.confirm = ""; root.cancel(); } }
+            if root.name != "" && root.folds && !root.open: Button { text: root.title == "Delete the Copy" ? "Delete the Copy" : "Delete"; clicked => { root.open = true; } }
+            if root.name != "" && (!root.folds || root.open): LineEdit { width: 240px; accessible-label: "Name to Confirm"; placeholder-text: root.name; edited(t) => { root.confirm = t; } }
+            if root.name != "" && (!root.folds || root.open): Button { text: "Delete"; accessible-label: "Delete for Good"; primary: true; enabled: root.confirm == root.name; clicked => { root.confirm = ""; root.done(); } }
+            if !root.folds || root.open: Button { text: "Cancel"; clicked => { root.confirm = ""; root.open = false; root.cancel(); } }
         }
     }
 }

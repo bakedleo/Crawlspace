@@ -133,7 +133,7 @@ component DatasetPage inherits Page {
     tabs: Shares.many ? [] : [{ title: "Access", dot: -1 }, { title: "Snapshots and Backup", dot: -1 }, { title: "Manage", dot: -1 }];
     tab: Shares.tab;
     tabbed(i) => { Shares.tabbed(i); }
-    buttons: Shares.many ? [] : [{ text: "Open Folder", label: "Open Folder", primary: true, off: !Shares.smb || Shares.locked }, { text: "Reset Permissions", label: "Reset Permissions", off: !Shares.people-ready || Shares.locked || Shares.working }];
+    buttons: Shares.many ? [] : Shares.smb && !Shares.locked ? [{ text: "Open Folder", label: "Open Folder", primary: true }, { text: "Reset Permissions", label: "Reset Permissions", off: !Shares.people-ready || Shares.working }] : [{ text: "Reset Permissions", label: "Reset Permissions", off: !Shares.people-ready || Shares.locked || Shares.working }];
     button(b) => { if (b == "Open Folder") { Shares.open-folder(); } else { Shares.start-reset(true); } }
     back => { Shares.cancel(); }
     save: root.access ? "Save" : "";

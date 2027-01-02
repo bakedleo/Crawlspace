@@ -82,22 +82,19 @@ pub fn hardware(look: &Look, node: &str, vmid: u32, wish: &Wish, memory_used: Op
     if h.disks.is_empty() {
         l.push(Line::row("no disk", ic::STORAGE, "No Disk", ""));
     }
-    section(&mut l, "More", "");
+    if h.certificates != Certificates::None {
+        section(&mut l, "Secure Boot", "");
+    }
     match h.certificates {
         Certificates::Old => l.push(
-            Line::row("certificates", ic::SHIELD, "Secure Boot Certificates", "The old ones. It is off for a moment to get the new ones")
+            Line::row("certificates", ic::SHIELD, "Certificates", "The old ones. It is off for a moment to get the new ones")
                 .state(LOOK, "Old")
                 .act("Renew")
                 .ask(if h.windows { "Shut it down, renew them, and start it again? Crawlspace can't see whether this Windows uses BitLocker. If it does, pause BitLocker first, or it asks for its recovery key." } else { "Shut it down, renew them, and start it again?" }, "Renew"),
         ),
-        Certificates::New => l.push(Line::row("certificates", ic::SHIELD, "Secure Boot Certificates", "The new ones, of 2023").state(GOOD, "Good")),
+        Certificates::New => l.push(Line::row("certificates", ic::SHIELD, "Certificates", "The new ones, of 2023").state(GOOD, "Good")),
         Certificates::None => {}
     }
-    if !look.hosts.is_empty() {
-        let names = look.hosts.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(" or ");
-        l.push(Line::row("host", ic::SERVER, "Host", format!("On {node}. It can move to {names}")).opens());
-    }
-    l.push(Line::row("number", ic::TAG, "VM Number", vmid.to_string()).opens());
     l.iter_mut().for_each(|r| r.off |= working);
     let dirty = *wish != Wish::of(h);
     let restarts = look.running && (wish.cpus != h.cpus || wish.memory != h.memory || wish.affinity != h.affinity);

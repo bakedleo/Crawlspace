@@ -355,8 +355,8 @@ export component NewPage inherits Rectangle {
         SettingCard { title: "VM Number"; description: New.vmid-bad ? "" : New.vmid-note; fill: true; LineEdit { accessible-label: "VM Number"; placeholder-text: "Next free number"; text <=> New.vmid; edited => { New.message = ""; New.vmid-typed = self.text != ""; New.vmid-edited(); } } }
         if New.vmid-note != "" && New.vmid-bad: Hint { text: New.vmid-note; color: Look.bad; }
         if New.ubuntu: EditLine { title: "DNS Name"; description: New.full-name == "" ? "" : New.full-name + " in Proxmox"; example: "photos.lan"; text <=> New.dns; copied: New.copied == 3; copy => { New.copy-line(3); } }
-        if New.ubuntu: EditLine { title: "IP Address"; description: New.unifi ? "Reserved in UniFi" : New.ip == "" ? "By DHCP. Nothing is reserved" : "Reserve it in your router for the MAC address"; example: New.unifi ? "Needed for DNS" : "By itself (DHCP)"; text <=> New.ip; edited => { New.message = ""; New.ip-edited(); } copied: New.copied == 2; copy => { New.copy-line(2); } }
-        if New.ubuntu && New.ip-note != "": Hint { text: New.ip-note; color: New.ip-bad ? Look.bad : Look.text-dim; }
+        if New.ubuntu: EditLine { title: "IP Address"; description: New.unifi ? (New.ip-note != "" && !New.ip-bad ? New.ip-note : "Reserved in UniFi") : New.ip == "" ? "By DHCP. Nothing is reserved" : New.ip-note != "" && !New.ip-bad ? New.ip-note : "Reserve it in your router for the MAC address"; example: New.unifi ? "Needed for DNS" : "By itself (DHCP)"; text <=> New.ip; edited => { New.message = ""; New.ip-edited(); } copied: New.copied == 2; copy => { New.copy-line(2); } }
+        if New.ubuntu && New.ip-note != "" && New.ip-bad: Hint { text: New.ip-note; color: Look.bad; }
         if !New.unifi: CopyLine { title: "MAC Address"; description: New.mac; copied: New.copied == 1; copy => { New.copy-line(1); } }
         if New.networks.length > 1: SettingCard { title: "Bridge"; fill: true; ComboBox { accessible-label: "Bridge"; model: New.networks; current-index <=> New.network; } }
         SettingCard {
