@@ -510,7 +510,7 @@ impl Machine {
 
 fn proxmox(e: Error) -> String {
     match e {
-        Error::NotAllowed => "The token may not take snapshots yet. The Connections page says what to do. Nothing was installed.".into(),
+        Error::NotAllowed => "The token may not take snapshots yet. Settings > Connections says what to do. Nothing was installed.".into(),
         e => {
             log::warn!("snapshot: {e}");
             format!("No snapshot, so nothing was installed. {}", e.for_people())

@@ -522,7 +522,7 @@ impl App {
 
     /// What can be done with all of these.
     pub(super) fn set_bulk(&self, all: &[(String, String)]) -> Vec<&'static str> {
-        let mut words = vec!["Change", "Snapshots and Backup"];
+        let mut words = vec!["Access", "Snapshots and Backup"];
         if all.iter().all(|(nas, id)| self.dataset(nas, id).is_some_and(|(_, d)| self.people.all.get(nas).is_some_and(|r| r.acls.contains_key(&d.path)))) {
             words.push("Reset Permissions");
         }
@@ -670,6 +670,10 @@ impl App {
             g.set_servers(ModelRc::default());
         }
         self.fill_edit();
+        // (from Backups or Overview nobody has asked yet who can open it)
+        if self.nas.edits.iter().any(|e| !self.people.all.contains_key(&e.nas)) {
+            self.open_people();
+        }
         self.check_servers(false);
     }
 
@@ -1961,7 +1965,7 @@ impl App {
             all.push(match m.address() {
                 Some(a) => (a.to_lowercase(), format!("{}, {}", m.name, m.place())),
                 None if !m.running => (String::new(), format!("{}, {}, is off", m.name, m.place())),
-                None => (String::new(), format!("{}, {}. Give it one on its page under Machines, with Network", m.name, m.place())),
+                None => (String::new(), format!("{}, {}. Give it one on its tab Manage", m.name, m.place())),
             });
         }
         if self.demo {

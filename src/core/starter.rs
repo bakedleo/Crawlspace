@@ -117,7 +117,7 @@ pub fn why(code: Option<i32>) -> &'static str {
         Some(NO_IMAGE) => "The server could not download it.",
         Some(NOT_STARTED) => "Docker could not start it.",
         Some(NO_PAGE) => "It is installed, but its web page did not answer within a few minutes. It may still be starting.",
-        _ => "The server did not finish it. Logs on the About page say why.",
+        _ => "The server did not finish it. The logs under Settings > Crawlspace say why.",
     }
 }
 

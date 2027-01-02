@@ -200,7 +200,7 @@ impl App {
         if let Some(q) = ask("End the backup of", &ends, "datasets") {
             apply = apply.ask(format!("{q} The copies stay, and can resume."), "End");
         }
-        (picks, vec![apply, btn("Cancel")])
+        (picks, vec![apply])
     }
 
     pub(super) fn on_bulk(&mut self, list: &str, word: &str) {
@@ -409,6 +409,12 @@ impl App {
             None if matches!(page, 2 | 3 | 14) => return,
             None => (page.to_string(), Sheet { title: title(page).into(), tabs: self.tabs_of(page), tab: group(page).iter().position(|p| p.0 == page).unwrap_or(0), ..self.page(page) }),
         };
+        if let Some((h, m)) = self.at_key(&opened).and_then(|(id, vmid)| self.hosts.iter().find(|h| h.id == id).and_then(|h| Some((h, h.machine(vmid)?)))) {
+            let (g, row) = (w.global::<Machines>(), view::machine_row(h, m));
+            if g.get_now() != row {
+                g.set_now(row);
+            }
+        }
         let new = *self.sheets.menu.borrow() != key;
         let was = if new { Default::default() } else { g.get_menu() };
         let of: String = match w.get_came_from() {
@@ -534,7 +540,7 @@ impl App {
             });
             for a in c.filter(|_| r.is_some()).into_iter().flat_map(|_| self.seen_apps(&s)).filter(|a| a.newer) {
                 let waits = self.sheets.images.iter().any(|(t, id)| *t == s.target && *id == a.app.id);
-                out.push(Update { key: fleet::seen_key(a.at, a.app), icon: ic::BOX, name: a.app.name().to_string(), system: format!("Container on {}", s.name), updates: None, security: 0, restart: false, newer: true, last: 0, weekly: None, busy: a.now.map(String::from).or(waits.then(|| "Waiting…".into())), problem: false });
+                out.push(Update { key: fleet::seen_key(a.at, a.app), icon: ic::BOX, name: a.app.name().to_string(), system: format!("On {}", s.name), updates: None, security: 0, restart: false, newer: true, last: 0, weekly: None, busy: a.now.map(String::from).or(waits.then(|| "Waiting…".into())), problem: false });
             }
         }
         for h in machines::shown(&self.hosts) {
@@ -1082,7 +1088,13 @@ impl App {
             return self.machine_button(&who, word);
         }
         match (w.get_page(), word) {
-            (0, "Add Machine") | (11, _) => self.open_new(String::new(), String::new()),
+            (0, "Add Machine") => self.open_new(String::new(), String::new()),
+            (11, _) => {
+                self.open_new(String::new(), String::new());
+                if let Some(n) = self.new_page().filter(|n| { use slint::Model; n.get_steps().row_count() == 0 }) {
+                    n.set_for_app(true);
+                }
+            }
             (0, "Add Server") => w.global::<Servers>().set_opened("add".into()),
             (0, _) => self.open_old(),
             (16, "Update All") => self.update_all(),

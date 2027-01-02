@@ -1151,6 +1151,9 @@ impl App {
             }
             Ok(note) => {
                 if self.demo {
+                    if let Task::Nightly(to) = &t {
+                        self.demo_plan(&who, to.as_deref());
+                    }
                     if let Some(Ok(l)) = self.sheets.looks.get_mut(&who) {
                         made_up(l, &t, &self.settings.night);
                     }
@@ -1401,6 +1404,9 @@ impl App {
             let (gone, left) = std::mem::take(&mut r.health.alerts).into_iter().partition(|a| what == "alert" && a.id == name);
             r.health.alerts = left;
             r.health.dismissed.extend::<Vec<_>>(gone);
+            if let Some(p) = r.health.pools.iter_mut().find(|p| what == "scrub" && p.name == name) {
+                p.scrub = Some(crawlspace::core::health::Scrub { start: chrono::Utc::now().timestamp_millis(), running: true, ..Default::default() });
+            }
             let p = pressed.clone();
             slint::Timer::single_shot(Duration::from_millis(800), move || done(Done::Nas(p.0, p.1, Ok(Box::new(r)))));
         } else {
@@ -1906,13 +1912,13 @@ impl App {
                     n.busy = false;
                 }
                 let label = self.host_label(&conn, &node);
-                self.record(About::Updates, "Updated Proxmox", label, r.as_ref().err().cloned().unwrap_or_default(), r.is_err());
+                self.record(About::Updates, "Updated Proxmox", label.clone(), r.as_ref().err().cloned().unwrap_or_default(), r.is_err());
                 if let Some(run) = self.runs.get(&conn) {
                     run.wake.notify_one();
                 }
                 self.ask_node(&conn, &node);
                 match r {
-                    Ok(()) => self.say_sheet(&format!("{node} is updated."), false),
+                    Ok(()) => self.say_sheet(&format!("{label} is updated."), false),
                     Err(why) => self.say_sheet(&why, true),
                 }
             }

@@ -524,6 +524,7 @@ impl App {
                 let why = c.task.as_ref().map(|t| t.why.trim().to_string()).filter(|w| !w.is_empty());
                 self.say_sheet(&format!("{}: {}", self.copy_title(&on, &c), why.as_deref().unwrap_or("The TrueNAS did not say why it failed.")), true);
             }
+            "Resume" if c.task.is_none() && self.left_from(&on, &c).is_some() => self.ended_act(on, c.id, "resume", word),
             _ if c.task.is_none() => self.open_sheet(At::Ended(on, c.id)),
             _ => self.run_copy(on, c),
         }

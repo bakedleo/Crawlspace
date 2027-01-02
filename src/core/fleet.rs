@@ -641,6 +641,7 @@ pub struct Upgrade {
 }
 
 pub fn updates(all: &[Update], upgrades: &[Upgrade], bulk: Vec<Btn>, v: &mut View) -> Vec<Line> {
+    let weekly = all.iter().any(|u| u.weekly.is_some());
     let rows = all.iter().map(|u| {
         let n = u.updates.unwrap_or(0);
         let (dot, text) = match &u.busy {
@@ -665,7 +666,7 @@ pub fn updates(all: &[Update], upgrades: &[Upgrade], bulk: Vec<Btn>, v: &mut Vie
     });
     let mut l = List {
         key: UPDATES,
-        cols: vec![col("Name", 0), col("System", 150).wide(), col("Updates", 124), col("Last Updated", 100).wide(), col("Each Week", 72), col("", 90).right()],
+        cols: vec![col("Name", 0), col("System", 150).wide(), col("Updates", 124), col("Last Updated", 100).wide(), if weekly { col("Each Week", 72) } else { col("", 1) }, col("", 90).right()],
         chips: vec![("With Updates", Some(LOOK)), ("Problems", Some(BAD))],
         rows: rows.collect(),
         bulk,

@@ -427,7 +427,7 @@ export component AskRow inherits RowCard {
         }
     } }
     if root.asking: Mid { Button { small: true; text: "Cancel"; clicked => { root.asking = false; } } }
-    if root.other != "" && !root.asking: Mid { Button { small: true; text: root.other; accessible-label: root.other + " " + root.spoken; enabled: root.ready; clicked => { root.other-act(); } } }
+    if root.other != "" && !root.asking: Mid { Button { small: true; text: root.other; accessible-label: root.other + " " + root.spoken; enabled: root.ready || root.other == "Cancel"; clicked => { root.other-act(); } } }
 }
 
 // The last card of a page: what it is about goes. action: "Delete" when it is really gone, "Remove"

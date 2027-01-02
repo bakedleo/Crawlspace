@@ -459,6 +459,7 @@ pub fn kept(k: &Kept) -> Vec<Line> {
         b.buttons = vec![btn("Take Snapshot").first().off(!fine || busy), btn("Cancel")];
         b.show = super::sheet::Show::Heading;
         l.push(b);
+        l.push(Line::gap("below take"));
     }
     if look.snapshots.is_empty() {
         l.push(Line::row("no snapshot", ic::CAMERA, "No Snapshots", ""));

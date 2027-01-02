@@ -466,7 +466,7 @@ impl Nas {
     pub async fn allow(&self, path: &str, server: &str, write: bool) -> Said<()> {
         let r = self.read().await?;
         let path = path.trim_end_matches('/');
-        let Some(d) = r.datasets.iter().find(|d| d.path == path) else { return Err("The TrueNAS has no dataset there any more. Press Refresh on the Shares page.".into()) };
+        let Some(d) = r.datasets.iter().find(|d| d.path == path) else { return Err("The TrueNAS has no dataset there any more. Press F5 and look again.".into()) };
         let mut w = Wish::of(&r, d);
         let off = !w.nfs;
         if off {
@@ -1197,7 +1197,7 @@ impl Session {
     async fn no_server_is(&mut self, name: &str) -> Said<()> {
         let all = self.rows::<Value>("sharing.nfs.query", json!([])).await?;
         if all.iter().any(|s| ["mapall_user", "mapall_group", "maproot_user", "maproot_group"].iter().any(|k| s[*k] == name)) {
-            return Err(format!("Servers use the files as {name} by NFS. On the Shares page, pick Automatic (servers) for Files Belong To first."));
+            return Err(format!("Servers use the files as {name} by NFS. On the page of the dataset, under Options beside Servers (NFS), pick Automatic (servers) for Files Belong To first."));
         }
         Ok(())
     }

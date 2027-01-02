@@ -69,6 +69,9 @@ impl App {
             self.do_all(ops, Said { title: "Changed the Schedule of Snapshots and Backups".into(), on: format!("{:02}:00, {} days", n.hour, n.days), ..Default::default() });
         }
         for (who, store) in o.machines {
+            if self.demo {
+                self.demo_plan(&who, Some(&store));
+            }
             self.start_task(&who, Task::Nightly(Some(store)));
         }
     }

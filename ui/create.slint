@@ -181,6 +181,8 @@ export global New {
     callback again();
     // an app for it: the names, the picked one, why it is not there and where its web page is
     in-out property <[string]> apps;
+    // opened by Add App: the app is asked first, and is needed
+    in-out property <bool> for-app;
     in-out property <int> app;
     in-out property <string> app-name;
     in-out property <string> no-app;
@@ -203,7 +205,7 @@ export component NewPage inherits Rectangle {
     property <bool> any-share;
     if New.waiting != "": Page {
         of: "Machines";
-        title: "Add a Machine";
+        title: New.for-app ? "Add an App" : "Add a Machine";
         back => { New.cancel(); }
         Hint { text: New.waiting; }
     }
@@ -259,7 +261,7 @@ export component NewPage inherits Rectangle {
                 padding: 14px;
                 padding-left: 18px;
                 padding-right: 18px;
-                Line { icon: Ic.storage; title: "Not All Shares Are Mounted"; description: New.no-shares + "\nOnce that is solved, mount it on the page of the machine."; }
+                Line { icon: Ic.storage; title: "Not All Shares Are Mounted"; description: New.no-shares + "\nOnce that is solved, mount it on its tab Mounted Shares."; }
             }
         }
         if New.finished && New.no-app != "": RowCard {
@@ -286,21 +288,22 @@ export component NewPage inherits Rectangle {
         }
     }
     if New.waiting == "" && New.steps.length == 0: Page {
-        of: "Machines";
-        title: "Add a Machine";
+        of: New.for-app ? "Apps" : "Machines";
+        title: New.for-app ? "Add an App" : "Add a Machine";
         back => { New.cancel(); }
         message: New.message;
-        save: "Add Machine";
-        saved => { New.create(); }
+        save: New.for-app ? "Add App" : "Add Machine";
+        saved => { if (New.for-app && New.app < 1) { New.message = "Pick the app."; } else { New.create(); } }
         dirty: New.name != "";
         note: "Takes about 4 minutes. You can leave this page.";
-        SettingCard { top: true; title: "Name"; description: "What runs on it"; fill: true; LineEdit { accessible-label: "Name"; placeholder-text: "photos"; text <=> New.name; edited => { New.message = ""; New.name-edited(); } } }
+        if New.for-app: SettingCard { top: true; title: "App"; description: "Installed with Docker, on a machine of its own"; fill: true; ComboBox { accessible-label: "App"; model: New.apps; current-index <=> New.app; selected => { New.message = ""; } } }
+        SettingCard { top: !New.for-app; title: "Name"; description: New.for-app ? "Of the machine" : "What runs on it"; fill: true; LineEdit { accessible-label: "Name"; placeholder-text: "photos"; text <=> New.name; edited => { New.message = ""; New.name-edited(); } } }
         SettingCard { title: "System"; description: New.system-hint; fill: true; ComboBox { accessible-label: "System"; model: New.systems; current-index <=> New.system; selected => { New.picked-other(); } } }
         SettingCard { bottom: !New.ubuntu && New.size < 3; title: "Size"; description: New.cpus + (New.cpus == 1 ? " processor, " : " processors, ") + New.memory + " GB memory, " + New.disk + " GB disk"; fill: true; ComboBox { accessible-label: "Size"; model: ["Small", "Medium", "Large", "Other"]; current-index <=> New.size; selected => { New.resize(self.current-index); } } }
         if New.size == 3: SettingCard { title: "Processors"; description: New.cpus-hint; control-width: 160px; fill: true; SpinBox { accessible-label: "Processors"; minimum: 1; maximum: New.cpus-max; value <=> New.cpus; } }
         if New.size == 3: SettingCard { title: "Memory (GB)"; control-width: 160px; fill: true; SpinBox { accessible-label: "Memory"; minimum: 1; maximum: New.memory-max; value <=> New.memory; } }
         if New.size == 3: SettingCard { bottom: !New.ubuntu; title: "Disk (GB)"; control-width: 160px; fill: true; SpinBox { accessible-label: "Disk Size"; minimum: 8; maximum: 64000; value <=> New.disk; } }
-        if New.ubuntu: SettingCard { title: "App"; description: New.app < 2 ? "" : "Installed with Docker. It sees the shares under /mnt"; fill: true; ComboBox { accessible-label: "App"; model: New.apps; current-index <=> New.app; } }
+        if New.ubuntu && !New.for-app: SettingCard { title: "App"; description: New.app < 1 ? "" : "Installed with Docker. It sees the shares under /mnt"; fill: true; ComboBox { accessible-label: "App"; model: New.apps; current-index <=> New.app; } }
         if New.ubuntu: SettingCard {
             bottom: !root.other-share && !root.any-share;
             title: "Mounted Shares";

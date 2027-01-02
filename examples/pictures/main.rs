@@ -105,6 +105,10 @@ enum Do {
     Save,
     Back,
     Wait(u64),
+    /// Types a name into the form that is open.
+    Name(String),
+    /// Picks the app of a new machine.
+    App(i32),
     /// This text is somewhere on the page that is open.
     See(String),
     /// It is not.
@@ -137,6 +141,8 @@ impl Do {
             "Save" => Save,
             "Back" => Back,
             "Wait" => Wait(number(a) as u64),
+            "Name" => Name(one()),
+            "App" => App(number(a)),
             "See" => See(one()),
             "Not" => Not(one()),
             _ => panic!("pages.txt: what is {t}?"),
@@ -177,8 +183,8 @@ fn lines(w: &MainWindow) -> (SheetPage, Vec<SheetLine>) {
 /// Everything that can be read on it.
 fn text(w: &MainWindow) -> String {
     let (p, l) = lines(w);
-    let n = w.global::<Nav>();
-    let mut out: Vec<String> = [&p.title, &p.state_text, &p.note, &n.get_notice()].iter().map(|t| t.to_string()).collect();
+    let (n, new) = (w.global::<Nav>(), w.global::<New>());
+    let mut out: Vec<String> = [&p.title, &p.state_text, &p.note, &n.get_notice(), &new.get_message(), &new.get_made_title(), &new.get_failed(), &w.global::<People>().get_message(), &w.global::<Shares>().get_new_message()].iter().map(|t| t.to_string()).collect();
     out.extend(all(&p.buttons).iter().map(|b| b.text.to_string()));
     out.extend(all(&p.tabs).iter().map(|b| b.title.to_string()));
     for l in l {
@@ -288,6 +294,22 @@ fn click(w: &MainWindow, d: &Do) -> Result<(), String> {
             g.set_find(t.as_str().into());
             g.invoke_searched();
         }
+        Name(t) => {
+            let (n, s, p) = (w.global::<New>(), w.global::<Shares>(), w.global::<People>());
+            if n.get_open() {
+                n.set_name(t.as_str().into());
+                n.invoke_name_edited();
+            } else if p.get_form() != 0 {
+                p.set_name(t.as_str().into());
+                p.set_password("made up 1234".into());
+            } else {
+                s.set_new_name(t.as_str().into());
+            }
+        }
+        App(i) => w.global::<New>().set_app(*i),
+        Save if w.global::<New>().get_open() => w.global::<New>().invoke_create(),
+        Save if w.global::<People>().get_form() != 0 => w.global::<People>().invoke_save(),
+        Save if !w.global::<Shares>().get_new_name().is_empty() => w.global::<Shares>().invoke_make_dataset(),
         Save => g.invoke_save(true),
         Back => w.invoke_press_back(),
         Wait(ms) => run(*ms),
@@ -347,7 +369,8 @@ fn main() {
             }
             app::theme::DARK.with(|d| d.set(dark));
             ui::stop();
-            ui::start(true, true, rt.handle().clone());
+            // (the names that begin with "first" start without any server)
+            ui::start(!name.starts_with("first"), true, rt.handle().clone());
             run(4000);
             let w = ui::main_window().and_then(|w| w.upgrade()).expect("the main window");
             let failed = steps.iter().enumerate().find_map(|(i, d)| click(&w, d).err().map(|why| format!("{name}, step {}: {why}", i + 1)));

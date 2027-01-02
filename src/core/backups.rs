@@ -351,9 +351,11 @@ pub fn datasets(p: &Page, picks: Vec<Pick>, bulk: Vec<Btn>, v: &mut View) -> Vec
     };
     let mut rows: Vec<Row> = p.copies.iter().map(|(a, on, c)| dataset(p, a, on, c, set_of(c))).collect();
     let has = |s: &Set| p.copies.iter().any(|(_, _, c)| set_of(c).is_some_and(|o| o.nas == s.nas && o.id == s.id));
+    // (two servers can have a dataset of one name)
+    let twice = |s: &Set| p.sets.iter().filter(|o| last(o.id) == last(s.id)).count() > 1;
     rows.extend(p.sets.iter().filter(|s| !has(s)).map(|s| {
         let word = if s.locked { "Locked" } else if s.nightly { "Snapshots only" } else { "Off" };
-        row(format!("set {}/{}", s.nas, s.id), format!("{} on {}", last(s.id), short(s.nas)), vec![cell(last(s.id)).icon(ic::SHARE), dim(""), s.taken.map_or(never(), |t| at(t, p.now)), never(), state(IDLE, word), Cell::default()])
+        row(format!("set {}/{}", s.nas, s.id), format!("{} on {}", last(s.id), short(s.nas)), vec![cell(if twice(s) { format!("{} on {}", last(s.id), short(s.nas)) } else { last(s.id).to_string() }).icon(ic::SHARE), dim(""), s.taken.map_or(never(), |t| at(t, p.now)), never(), state(IDLE, word), Cell::default()])
             .opens()
             .picks(!s.locked)
             .chip("No Backup", true)
@@ -533,6 +535,14 @@ pub fn demo(host: &str, now: i64) -> Board {
         out.last.insert(102, b(night - 3 * DAY, 9));
     }
     out
+}
+
+impl Board {
+    /// The demo: this machine is backed up each night to there, or not any more.
+    pub fn demo_plan(&mut self, vmid: u32, to: Option<&str>, hour: u32, days: u32) {
+        self.plans.retain(|p| p.vmids != [vmid]);
+        self.plans.extend(to.map(|to| Plan { ours: true, storage: to.into(), when: format!("{hour:02}:30"), days: Some(days), vmids: vec![vmid], ..Default::default() }));
+    }
 }
 
 pub fn demo_id(node: &str, vmid: u32) -> String {

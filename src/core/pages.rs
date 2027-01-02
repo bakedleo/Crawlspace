@@ -69,7 +69,7 @@ pub fn hardware(look: &Look, node: &str, vmid: u32, wish: &Wish, memory_used: Op
     let cpus = cpu_choices(h.cpus, look.host_cpus);
     let memory = memory_choices(h.memory, look.host_memory);
     let mut l = vec![Line::choice("cpus", ic::CHIP, "Processors", if look.host_cpus > 0 { format!("{node} has {}", look.host_cpus) } else { String::new() }, cpus.iter().map(u32::to_string).collect(), cpus.iter().position(|n| *n == wish.cpus).unwrap_or(0))];
-    l.push(Line::typed("affinity", ic::CHIP, "Runs on Processors", if can_pin { format!("Which processors of {node}, such as 0-5. Empty means all") } else { format!("Which processors of {node}. Copy the command on the Connections page and run it again to change this") }, &wish.affinity).off(!can_pin));
+    l.push(Line::typed("affinity", ic::CHIP, "Runs on Processors", if can_pin { format!("Which processors of {node}, such as 0-5. Empty means all") } else { format!("Which processors of {node}. Copy the command under Settings > Connections and run it again to change this") }, &wish.affinity).off(!can_pin));
     let uses = memory_used.map(|u| format!("It uses {} now", of(u, h.memory << 20)));
     let free = (look.host_free > 0).then(|| format!("{node} has {} free", size(look.host_free)));
     l.push(Line::choice("memory", ic::PULSE, "Memory", uses.into_iter().chain(free).collect::<Vec<_>>().join(". "), memory.iter().map(|m| size(m << 20)).collect(), memory.iter().position(|m| *m == wish.memory).unwrap_or(0)));

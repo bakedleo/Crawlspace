@@ -451,6 +451,13 @@ impl App {
 
     // ------------------------------------------------------------ the demo
 
+    /// The demo: this machine is backed up each night from now on, or not any more.
+    pub(super) fn demo_plan(&mut self, who: &Who, to: Option<&str>) {
+        let n = &self.settings.night;
+        let Some(Ok(b)) = self.backups.boards.get_mut(&who.0) else { return };
+        b.demo_plan(who.1, to, n.hour, n.days);
+    }
+
     fn demo_tick(&mut self) {
         let now = chrono::Utc::now();
         for h in &self.hosts {

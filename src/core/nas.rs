@@ -589,7 +589,7 @@ pub fn demo() -> Reading {
     Reading {
         version: "25.10".into(),
         nights: vec![],
-        taken: Default::default(),
+        taken: [("tank/archive".to_string(), chrono::Utc::now().timestamp() - 3600)].into(),
         copies: vec![],
         datasets: vec![d("apps", 32), d("archive", 1434), d("audio", 86), d("photos", 640), d("videos", 2150)],
         smb: vec![smb(1, "videos", TOGETHER), smb(2, "photos", ALONE)],

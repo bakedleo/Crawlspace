@@ -52,7 +52,7 @@ pub struct Machine {
 pub fn told(e: Error) -> String {
     log::warn!("machine: {e}");
     match e {
-        Error::NotAllowed => "The token lacks a right. On the Connections page copy the command and run it on this host again, once for a whole cluster.".into(),
+        Error::NotAllowed => "The token lacks a right. Copy the command under Settings > Connections and run it on this host again, once for a whole cluster.".into(),
         Error::Refused(why) => {
             let line = why.trim().trim_start_matches(|c: char| c.is_ascii_digit()).trim().replace(r"\n", " ");
             let line: String = line.chars().take(260).collect();

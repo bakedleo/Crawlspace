@@ -830,6 +830,7 @@ impl App {
         w.set_setting_affinity(false);
         w.set_cleaning(0);
         w.set_app(0);
+        w.set_for_app(false);
         w.set_size(1);
         self.show_shares(&w);
         w.set_mac(create::mac_of(random()).into());
@@ -1790,7 +1791,10 @@ impl App {
                         self.look_at_all_apps();
                         self.open_servers();
                     }
-                    12 | 20 => self.open_backups(),
+                    12 | 20 => {
+                        self.sheets.bulk = (if self.all_places().is_empty() { 1 } else { 2 }, 0);
+                        self.open_backups();
+                    }
                     8 => self.open_people(),
                     7 => {
                         self.open_people();
@@ -2074,6 +2078,9 @@ impl App {
             Click::CloseNew => {
                 if let Some(w) = self.new_page() {
                     w.set_open(false);
+                    if w.get_for_app() {
+                        self.visit(11);
+                    }
                 }
             }
             Click::AppAgain => {

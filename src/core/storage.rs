@@ -147,8 +147,8 @@ fn scrub(s: &Scrub) -> String {
     if s.stopped {
         return format!("Stopped {}", when(s.end.max(s.start) / 1000));
     }
-    let errors = if s.errors == 0 { "no errors".into() } else { count(s.errors as usize, "error", "errors") };
-    format!("{}{}, {errors}", upper(&day(s.end / 1000)), took((s.end - s.start) / 1000))
+    let errors = if s.errors == 0 { String::new() } else { format!(", {}", count(s.errors as usize, "error", "errors")) };
+    format!("{}{}{errors}", upper(&day(s.end / 1000)), took((s.end - s.start) / 1000))
 }
 
 fn pool_state(status: &str) -> (i32, String) {
@@ -377,7 +377,7 @@ pub fn kept(k: &Kept) -> Vec<Line> {
         l.push(Line::heading("end", "End the backup?", ""));
         l.push(Line::choice("end snapshots", ic::CAMERA, format!("Nightly Snapshots on {}", short(k.nas)), if e.snapshots { "The dataset still gets a snapshot every night" } else { "One snapshot stays, so that the backup can resume" }, vec!["Keep the Schedule".into(), "Stop Them Too".into()], !e.snapshots as usize));
         l.push(Line::choice("end copy", ic::SHIELD, format!("The Copy on {}", short(on)), if e.copy { "It stays under Backups as Ended, and can resume or become a normal dataset".into() } else { format!("Frees {} on {}. It can’t be brought back", size(c.used), short(on)) }, vec!["Keep It".into(), "Delete It".into()], !e.copy as usize));
-        l.push(Line::row("end", ic::INFO, "", "").act("End Backup").first().other("Cancel"));
+        l.push(Line::row("end", "", "", "").act("End Backup").first().other("Cancel"));
         return l;
     }
     l.push(Line::choice("keep", ic::SHIELD, "Protection", match k.wish { Keep::Off => "Nothing brings deleted files back", Keep::Snapshots => "Brings back deleted and changed files, but doesn’t help when the pool is lost", Keep::Backup => "" }, KEEPS.iter().map(|t| t.to_string()).collect(), k.wish as usize).off(off));
@@ -386,6 +386,9 @@ pub fn kept(k: &Kept) -> Vec<Line> {
         let room = k.places.get(k.place).filter(|p| p.into.is_none()).and_then(|p| no_room(k.used, p.free));
         l.push(Line::choice("place", ic::STORAGE, "Back Up To", if none { "Connect a second TrueNAS for this".into() } else { room.clone().unwrap_or_default() }, if none { vec!["No Other TrueNAS".into()] } else { k.places.iter().map(place_text).collect() }, k.place).off(off || none));
         l.push(Line::row("start", ic::SYNC, "Start the Backup", "").act("Start").first().other("Cancel").off(off || none || room.is_some()));
+        if room.is_some() {
+            l.iter_mut().filter(|l| l.key == "place").for_each(|l| l.bad = true);
+        }
     }
     let facts = vec![col("", 200), col("", 0), col("", 250).right()];
     let mut rows = vec![];
@@ -424,6 +427,7 @@ fn snapshots(k: &Kept, all: &[Version]) -> Line {
         let made = v.made();
         let title = match made {
             m if m.comes_and_goes() => upper(&when(v.at)),
+            _ if v.name().starts_with("manual-") => upper(&when(v.at)),
             _ => format!("{}, {}", upper(&when(v.at)), if made == Made::Before { lower(&v.title()) } else { v.title() }),
         };
         let goes = match v.goes(k.before) {

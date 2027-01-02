@@ -389,7 +389,7 @@ async fn until_it_ends(b: &mut Session, c: &Copy, job: &Value, limit: std::time:
             _ => return Ok(None),
         }
     }
-    Err("It could not be stopped: the TrueNAS goes on copying. Logs on the About page have what runs there.".into())
+    Err("It could not be stopped: the TrueNAS goes on copying. The logs under Settings > Crawlspace have what runs there.".into())
 }
 
 /// Another hour, or older versions for longer or shorter.
