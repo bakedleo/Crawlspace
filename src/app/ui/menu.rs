@@ -342,11 +342,14 @@ impl App {
             _ if !items.is_empty() => tray::set_status(machines::Dot::Problem, &board::well(items.len())),
             (dot, text) => tray::set_status(dot, &text),
         }
-        let Some(w) = &self.main else { return };
-        let (g, m) = (w.global::<Nav>(), w.global::<Machines>());
         let none = self.hosts.is_empty() && self.nas.list.is_empty();
-        m.set_state(if none { 3 } else if items.is_empty() { GOOD } else { BAD });
-        m.set_state_text(if none { "No server yet".into() } else { board::well(items.len()) }.into());
+        // (the window and the panel of the tray each have their own)
+        for m in self.main.iter().map(|w| w.global::<Machines>()).chain(self.panel.iter().map(|w| w.global::<Machines>())) {
+            m.set_state(if none { 3 } else if items.is_empty() { GOOD } else { BAD });
+            m.set_state_text(if none { "No server yet".into() } else { board::well(items.len()) }.into());
+        }
+        let Some(w) = &self.main else { return };
+        let g = w.global::<Nav>();
         let text = |n: usize| SharedString::from(if n > 0 { n.to_string() } else { String::new() });
         let of = |f: fn(&Spot) -> bool| text(items.iter().filter(|i| f(&i.place)).count());
         g.set_problems(text(items.len()));

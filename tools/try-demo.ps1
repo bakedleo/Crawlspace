@@ -184,9 +184,9 @@ try {
     Press "Hardware"
     Choose "Memory" "{DOWN}{ENTER}"
     Shot "2-machine-hardware"
-    Press "Machines"               # asks, as the memory is not saved
-    Press "Leave"
-    [void](Find "Add Machine")
+    Press "Overview"               # asks, as the memory is not saved
+    Press "Leave"                  # (Machines is still marked here, and Windows does not pick what is picked)
+    [void](Find "Hosts")
   }
   Part "keys" {
     Press "Machines"
